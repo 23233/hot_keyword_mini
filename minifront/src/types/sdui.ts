@@ -226,6 +226,34 @@ export interface PageShareConfig {
   access?: ShareAccess
 }
 
+// 页面内容区内边距，单位 rpx
+export interface PageLayoutInsets {
+  top?: number
+  right?: number
+  bottom?: number
+  left?: number
+}
+
+// 自定义导航栏布局参数
+export interface PageNavbarLayout {
+  // 胶囊行下方额外留白，单位 px
+  bottom_gap?: number
+  // 导航栏副标题
+  subtitle?: string
+  // 左侧导航按钮模式
+  back_mode?: 'auto' | 'show' | 'hide'
+}
+
+// 页面级布局配置；服务端已补齐默认值，客户端可直接消费
+export interface PageLayoutConfig {
+  // 内容区四周内边距
+  content_padding?: PageLayoutInsets
+  // 内容区最大宽度，单位 rpx；0 表示不限制
+  content_max_width?: number
+  // 自定义导航栏参数
+  navbar?: PageNavbarLayout
+}
+
 // 动态页面实体传输对象
 export interface DynamicPageDTO {
   // 页面唯一标识 (如 home / drama_detail)
@@ -250,6 +278,8 @@ export interface DynamicPageDTO {
   require_auth: boolean
   // 微信分享配置
   share_config?: PageShareConfig
+  // 页面布局配置
+  layout_config?: PageLayoutConfig
   // 原子积木列表
   blocks: BlockItem[]
 }

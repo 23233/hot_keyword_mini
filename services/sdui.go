@@ -264,6 +264,7 @@ func (s *SDUIService) GetDynamicDraftEnvelope(appID, pageID string, queryParams 
 		AccentColor:  draft.AccentColor,
 		RequireAuth:  draft.RequireAuth,
 		ShareConfig:  draft.ShareConfig,
+		LayoutConfig: draft.LayoutConfig,
 		Blocks:       draft.Blocks,
 		Keyword:      draft.Keyword,
 		Source:       draft.Source,
@@ -305,6 +306,7 @@ func (s *SDUIService) AssembleEnvelope(rawPage *models.DynamicPage, queryParams 
 	}
 
 	// 3. 构建 DynamicPageDTO
+	layoutConfig := ResolvePageLayoutConfig(rawPage.LayoutConfig)
 	pageDTO := models.DynamicPageDTO{
 		PageID:       rawPage.PageID,
 		Revision:     rawPage.Revision,
@@ -317,6 +319,7 @@ func (s *SDUIService) AssembleEnvelope(rawPage *models.DynamicPage, queryParams 
 		AccentColor:  rawPage.AccentColor,
 		RequireAuth:  rawPage.RequireAuth,
 		ShareConfig:  shareConfig,
+		LayoutConfig: layoutConfig,
 		Blocks:       blocks,
 	}
 
@@ -907,6 +910,7 @@ func (s *SDUIService) savePageWithAudit(page *models.DynamicPage, operator, rema
 				"accent_color":  page.AccentColor,
 				"require_auth":  page.RequireAuth,
 				"share_config":  page.ShareConfig,
+				"layout_config": page.LayoutConfig,
 				"blocks":        page.Blocks,
 				"keyword":       page.Keyword,
 				"source":        page.Source,
@@ -946,6 +950,7 @@ func (s *SDUIService) savePageWithAudit(page *models.DynamicPage, operator, rema
 			RequireAuth:  page.RequireAuth,
 			Blocks:       page.Blocks,
 			ShareConfig:  page.ShareConfig,
+			LayoutConfig: page.LayoutConfig,
 			Keyword:      page.Keyword,
 			Source:       page.Source,
 			CampaignID:   page.CampaignID,
@@ -1005,6 +1010,7 @@ func (s *SDUIService) GetRawDraft(appID, pageID string) (*models.DynamicPageDraf
 				AccentColor:  published.AccentColor,
 				RequireAuth:  published.RequireAuth,
 				ShareConfig:  published.ShareConfig,
+				LayoutConfig: published.LayoutConfig,
 				Blocks:       published.Blocks,
 				Keyword:      published.Keyword,
 				Source:       published.Source,
@@ -1096,6 +1102,7 @@ func (s *SDUIService) SaveDraftWithAudit(draft *models.DynamicPageDraft, operato
 		AccentColor:  draft.AccentColor,
 		RequireAuth:  draft.RequireAuth,
 		ShareConfig:  draft.ShareConfig,
+		LayoutConfig: draft.LayoutConfig,
 		Blocks:       draft.Blocks,
 		Keyword:      draft.Keyword,
 		Source:       draft.Source,
@@ -1152,6 +1159,7 @@ func (s *SDUIService) SaveDraftWithAudit(draft *models.DynamicPageDraft, operato
 		"accent_color":  draft.AccentColor,
 		"require_auth":  draft.RequireAuth,
 		"share_config":  draft.ShareConfig,
+		"layout_config": draft.LayoutConfig,
 		"blocks":        draft.Blocks,
 		"keyword":       draft.Keyword,
 		"source":        draft.Source,
@@ -1208,6 +1216,7 @@ func (s *SDUIService) PublishDraftWithRevision(appID, pageID, operator, remark s
 		AccentColor:  draft.AccentColor,
 		RequireAuth:  draft.RequireAuth,
 		ShareConfig:  draft.ShareConfig,
+		LayoutConfig: draft.LayoutConfig,
 		Blocks:       draft.Blocks,
 		Keyword:      draft.Keyword,
 		Source:       draft.Source,
@@ -1301,6 +1310,7 @@ func (s *SDUIService) RollbackPageRevision(appID, pageID string, targetRevision 
 			"require_auth":  targetRev.RequireAuth,
 			"blocks":        targetRev.Blocks,
 			"share_config":  targetRev.ShareConfig,
+			"layout_config": targetRev.LayoutConfig,
 			"keyword":       targetRev.Keyword,
 			"source":        targetRev.Source,
 			"campaign_id":   targetRev.CampaignID,
@@ -1328,6 +1338,7 @@ func (s *SDUIService) RollbackPageRevision(appID, pageID string, targetRevision 
 			RequireAuth:  targetRev.RequireAuth,
 			Blocks:       targetRev.Blocks,
 			ShareConfig:  targetRev.ShareConfig,
+			LayoutConfig: targetRev.LayoutConfig,
 			Keyword:      targetRev.Keyword,
 			Source:       targetRev.Source,
 			CampaignID:   targetRev.CampaignID,
@@ -1347,6 +1358,7 @@ func (s *SDUIService) RollbackPageRevision(appID, pageID string, targetRevision 
 		current.BusinessType = targetRev.BusinessType
 		current.Intent = targetRev.Intent
 		current.RequireAuth = targetRev.RequireAuth
+		current.LayoutConfig = targetRev.LayoutConfig
 		current.Keyword = targetRev.Keyword
 		current.Source = targetRev.Source
 		current.CampaignID = targetRev.CampaignID

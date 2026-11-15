@@ -132,6 +132,38 @@ type PageShareConfig struct {
 	Access *ShareAccess `json:"access,omitempty"`
 }
 
+// PageLayoutInsets 页面内容区四周内边距，单位 rpx；未配置的边使用默认值。
+type PageLayoutInsets struct {
+	// 顶部内边距
+	Top *int `json:"top,omitempty"`
+	// 右侧内边距
+	Right *int `json:"right,omitempty"`
+	// 底部内边距
+	Bottom *int `json:"bottom,omitempty"`
+	// 左侧内边距
+	Left *int `json:"left,omitempty"`
+}
+
+// PageNavbarLayout 自定义导航栏布局参数。
+type PageNavbarLayout struct {
+	// 胶囊行下方额外留白，单位 px
+	BottomGap *int `json:"bottom_gap,omitempty"`
+	// 导航栏副标题
+	Subtitle *string `json:"subtitle,omitempty"`
+	// 左侧导航按钮模式：auto(默认按页面栈) / show(始终显示) / hide(始终隐藏)
+	BackMode *string `json:"back_mode,omitempty"`
+}
+
+// PageLayoutConfig 页面级布局配置；为空或未配置的字段使用服务端默认值。
+type PageLayoutConfig struct {
+	// 内容区四周内边距
+	ContentPadding *PageLayoutInsets `json:"content_padding,omitempty"`
+	// 内容区最大宽度，单位 rpx；0 表示不限制
+	ContentMaxWidth *int `json:"content_max_width,omitempty"`
+	// 自定义导航栏参数
+	Navbar *PageNavbarLayout `json:"navbar,omitempty"`
+}
+
 // DynamicPage 表示服务端驱动的动态页面配置实体 (多租户物理隔离)
 type DynamicPage struct {
 	// 自增ID
@@ -160,6 +192,8 @@ type DynamicPage struct {
 	RequireAuth bool `gorm:"column:require_auth;default:false;comment:是否需要强制登录" json:"require_auth"`
 	// 分享协议 (JSON序列化存储)
 	ShareConfig string `gorm:"column:share_config;type:text;comment:页面分享配置JSON" json:"share_config"`
+	// 页面布局配置 (JSON序列化存储)：内容内边距、最大宽度与导航栏参数
+	LayoutConfig string `gorm:"column:layout_config;type:text;comment:页面布局配置JSON" json:"layout_config"`
 	// 原子积木组件树列表 (JSON序列化存储)；不写 type 标签，由驱动生成长文本类型 (MySQL=longtext / PG=text)
 	Blocks string `gorm:"column:blocks;comment:积木树JSON" json:"blocks"`
 	// 当前蹭的上升指数词
@@ -209,6 +243,8 @@ type DynamicPageDraft struct {
 	RequireAuth bool `gorm:"column:require_auth;default:false;comment:是否需要强制登录" json:"require_auth"`
 	// 分享协议 (JSON序列化存储)
 	ShareConfig string `gorm:"column:share_config;type:text;comment:页面分享配置JSON" json:"share_config"`
+	// 页面布局配置 (JSON序列化存储)：内容内边距、最大宽度与导航栏参数
+	LayoutConfig string `gorm:"column:layout_config;type:text;comment:页面布局配置JSON" json:"layout_config"`
 	// 原子积木组件树列表 (JSON序列化存储)；不写 type 标签，由驱动生成长文本类型 (MySQL=longtext / PG=text)
 	Blocks string `gorm:"column:blocks;comment:积木树JSON" json:"blocks"`
 	// 当前蹭的上升指数词
@@ -260,6 +296,8 @@ type DynamicPageRevision struct {
 	Blocks string `gorm:"column:blocks;comment:积木树快照JSON" json:"blocks"`
 	// 分享协议快照 (JSON)
 	ShareConfig string `gorm:"column:share_config;type:text;comment:分享协议快照JSON" json:"share_config"`
+	// 页面布局配置快照 (JSON)
+	LayoutConfig string `gorm:"column:layout_config;type:text;comment:页面布局配置快照JSON" json:"layout_config"`
 	// 热搜关键词快照
 	Keyword string `gorm:"column:keyword;size:128;comment:蹭的热门关键词" json:"keyword"`
 	// 流量来源渠道标识快照
@@ -361,6 +399,8 @@ type DynamicPageDTO struct {
 	RequireAuth bool `json:"require_auth"`
 	// 分享配置
 	ShareConfig *PageShareConfig `json:"share_config,omitempty"`
+	// 页面布局配置；服务端已补齐默认值，客户端可直接消费
+	LayoutConfig *PageLayoutConfig `json:"layout_config,omitempty"`
 	// 积木组件列表
 	Blocks []BlockItem `json:"blocks"`
 }

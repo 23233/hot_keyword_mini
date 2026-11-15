@@ -101,6 +101,7 @@ func (s *ShareCardService) RenderDraftShareCard(appID, pageID, cardType string) 
 		AccentColor:  draft.AccentColor,
 		Blocks:       draft.Blocks,
 		ShareConfig:  draft.ShareConfig,
+		LayoutConfig: draft.LayoutConfig,
 	}
 
 	pngBytes, _, err := s.RenderPageLayoutIRScreenshot(tempPage, "", "normal", "")
@@ -127,6 +128,7 @@ func (s *ShareCardService) RenderDraftLayoutIRScreenshot(appID, pageID, deviceNa
 		AccentColor:  draft.AccentColor,
 		Blocks:       draft.Blocks,
 		ShareConfig:  draft.ShareConfig,
+		LayoutConfig: draft.LayoutConfig,
 	}
 	return s.RenderPageLayoutIRScreenshot(page, deviceName, stateFixture, theme)
 }

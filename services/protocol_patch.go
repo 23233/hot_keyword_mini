@@ -137,6 +137,12 @@ func PatchDynamicPageDraftWithRevisionBy(appID, pageID string, expectedRevision 
 					}
 					draft.ShareConfig = string(rawValue)
 				}
+			case "/layout_config":
+				normalized, err := NormalizePageLayoutConfigValue(op.Value)
+				if err != nil {
+					return nil, fmt.Errorf("补丁[%d] /layout_config: %w", idx, err)
+				}
+				draft.LayoutConfig = normalized
 			case "/expires_at":
 				if op.Value == nil {
 					draft.ExpiresAt = nil
@@ -262,6 +268,7 @@ func PatchDynamicPage(appID, pageID string, ops []PatchOp) (*models.DynamicPage,
 		AccentColor:  draft.AccentColor,
 		RequireAuth:  draft.RequireAuth,
 		ShareConfig:  draft.ShareConfig,
+		LayoutConfig: draft.LayoutConfig,
 		Blocks:       draft.Blocks,
 		Keyword:      draft.Keyword,
 		Source:       draft.Source,

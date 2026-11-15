@@ -625,6 +625,13 @@ func ValidateDynamicPage(page *models.DynamicPage) ValidationReport {
 		}
 	}
 
+	// 布局配置：越界或字段拼写错误直接阻断发布，避免客户端静默回退到默认值。
+	if layoutErrors := ValidatePageLayoutConfigRaw(page.LayoutConfig); len(layoutErrors) > 0 {
+		report.IsValid = false
+		report.Errors = append(report.Errors, layoutErrors...)
+		report.Suggestions = append(report.Suggestions, "布局配置支持 content_padding、content_max_width 与 navbar 三组字段")
+	}
+
 	// 2. 校验 Blocks 积木树
 	if strings.TrimSpace(page.Blocks) == "" || page.Blocks == "[]" {
 		report.Warnings = append(report.Warnings, "页面当前积木组件列表为空")

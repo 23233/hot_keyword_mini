@@ -565,7 +565,7 @@ func ensureSDUIAcceptanceDraft(appID, title string) error {
 	draft := &models.DynamicPageDraft{
 		AppID: page.AppID, PageID: page.PageID, Status: "draft", Hidden: true, Title: page.Title,
 		BusinessType: page.BusinessType, Intent: page.Intent, Theme: page.Theme, AccentColor: page.AccentColor,
-		RequireAuth: false, ShareConfig: page.ShareConfig, Blocks: page.Blocks, Keyword: page.Keyword,
+		RequireAuth: false, ShareConfig: page.ShareConfig, LayoutConfig: page.LayoutConfig, Blocks: page.Blocks, Keyword: page.Keyword,
 		Source: "local_acceptance", CampaignID: "acceptance_fixture", ExpiresAt: page.ExpiresAt,
 		UpdatedBy: "system",
 	}

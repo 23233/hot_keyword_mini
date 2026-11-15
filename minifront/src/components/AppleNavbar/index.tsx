@@ -10,16 +10,22 @@ interface AppleNavbarProps {
   theme?: string
   /** 微信字体大小换算后的缩放倍率，默认 1。 */
   fontScale?: number
+  /** 胶囊行下方额外留白，单位 px；由页面布局配置下发。 */
+  bottomGap?: number
+  /** 左侧导航按钮模式：auto 按页面栈，show 始终显示，hide 始终隐藏。 */
+  backMode?: 'auto' | 'show' | 'hide'
 }
 
-// 胶囊行下方的额外留白，避免标题与胶囊贴住导航栏底部分割线。
-const NAV_BOTTOM_GAP = 8
+// 胶囊行下方默认额外留白，避免标题与胶囊贴住导航栏底部分割线。
+const DEFAULT_NAV_BOTTOM_GAP = 8
 
 export const AppleNavbar: React.FC<AppleNavbarProps> = ({
   title = '热点精选',
   subtitle = '',
   theme = 'dark_glass',
-  fontScale = 1
+  fontScale = 1,
+  bottomGap = DEFAULT_NAV_BOTTOM_GAP,
+  backMode = 'auto'
 }) => {
   // 精确获取微信官方胶囊按钮和系统状态栏信息
   const { navBarHeight, statusBarHeight } = useMemo(() => {
@@ -57,11 +63,12 @@ export const AppleNavbar: React.FC<AppleNavbarProps> = ({
       const route = String(current?.route || '').replace(/^\//, '')
       const isHome = route === 'pages/index/index'
       const canGoBack = pages.length > 1
-      return { visible: canGoBack || !isHome, canGoBack }
+      const visible = backMode === 'hide' ? false : backMode === 'show' ? true : (canGoBack || !isHome)
+      return { visible, canGoBack }
     } catch {
       return { visible: false, canGoBack: false }
     }
-  }, [])
+  }, [backMode])
 
   // 有上一页时正常返回；无页面栈（分享或扫码直接打开）时回到首页。
   const handleBack = () => {
@@ -75,7 +82,7 @@ export const AppleNavbar: React.FC<AppleNavbarProps> = ({
   return (
     <>
       {/* 固定在顶部的导航栏 */}
-      <View className={`apple-navbar-container theme-${theme}`} style={{ height: `${navBarHeight + NAV_BOTTOM_GAP}px`, ['--sdui-font-scale' as any]: String(fontScale) }}>
+      <View className={`apple-navbar-container theme-${theme}`} style={{ height: `${navBarHeight + bottomGap}px`, ['--sdui-font-scale' as any]: String(fontScale) }}>
         <View
           className='apple-navbar-content'
           style={{
@@ -99,7 +106,7 @@ export const AppleNavbar: React.FC<AppleNavbarProps> = ({
         </View>
       </View>
       {/* 真实文档流占位块，确保下方任何内容绝不被胶囊和导航栏遮挡 */}
-      <View className='apple-navbar-placeholder' style={{ height: `${navBarHeight + NAV_BOTTOM_GAP}px` }} />
+      <View className='apple-navbar-placeholder' style={{ height: `${navBarHeight + bottomGap}px` }} />
     </>
   )
 }

@@ -6,6 +6,7 @@ import { PageResponseEnvelope } from '../../types/sdui'
 import { request } from '../../utils/request'
 import { dispatchAction } from '../../utils/action'
 import { ensureSession } from '../../utils/auth'
+import { contentPaddingStyle, resolvePageLayout } from '../../utils/pageLayout'
 import { setQueryStringParams, setUrlQueryParams } from '../../utils/url'
 import { AppleNavbar } from '../AppleNavbar'
 import { SafeBlockRenderer } from './BlockRenderer'
@@ -200,6 +201,8 @@ export default function SDUIPageContainer({
 
   // page.blocks 是小程序唯一的运行时渲染输入；layout_ir 仅供服务端验收和截图比对。
   const effectiveBlocks = envelope?.page?.blocks || []
+  // 页面布局由服务端补齐默认值；客户端再兜底一次，兼容旧缓存或旧服务端协议。
+  const pageLayout = resolvePageLayout(envelope?.page?.layout_config)
   const shareGuard = (envelope?.viewer as any)?.share_guard as
     | { mode?: string; title?: string; message?: string; action?: string; action_text?: string; membership_page_id?: string }
     | undefined
@@ -224,12 +227,24 @@ export default function SDUIPageContainer({
       {/* 苹果原生毛玻璃胶囊对齐导航栏 */}
       <AppleNavbar
         title={pageTitle}
+        subtitle={pageLayout.navbar.subtitle}
+        bottomGap={pageLayout.navbar.bottomGap}
+        backMode={pageLayout.navbar.backMode}
         theme={envelope?.page?.theme || 'dark_glass'}
         fontScale={fontScale}
       />
 
       {/* 页面内容滚动区域 */}
-      <ScrollView scrollY={!overlayOpen} className={`page-scroll-body ${overlayOpen ? 'is-overlay-locked' : ''}`.trim()}>
+      <ScrollView
+        scrollY={!overlayOpen}
+        className={`page-scroll-body ${overlayOpen ? 'is-overlay-locked' : ''}`.trim()}
+        style={{
+          padding: contentPaddingStyle(pageLayout.contentPadding),
+          maxWidth: pageLayout.contentMaxWidth > 0 ? `${pageLayout.contentMaxWidth}rpx` : undefined,
+          marginLeft: pageLayout.contentMaxWidth > 0 ? 'auto' : undefined,
+          marginRight: pageLayout.contentMaxWidth > 0 ? 'auto' : undefined
+        }}
+      >
         {/* 1. 加载中骨架占位 */}
         {loading && (
           <View className="sdui-loading-skeleton">
