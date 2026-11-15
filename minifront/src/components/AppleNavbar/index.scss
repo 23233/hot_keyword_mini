@@ -16,9 +16,42 @@
     padding-right: 180rpx;
     box-sizing: border-box;
 
+    /* 左侧返回/回首页按钮，保持 56rpx 触控区并让标题紧跟其后 */
+    .nav-back {
+      width: 56rpx;
+      height: 56rpx;
+      margin-right: 8rpx;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      color: #ffffff;
+      border-radius: 50%;
+    }
+
+    .nav-back-hover {
+      opacity: 0.55;
+    }
+
+    .nav-back-chevron {
+      width: 18rpx;
+      height: 18rpx;
+      border-left: 4rpx solid currentColor;
+      border-bottom: 4rpx solid currentColor;
+      transform: rotate(45deg);
+      margin-left: 6rpx;
+    }
+
+    .nav-back-home {
+      font-size: calc(24rpx * var(--sdui-font-scale, 1));
+      font-weight: 600;
+      color: currentColor;
+    }
+
     .nav-title-group {
       display: flex;
       flex-direction: column;
+      flex: 1;
       min-width: 0;
 
       .nav-title {
@@ -48,6 +81,7 @@
 .apple-navbar-container.theme-light_clean {
   background: rgba(249, 249, 249, 0.96);
   border-bottom-color: #e6e6e6;
+  .apple-navbar-content .nav-back { color: #1a1a1a; }
   .apple-navbar-content .nav-title-group .nav-title { color: #1a1a1a !important; }
   .apple-navbar-content .nav-title-group .nav-subtitle { color: #727680 !important; }
 }

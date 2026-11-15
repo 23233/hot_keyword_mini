@@ -45,6 +45,30 @@ export const AppleNavbar: React.FC<AppleNavbarProps> = ({
     }
   }, [])
 
+  // 读取页面栈决定左侧按钮：首页不显示；有上一页显示返回；分享/扫码直达显示回首页。
+  const navState = useMemo(() => {
+    try {
+      const pages = Taro.getCurrentPages()
+      const current = pages[pages.length - 1] as any
+      // 部分基础库的 route 会带前导斜杠，统一去掉后再判断首页。
+      const route = String(current?.route || '').replace(/^\//, '')
+      const isHome = route === 'pages/index/index'
+      const canGoBack = pages.length > 1
+      return { visible: canGoBack || !isHome, canGoBack }
+    } catch {
+      return { visible: false, canGoBack: false }
+    }
+  }, [])
+
+  // 有上一页时正常返回；无页面栈（分享或扫码直接打开）时回到首页。
+  const handleBack = () => {
+    if (navState.canGoBack) {
+      Taro.navigateBack({ delta: 1 })
+      return
+    }
+    Taro.reLaunch({ url: '/pages/index/index' })
+  }
+
   return (
     <>
       {/* 固定在顶部的导航栏 */}
@@ -56,6 +80,13 @@ export const AppleNavbar: React.FC<AppleNavbarProps> = ({
             height: `${navBarHeight - statusBarHeight}px`
           }}
         >
+          {navState.visible && (
+            <View className='nav-back' hoverClass='nav-back-hover' onClick={handleBack}>
+              {navState.canGoBack
+                ? <View className='nav-back-chevron' />
+                : <Text className='nav-back-home'>首页</Text>}
+            </View>
+          )}
           <View className='nav-title-group'>
             <Text className='nav-title'>{title}</Text>
             {subtitle && <Text className='nav-subtitle'>{subtitle}</Text>}

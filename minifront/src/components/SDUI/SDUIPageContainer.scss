@@ -43,8 +43,13 @@
   &.theme-light_clean .apple-navbar-container { background: rgba(249,249,249,.96); border-bottom-color: #e6e6e6; }
 
   .page-scroll-body {
-    padding: 24rpx 32rpx;
+    padding: 12rpx 32rpx 24rpx;
     box-sizing: border-box;
+  }
+
+  // 首个积木不再叠加顶部外边距，避免导航栏下方出现大片空白。
+  .blocks-container > .sdui-block-wrapper:first-child {
+    margin-top: 0 !important;
   }
 
   // 弹层打开时禁止底层内容滚动（scrollY 已关闭，样式作为 H5 兜底）
