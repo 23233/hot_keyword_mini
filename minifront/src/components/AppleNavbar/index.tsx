@@ -12,6 +12,9 @@ interface AppleNavbarProps {
   fontScale?: number
 }
 
+// 胶囊行下方的额外留白，避免标题与胶囊贴住导航栏底部分割线。
+const NAV_BOTTOM_GAP = 8
+
 export const AppleNavbar: React.FC<AppleNavbarProps> = ({
   title = '热点精选',
   subtitle = '',
@@ -72,7 +75,7 @@ export const AppleNavbar: React.FC<AppleNavbarProps> = ({
   return (
     <>
       {/* 固定在顶部的导航栏 */}
-      <View className={`apple-navbar-container theme-${theme}`} style={{ height: `${navBarHeight}px`, ['--sdui-font-scale' as any]: String(fontScale) }}>
+      <View className={`apple-navbar-container theme-${theme}`} style={{ height: `${navBarHeight + NAV_BOTTOM_GAP}px`, ['--sdui-font-scale' as any]: String(fontScale) }}>
         <View
           className='apple-navbar-content'
           style={{
@@ -96,7 +99,7 @@ export const AppleNavbar: React.FC<AppleNavbarProps> = ({
         </View>
       </View>
       {/* 真实文档流占位块，确保下方任何内容绝不被胶囊和导航栏遮挡 */}
-      <View className='apple-navbar-placeholder' style={{ height: `${navBarHeight}px` }} />
+      <View className='apple-navbar-placeholder' style={{ height: `${navBarHeight + NAV_BOTTOM_GAP}px` }} />
     </>
   )
 }
