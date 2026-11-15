@@ -77,11 +77,12 @@ func TestParsePageLayoutConfigRejectsInvalidValues(t *testing.T) {
 	cases := []string{
 		`{"content_padding":{"top":-1}}`,
 		`{"content_padding":{"right":201}}`,
-		`{"content_max_width":2001}`,
+		`{"content_max_width":1201}`,
 		`{"navbar":{"bottom_gap":41}}`,
 		`{"navbar":{"back_mode":"always"}}`,
 		`{"navbar":{"subtitle":"` + strings.Repeat("字", 65) + `"}}`,
 		`{"unknown_field":1}`,
+		`{"content_padding":{"top":8}} trailing`,
 	}
 	for _, raw := range cases {
 		if _, err := ParsePageLayoutConfig(raw); err == nil {

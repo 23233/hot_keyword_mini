@@ -45,6 +45,19 @@ test('非法 back_mode 回退 auto', () => {
   assert.equal(layout.navbar.backMode, 'auto')
 })
 
+test('越界或负数被收敛到合法区间', () => {
+  const layout = resolvePageLayout({
+    content_padding: { top: -10, right: 9999, bottom: 12.8 },
+    content_max_width: 9999,
+    navbar: { bottom_gap: -1 }
+  })
+  assert.equal(layout.contentPadding.top, 0)
+  assert.equal(layout.contentPadding.right, 200)
+  assert.equal(layout.contentPadding.bottom, 12)
+  assert.equal(layout.contentMaxWidth, 1200)
+  assert.equal(layout.navbar.bottomGap, 0)
+})
+
 test('内容内边距样式按 rpx 输出', () => {
   assert.equal(contentPaddingStyle({ top: 24, right: 32, bottom: 24, left: 32 }), '24rpx 32rpx 24rpx 32rpx')
   assert.equal(contentPaddingStyle({ top: 0, right: 0, bottom: 0, left: 0 }), '0rpx 0rpx 0rpx 0rpx')

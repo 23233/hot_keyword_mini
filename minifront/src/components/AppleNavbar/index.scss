@@ -53,6 +53,12 @@
       flex-direction: column;
       flex: 1;
       min-width: 0;
+      overflow: hidden;
+
+      /* 带副标题时压缩主标题，避免大字号下撑出胶囊行 */
+      &.has-subtitle .nav-title {
+        font-size: calc(28rpx * var(--sdui-font-scale, 1));
+      }
 
       .nav-title {
         font-size: calc(32rpx * var(--sdui-font-scale, 1));
@@ -66,7 +72,7 @@
       }
 
       .nav-subtitle {
-        font-size: calc(20rpx * var(--sdui-font-scale, 1));
+        font-size: 18rpx;
         color: rgba(235, 235, 245, 0.6);
         margin-top: 2rpx;
         max-width: 100%;

@@ -240,7 +240,7 @@ export default function SDUIPageContainer({
         className={`page-scroll-body ${overlayOpen ? 'is-overlay-locked' : ''}`.trim()}
         style={{
           padding: contentPaddingStyle(pageLayout.contentPadding),
-          maxWidth: pageLayout.contentMaxWidth > 0 ? `${pageLayout.contentMaxWidth}rpx` : undefined,
+          maxWidth: pageLayout.contentMaxWidth > 0 ? `${pageLayout.contentMaxWidth}px` : undefined,
           marginLeft: pageLayout.contentMaxWidth > 0 ? 'auto' : undefined,
           marginRight: pageLayout.contentMaxWidth > 0 ? 'auto' : undefined
         }}

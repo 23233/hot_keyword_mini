@@ -248,7 +248,7 @@ export interface PageNavbarLayout {
 export interface PageLayoutConfig {
   // 内容区四周内边距
   content_padding?: PageLayoutInsets
-  // 内容区最大宽度，单位 rpx；0 表示不限制
+  // 内容区最大宽度，单位 px；0 表示不限制
   content_max_width?: number
   // 自定义导航栏参数
   navbar?: PageNavbarLayout

@@ -63,7 +63,7 @@ export const AppleNavbar: React.FC<AppleNavbarProps> = ({
       const route = String(current?.route || '').replace(/^\//, '')
       const isHome = route === 'pages/index/index'
       const canGoBack = pages.length > 1
-      const visible = backMode === 'hide' ? false : backMode === 'show' ? true : (canGoBack || !isHome)
+      const visible = isHome ? false : backMode !== 'hide'
       return { visible, canGoBack }
     } catch {
       return { visible: false, canGoBack: false }
@@ -99,7 +99,7 @@ export const AppleNavbar: React.FC<AppleNavbarProps> = ({
                 : <Text className='nav-back-home'>首页</Text>}
             </View>
           )}
-          <View className='nav-title-group'>
+          <View className={`nav-title-group${subtitle ? ' has-subtitle' : ''}`}>
             <Text className='nav-title'>{title}</Text>
             {subtitle && <Text className='nav-subtitle'>{subtitle}</Text>}
           </View>

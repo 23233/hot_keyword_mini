@@ -1397,7 +1397,10 @@ func (m *MCPService) ExecuteToolWithContext(actorID, tenantID string, scopes []s
 			return nil, err
 		}
 		if _, err := m.sduiService.FindRawDraft(appID, pageID); err != nil {
-			return nil, errors.New("未找到草稿，请先调用 sdui.page.create")
+			// 已发布但尚无草稿的页面允许从线上版本派生草稿；只有页面完全不存在时才要求先创建。
+			if _, pageErr := m.sduiService.GetRawPage(appID, pageID); pageErr != nil {
+				return nil, errors.New("未找到页面或草稿，请先调用 sdui.page.create")
+			}
 		}
 
 		rawOps, ok := args["ops"]
@@ -2048,6 +2051,8 @@ func mcpPageProtocol(page interface{}) map[string]interface{} {
 			}
 		} else if key == "blocks" && result[key] == nil {
 			result[key] = []interface{}{}
+		} else if key == "layout_config" && (result[key] == nil || result[key] == "") {
+			result[key] = map[string]interface{}{}
 		}
 	}
 	return result
@@ -2211,9 +2216,9 @@ func mcpRulesResource() map[string]interface{} {
 		"binding_scopes":      []string{"$entity", "$query", "$item", "$state", "$result", "$page", "$session", "$tenant", "$props"},
 		"block_capabilities":  []string{"visible_when", "repeat", "loading", "empty", "error", "fallback", "events"},
 		"action_capabilities": []string{"condition", "confirm", "on_success", "on_error", "track", "payload"},
-		"page_fields":         map[string]interface{}{"required": []string{"app_id", "page_id", "title", "business_type", "blocks"}, "business_type": []string{"drama", "game", "query", "download", "custom", "ai_breakthrough", "ai_article"}, "intent": []string{"watch", "redeem", "query", "download", "buy", "book", "join"}, "theme": []string{"dark_glass", "light_clean", "cyber_neon"}, "status": []string{"draft", "published", "archived", "reviewing"}, "hidden": "boolean；true 时公开路由、导航和首页目标均不可访问", "authoring_shape": "在 MCP page 参数中 blocks 使用 BlockItem 数组、share_config 使用对象；page.get 额外返回同形态 protocol。数据库 JSON 字符串属于内部存储细节。WebView 动作必须使用 payload.url_key，不能直接传 URL。", "share_access": "share_config.access.mode 可选 public/auth/membership/owner；owner 模式分享路径需带 share_from，接收者与分享者不一致时服务端清空页面并下发提示。", "layout_config": "页面布局配置对象；content_padding(top/right/bottom/left，rpx)、content_max_width(rpx)、navbar(bottom_gap px、subtitle、back_mode auto/show/hide)。未配置字段使用服务端默认值。"},
+		"page_fields":         map[string]interface{}{"required": []string{"app_id", "page_id", "title", "business_type", "blocks"}, "business_type": []string{"drama", "game", "query", "download", "custom", "ai_breakthrough", "ai_article"}, "intent": []string{"watch", "redeem", "query", "download", "buy", "book", "join"}, "theme": []string{"dark_glass", "light_clean", "cyber_neon"}, "status": []string{"draft", "published", "archived", "reviewing"}, "hidden": "boolean；true 时公开路由、导航和首页目标均不可访问", "authoring_shape": "在 MCP page 参数中 blocks 使用 BlockItem 数组、share_config 使用对象；page.get 额外返回同形态 protocol。数据库 JSON 字符串属于内部存储细节。WebView 动作必须使用 payload.url_key，不能直接传 URL。", "share_access": "share_config.access.mode 可选 public/auth/membership/owner；owner 模式分享路径需带 share_from，接收者与分享者不一致时服务端清空页面并下发提示。", "layout_config": "页面布局配置对象；content_padding(top/right/bottom/left，rpx)、content_max_width(px)、navbar(bottom_gap px、subtitle、back_mode auto/show/hide)。未配置字段使用服务端默认值。"},
 		"patch_operations":    []string{"replace: path 支持 /title、/theme、/accent_color、/business_type、/intent、/require_auth、/hidden、/share_config、/layout_config、/keyword、/source、/campaign_id、/expires_at、/blocks 或 /blocks/{block_id}", "add_block: value 为完整且 ID 唯一的 BlockItem", "remove_block: value 为已有积木 ID", "所有 patch 必须提交 page.get 返回的 expected_revision"},
-		"layout_rules":        []string{"layout_config.content_padding 单位 rpx，取值 0-200，默认 24/32/24/32", "layout_config.content_max_width 单位 rpx，取值 0-2000，0 表示不限制", "layout_config.navbar.bottom_gap 单位 px，取值 0-40，默认 8", "layout_config.navbar.back_mode 只能是 auto/show/hide，默认 auto", "layout_config.navbar.subtitle 最多 64 个字符"},
+		"layout_rules":        []string{"layout_config.content_padding 单位 rpx，取值 0-200，默认 24/32/24/32", "layout_config.content_max_width 单位 px，取值 0-1200，0 表示不限制", "layout_config.navbar.bottom_gap 单位 px，取值 0-40，默认 8", "layout_config.navbar.back_mode 只能是 auto/show/hide，默认 auto", "layout_config.navbar.subtitle 最多 64 个字符", "服务端 screenshot 基于 Layout IR，不包含页面级导航栏与内容内边距；布局变更需用开发者工具或真机截图验收"},
 		"request_data_rules":  []string{"优先使用已登记 endpoint", "自定义 URL 只能是同源相对路径且必须命中发布白名单", "endpoint 与 url 必须是字面量，禁止动态拼接", "禁止任意 Authorization、Cookie、内网地址和脚本", "修改/删除请求必须确认并具备幂等策略"},
 		"webview_rules":       []string{"open_webview 只能使用当前 AppID 已登记且启用的 url_key", "登记地址必须是无查询参数的 HTTPS 地址", "生产环境仍需配置微信业务域名白名单"},
 		"image_rules":         []string{"后台图片必须通过预签名 PUT 上传", "对象路径固定使用 miniapps/{app_id}/ 前缀", "页面协议只保存 CDN URL", "禁止第三方示例图片 URL"},

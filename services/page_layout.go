@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"unicode/utf8"
 
@@ -22,9 +23,10 @@ const (
 	defaultNavbarBottomGap      = 8
 	defaultNavbarBackMode       = "auto"
 	maxContentPadding           = 200
-	maxContentMaxWidth          = 2000
-	maxNavbarBottomGap          = 40
-	maxNavbarSubtitleRunes      = 64
+	// content_max_width 使用逻辑像素 px，避免 rpx 随屏幕宽度缩放导致无法形成固定最大宽度。
+	maxContentMaxWidth     = 1200
+	maxNavbarBottomGap     = 40
+	maxNavbarSubtitleRunes = 64
 )
 
 func layoutIntPtr(value int) *int          { return &value }
@@ -59,6 +61,11 @@ func ParsePageLayoutConfig(raw string) (*models.PageLayoutConfig, error) {
 	var config models.PageLayoutConfig
 	if err := decoder.Decode(&config); err != nil {
 		return nil, fmt.Errorf("布局配置格式无效: %w", err)
+	}
+	// 只允许单个 JSON 对象，拒绝对象之后拼接的尾随内容。
+	var trailing interface{}
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		return nil, errors.New("布局配置只能包含一个 JSON 对象")
 	}
 	if err := validatePageLayoutConfig(&config); err != nil {
 		return nil, err
@@ -138,7 +145,7 @@ func validatePageLayoutConfig(config *models.PageLayoutConfig) error {
 		}
 	}
 	if config.ContentMaxWidth != nil && (*config.ContentMaxWidth < 0 || *config.ContentMaxWidth > maxContentMaxWidth) {
-		return fmt.Errorf("布局配置 content_max_width 必须在 0-%d 之间", maxContentMaxWidth)
+		return fmt.Errorf("布局配置 content_max_width 必须在 0-%d 之间（单位 px）", maxContentMaxWidth)
 	}
 	if navbar := config.Navbar; navbar != nil {
 		if navbar.BottomGap != nil && (*navbar.BottomGap < 0 || *navbar.BottomGap > maxNavbarBottomGap) {
