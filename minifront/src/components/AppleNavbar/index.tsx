@@ -76,8 +76,10 @@ export const AppleNavbar: React.FC<AppleNavbarProps> = ({
         <View
           className='apple-navbar-content'
           style={{
+            // 容器使用 border-box：高度取导航栏总高，padding-top 占掉状态栏后，
+            // 剩余内容区正好是一行胶囊高度，标题与胶囊垂直居中对齐。
             paddingTop: `${statusBarHeight}px`,
-            height: `${navBarHeight - statusBarHeight}px`
+            height: `${navBarHeight}px`
           }}
         >
           {navState.visible && (
