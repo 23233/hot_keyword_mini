@@ -1988,7 +1988,7 @@ func decodeMCPPage(value interface{}) (*models.DynamicPage, error) {
 	if err := json.Unmarshal(raw, &object); err != nil {
 		return nil, err
 	}
-	for _, key := range []string{"blocks", "share_config"} {
+	for _, key := range []string{"blocks", "share_config", "layout_config"} {
 		if field, exists := object[key]; exists {
 			if _, alreadyString := field.(string); !alreadyString {
 				encoded, err := json.Marshal(field)

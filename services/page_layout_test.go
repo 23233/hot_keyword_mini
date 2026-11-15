@@ -124,3 +124,30 @@ func TestValidatePageLayoutConfigRaw(t *testing.T) {
 		t.Fatal("非法 back_mode 应返回错误")
 	}
 }
+
+func TestDecodeMCPPageAcceptsLayoutConfigObject(t *testing.T) {
+	page, err := decodeMCPPage(map[string]interface{}{
+		"app_id":  "wx_test",
+		"page_id": "layout_probe",
+		"title":   "布局探针",
+		"status":  "draft",
+		"blocks":  []interface{}{map[string]interface{}{"id": "probe", "type": "text", "props": map[string]interface{}{"content": "hello"}}},
+		"layout_config": map[string]interface{}{
+			"content_max_width": 600,
+			"navbar":            map[string]interface{}{"bottom_gap": 12, "back_mode": "auto"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("decodeMCPPage 应兼容 layout_config 对象: %v", err)
+	}
+	if page.LayoutConfig == "" {
+		t.Fatal("layout_config 对象应被序列化为字符串")
+	}
+	resolved := ResolvePageLayoutConfig(page.LayoutConfig)
+	if got := *resolved.ContentMaxWidth; got != 600 {
+		t.Fatalf("content_max_width = %d, want 600", got)
+	}
+	if got := *resolved.Navbar.BottomGap; got != 12 {
+		t.Fatalf("bottom_gap = %d, want 12", got)
+	}
+}
