@@ -185,13 +185,37 @@ export const DiscussionThreadBlock: React.FC<ContentBlockProps> = ({ block, cont
   const props = block.props || {}
   const fields = props.fields || {}
   const listURL = String(props.list_url || '')
+  const policyURL = String(props.policy_url || '')
+  // enabled 为页面级总开关；policy_url 指向文章详情，用于读取单篇 allow_comments。
+  const enabled = props.enabled !== false
   const [comments, setComments] = useState<RecordValue[]>([])
   const [replies, setReplies] = useState<Record<string, RecordValue[]>>({})
   const [input, setInput] = useState('')
   const [target, setTarget] = useState<RecordValue | null>(null)
   const [sending, setSending] = useState(false)
+  // 未配置策略地址时保持历史行为；配置后以文章 allow_comments 为准。
+  const [policyAllowed, setPolicyAllowed] = useState(!policyURL)
   const load = async () => { if (listURL) setComments(await request<RecordValue[]>({ url: listURL })) }
-  useEffect(() => { load().catch(() => setComments([])) }, [listURL])
+  useEffect(() => {
+    if (!enabled || !policyURL) {
+      setPolicyAllowed(!policyURL)
+      return
+    }
+    let active = true
+    request<RecordValue>({ url: policyURL })
+      .then((value) => {
+        if (!active) return
+        const allow = fieldValue(value, undefined, String(props.policy_field || 'allow_comments'), true)
+        setPolicyAllowed(allow !== false)
+      })
+      // 策略读取失败时保持展示；关闭评论的文章仍会被服务端拒绝提交。
+      .catch(() => { if (active) setPolicyAllowed(true) })
+    return () => { active = false }
+  }, [enabled, policyURL, props.policy_field])
+  useEffect(() => {
+    if (!enabled || !policyAllowed) return
+    load().catch(() => setComments([]))
+  }, [listURL, enabled, policyAllowed])
   const urlFor = (template: any, item: RecordValue) => String(resolveBindingValue(template, { ...context, item }))
   const loadReplies = async (comment: RecordValue) => {
     const id = String(fieldValue(comment, fields, 'key'))
@@ -217,6 +241,8 @@ export const DiscussionThreadBlock: React.FC<ContentBlockProps> = ({ block, cont
       Taro.showToast({ title: props.submitted_text || '已提交', icon: 'none' })
     } catch (err: any) { Taro.showToast({ title: err.message || String(props.submit_error_text || '提交失败'), icon: 'none' }) } finally { setSending(false) }
   }
+  // UGC 展示由页面开关与文章级 allow_comments 双重控制；关闭时整块不渲染，也不发起评论请求。
+  if (!enabled || !policyAllowed) return null
   return <View className="sdui-discussion-thread">
     {props.title && <Text className="sdui-content-section-title">{props.title}</Text>}
     {comments.map((comment) => {
