@@ -44,7 +44,8 @@ func enrichAIBreakthrough(envelope *models.PageResponseEnvelope, appID string, a
 		categoryNames[category.ID] = category.Name
 	}
 	var articles []models.Article
-	_ = db.DB.Where("app_id = ? AND status = ?", appID, "published").Order("published_at desc, id desc").Limit(12).Find(&articles).Error
+	// 资讯站首页与栏目筛选共用同一份 items；上限需覆盖当前内容量，避免旧栏目文章被截断。
+	_ = db.DB.Where("app_id = ? AND status = ?", appID, "published").Order("published_at desc, id desc").Limit(50).Find(&articles).Error
 	items := make([]map[string]interface{}, 0, len(articles))
 	articleService := NewArticleService()
 	for _, article := range articles {
