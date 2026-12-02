@@ -120,7 +120,19 @@ func ResolveWebViewPayload(appID string, payload map[string]interface{}) (map[st
 		resolved[key] = value
 	}
 	resolved["url_key"] = entry.URLKey
-	resolved["url"] = entry.URL
+	targetURL := entry.URL
+	if rawQuery, ok := payload["query"].(map[string]interface{}); ok && len(rawQuery) > 0 {
+		queryParams := make(map[string]string, len(rawQuery))
+		for k, v := range rawQuery {
+			if v != nil {
+				queryParams[k] = fmt.Sprint(v)
+			}
+		}
+		if appended, appendErr := AppendSafeWebViewQuery(targetURL, queryParams); appendErr == nil {
+			targetURL = appended
+		}
+	}
+	resolved["url"] = targetURL
 	return resolved, nil
 }
 

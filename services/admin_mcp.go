@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"hot_keyword/db"
 	"hot_keyword/models"
+	"net/url"
 	"strings"
 	"time"
 
@@ -17,24 +18,35 @@ import (
 // 管理员用户和 MCP Token 永远不在此列表中。
 var AdminMCPOperations = []string{
 	"app.get", "app.save", "capability.get", "capability.save", "webview.get", "webview.save",
+	"upstream.get", "upstream.save", "theme_tokens.get", "theme_tokens.save", "response_interceptors.get", "response_interceptors.save",
+	"upstream_user.list", "upstream_user.import", "gtt.bootstrap_tenant",
 	"product.list", "product.save", "category.list", "category.save", "category.archive",
 	"membership.list", "membership.save", "membership.archive", "article.list", "article.save", "article.archive",
 	"comment.list", "comment.moderate", "operation.list", "config.get", "config.save", "drama.list", "drama.save", "ai_breakthrough.seed",
 }
 
 var adminMCPReadOperations = map[string]bool{
-	"app.get": true, "capability.get": true, "webview.get": true, "product.list": true,
+	"app.get": true, "capability.get": true, "webview.get": true, "upstream.get": true,
+	"theme_tokens.get": true, "response_interceptors.get": true, "upstream_user.list": true, "product.list": true,
 	"category.list": true, "membership.list": true, "article.list": true, "comment.list": true,
 	"operation.list": true, "config.get": true, "drama.list": true,
 }
 
 // ExecuteAdminMCPOperation 通过统一服务层代理管理后台操作，不接受任意 SQL、URL 或脚本。
 func ExecuteAdminMCPOperation(actor, appID, operation string, payload map[string]interface{}) (interface{}, error) {
+	return ExecuteAdminMCPOperationWithTenant(actor, "", appID, operation, payload)
+}
+
+// ExecuteAdminMCPOperationWithTenant 在单租户凭证上下文中代理管理后台操作，阻止单租户凭证修改全局表。
+func ExecuteAdminMCPOperationWithTenant(actor, tenantID, appID, operation string, payload map[string]interface{}) (interface{}, error) {
 	if strings.TrimSpace(actor) == "" || strings.TrimSpace(appID) == "" {
 		return nil, errors.New("操作人和 app_id 不能为空")
 	}
 	if operation == "admin.create" || operation == "admin.update" || operation == "admin.delete" || strings.HasPrefix(operation, "mcp_token.") {
 		return nil, errors.New("MCP 禁止管理员账号和 MCP Token 管理操作")
+	}
+	if strings.TrimSpace(tenantID) != "" && (strings.HasPrefix(operation, "config.") || strings.HasPrefix(operation, "drama.")) {
+		return nil, fmt.Errorf("多租户越权拦截: 单租户凭证禁止访问全局表操作 %s", operation)
 	}
 	if db.DB == nil {
 		return nil, errors.New("数据库未初始化")
@@ -51,7 +63,7 @@ func ExecuteAdminMCPOperation(actor, appID, operation string, payload map[string
 	var app models.MiniApp
 	if err := db.DB.Where("app_id = ?", appID).First(&app).Error; err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, err
-	} else if errors.Is(err, gorm.ErrRecordNotFound) && operation != "app.save" {
+	} else if errors.Is(err, gorm.ErrRecordNotFound) && operation != "app.save" && operation != "gtt.bootstrap_tenant" {
 		return nil, errors.New("小程序不存在")
 	}
 	switch operation {
@@ -63,6 +75,20 @@ func ExecuteAdminMCPOperation(actor, appID, operation string, payload map[string
 			return nil, err
 		}
 		input.AppID = appID
+		// 强制剥离敏感密钥字段，禁止通过 MCP 覆写小程序密钥与微信支付密钥。
+		input.AppSecret = ""
+		input.PaymentMchID = ""
+		input.PaymentMchSerialNo = ""
+		input.PaymentAPIv3Key = ""
+		input.PaymentPrivateKey = ""
+		if strings.TrimSpace(input.CosCdnUrl) != "" {
+			trimmedCDN := strings.TrimRight(strings.TrimSpace(input.CosCdnUrl), "/")
+			cdnURL, err := url.Parse(trimmedCDN)
+			if err != nil || cdnURL.Scheme != "https" || cdnURL.Host == "" || cdnURL.RawQuery != "" || cdnURL.Fragment != "" {
+				return nil, errors.New("图片 CDN 必须是无查询参数的 HTTPS 根地址")
+			}
+			input.CosCdnUrl = trimmedCDN
+		}
 		if err := NewSDUIService().SaveApp(&input); err != nil {
 			return nil, err
 		}
@@ -94,6 +120,73 @@ func ExecuteAdminMCPOperation(actor, appID, operation string, payload map[string
 			return nil, err
 		}
 		return entries, nil
+	case "upstream.get":
+		return ListUpstreamsMasked(appID)
+	case "upstream.save":
+		rawUpstreams := payload["upstreams"]
+		if rawUpstreams == nil {
+			rawUpstreams = payload["configs"]
+		}
+		var configs map[string]APIUpstreamConfig
+		if err := decodePayload(rawUpstreams, &configs); err != nil {
+			return nil, err
+		}
+		if err := SaveUpstreams(appID, configs, actor); err != nil {
+			return nil, err
+		}
+		return ListUpstreamsMasked(appID)
+	case "theme_tokens.get":
+		return GetTenantThemeTokens(appID)
+	case "theme_tokens.save":
+		rawTokens := payload["theme_tokens"]
+		if rawTokens == nil {
+			rawTokens = payload["tokens"]
+		}
+		var tokens map[string]string
+		if err := decodePayload(rawTokens, &tokens); err != nil {
+			return nil, err
+		}
+		if err := SaveTenantThemeTokens(appID, tokens); err != nil {
+			return nil, err
+		}
+		return tokens, nil
+	case "response_interceptors.get":
+		return GetTenantResponseInterceptors(appID)
+	case "response_interceptors.save":
+		rawInterceptors := payload["response_interceptors"]
+		if rawInterceptors == nil {
+			rawInterceptors = payload["interceptors"]
+		}
+		var interceptors []models.ResponseInterceptor
+		if err := decodePayload(rawInterceptors, &interceptors); err != nil {
+			return nil, err
+		}
+		if err := SaveTenantResponseInterceptors(appID, interceptors); err != nil {
+			return nil, err
+		}
+		return interceptors, nil
+	case "upstream_user.list":
+		upstream, _ := payload["upstream"].(string)
+		limit := 50
+		if rawLimit, ok := payload["limit"].(float64); ok && rawLimit > 0 {
+			limit = int(rawLimit)
+		}
+		return ListUpstreamUserLinks(appID, upstream, limit)
+	case "upstream_user.import":
+		upstream, _ := payload["upstream"].(string)
+		rawUsers := payload["users"]
+		if rawUsers == nil {
+			rawUsers = payload["records"]
+		}
+		var records []GTTLegacyUserRecord
+		if err := decodePayload(rawUsers, &records); err != nil {
+			return nil, err
+		}
+		return ImportGTTLegacyUsers(appID, upstream, records)
+	case "gtt.bootstrap_tenant":
+		gttBaseURL := textPayload(payload, "gtt_base_url")
+		overwrite, _ := payload["overwrite"].(bool)
+		return BootstrapGTTTenant(actor, appID, gttBaseURL, overwrite)
 	case "product.list":
 		var rows []models.Product
 		err := db.DB.Where("app_id = ?", appID).Order("id asc").Find(&rows).Error
@@ -103,6 +196,7 @@ func ExecuteAdminMCPOperation(actor, appID, operation string, payload map[string
 		if err := decodePayload(payload, &row); err != nil {
 			return nil, err
 		}
+		row.ID = 0
 		row.AppID = appID
 		if row.SKU == "" || row.Name == "" || row.PriceFen <= 0 {
 			return nil, errors.New("商品 SKU、名称和金额必须有效")
@@ -121,6 +215,7 @@ func ExecuteAdminMCPOperation(actor, appID, operation string, payload map[string
 		if err := decodePayload(payload, &row); err != nil {
 			return nil, err
 		}
+		row.ID = 0
 		row.AppID = appID
 		if row.Slug == "" || row.Name == "" {
 			return nil, errors.New("栏目标识和名称必须有效")
@@ -320,4 +415,165 @@ func saveAdminConfig(payload map[string]interface{}) (interface{}, error) {
 		return nil, result.Error
 	}
 	return getAdminConfig()
+}
+
+// GTTBootstrapReport 表示歌推推租户配置与全量 34 页 SDUI 协议一键初始化的结果报告。
+type GTTBootstrapReport struct {
+	// 租户小程序 AppID
+	AppID string `json:"app_id"`
+	// 生效的歌推推上游服务基础地址
+	GTTBaseURL string `json:"gtt_base_url"`
+	// 本次是否新建了租户记录
+	TenantCreated bool `json:"tenant_created"`
+	// 歌推推全量模板页数
+	TotalPages int `json:"total_pages"`
+	// 本次新创建的页面数
+	CreatedPages int `json:"created_pages"`
+	// 本次覆盖更新的页面数
+	UpdatedPages int `json:"updated_pages"`
+	// 本次跳过保留的已存在页面数
+	SkippedPages int `json:"skipped_pages"`
+	// 已写入或更新的页面 ID 列表
+	SyncedPageIDs []string `json:"synced_page_ids"`
+	// 已存在且未开启 overwrite 而跳过保留的页面 ID 列表
+	SkippedPageIDs []string `json:"skipped_page_ids"`
+}
+
+// BootstrapGTTTenant 幂等一键初始化或同步歌推推租户配置与全部 34 页 SDUI 协议至数据库。
+// 默认 overwrite=false 时跳过已存在的页面，避免覆盖运营人员手工修改后的线上页面。
+func BootstrapGTTTenant(actor, appID, gttBaseURL string, overwrite bool) (*GTTBootstrapReport, error) {
+	cleanAppID := strings.TrimSpace(appID)
+	if cleanAppID == "" {
+		return nil, errors.New("app_id 不能为空")
+	}
+	if db.DB == nil {
+		return nil, errors.New("数据库未初始化")
+	}
+	cleanActor := strings.TrimSpace(actor)
+	if cleanActor == "" {
+		cleanActor = "admin"
+	}
+
+	preset := BuildGTTTenantPreset(cleanAppID, gttBaseURL)
+	sduiService := NewSDUIService()
+
+	// 1. 幂等初始化或补齐租户基础信息，保留已有密钥与 CDN 配置
+	var existingApp models.MiniApp
+	tenantCreated := false
+	err := db.DB.Where("app_id = ?", preset.AppID).First(&existingApp).Error
+	if err != nil {
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, err
+		}
+		tenantCreated = true
+		newApp := models.MiniApp{
+			AppID:          preset.AppID,
+			AppName:        preset.AppName,
+			CurrentPage:    preset.CurrentPage,
+			FallbackPageID: preset.FallbackPageID,
+		}
+		if err := sduiService.SaveApp(&newApp); err != nil {
+			return nil, fmt.Errorf("创建歌推推租户失败: %w", err)
+		}
+	} else if overwrite || strings.TrimSpace(existingApp.CurrentPage) == "" || strings.TrimSpace(existingApp.AppName) == "" {
+		updateApp := existingApp
+		if overwrite || strings.TrimSpace(updateApp.AppName) == "" {
+			updateApp.AppName = preset.AppName
+		}
+		if overwrite || strings.TrimSpace(updateApp.CurrentPage) == "" {
+			updateApp.CurrentPage = preset.CurrentPage
+		}
+		if overwrite || strings.TrimSpace(updateApp.FallbackPageID) == "" {
+			updateApp.FallbackPageID = preset.FallbackPageID
+		}
+		if err := sduiService.SaveApp(&updateApp); err != nil {
+			return nil, fmt.Errorf("更新歌推推租户基础信息失败: %w", err)
+		}
+	}
+
+	// 2. 同步能力矩阵、上游代理、主题令牌、响应拦截器与 WebView 注册表；overwrite=false 时不覆盖已有配置
+	isEmptyJSON := func(raw string) bool {
+		t := strings.TrimSpace(raw)
+		return t == "" || t == "{}" || t == "[]" || t == "null"
+	}
+	if tenantCreated || overwrite || isEmptyJSON(existingApp.CapabilityMatrix) {
+		for capKey, entry := range preset.CapabilityMatrix {
+			if err := ConfigureAppCapability(preset.AppID, capKey, entry, cleanActor); err != nil {
+				return nil, fmt.Errorf("同步能力 %s 失败: %w", capKey, err)
+			}
+		}
+	}
+	if tenantCreated || overwrite || isEmptyJSON(existingApp.APIUpstreams) {
+		if err := SaveUpstreams(preset.AppID, preset.APIUpstreams, cleanActor); err != nil {
+			return nil, fmt.Errorf("同步上游代理配置失败: %w", err)
+		}
+	}
+	if tenantCreated || overwrite || isEmptyJSON(existingApp.ThemeTokens) {
+		if err := SaveTenantThemeTokens(preset.AppID, preset.ThemeTokens); err != nil {
+			return nil, fmt.Errorf("同步主题令牌失败: %w", err)
+		}
+	}
+	if tenantCreated || overwrite || isEmptyJSON(existingApp.ResponseInterceptors) {
+		if err := SaveTenantResponseInterceptors(preset.AppID, preset.ResponseInterceptors); err != nil {
+			return nil, fmt.Errorf("同步响应拦截器失败: %w", err)
+		}
+	}
+	if tenantCreated || overwrite || isEmptyJSON(existingApp.WebViewRegistry) {
+		if err := SaveWebViews(preset.AppID, preset.WebViewRegistry); err != nil {
+			return nil, fmt.Errorf("同步 WebView 注册表失败: %w", err)
+		}
+	}
+
+	// 3. 幂等写入全部 34 页 SDUI 协议（使用 SaveSystemSeedPage 跳过互链校验，严禁向线上表写入空壳占位页）
+	pages := BuildGTTAllPages(preset.AppID)
+	report := &GTTBootstrapReport{
+		AppID:          preset.AppID,
+		GTTBaseURL:     preset.APIUpstreams["gtt_analytics"].BaseURL,
+		TenantCreated:  tenantCreated,
+		TotalPages:     len(pages),
+		SyncedPageIDs:  make([]string, 0, len(pages)),
+		SkippedPageIDs: make([]string, 0),
+	}
+
+	var existingPages []models.DynamicPage
+	if err := db.DB.Select("page_id").Where("app_id = ?", preset.AppID).Find(&existingPages).Error; err != nil {
+		return nil, fmt.Errorf("查询已有页面集合失败: %w", err)
+	}
+	existingSet := make(map[string]bool, len(existingPages))
+	for _, ep := range existingPages {
+		existingSet[strings.ToLower(strings.TrimSpace(ep.PageID))] = true
+	}
+
+	// 逐页执行强协议校验与审计落库（跳过互链校验，避免写入空壳占位页）
+	for _, page := range pages {
+		if page == nil {
+			continue
+		}
+		page.AppID = preset.AppID
+		page.PageID = strings.ToLower(strings.TrimSpace(page.PageID))
+		if page.Status == "" {
+			page.Status = "published"
+		}
+		if existingSet[page.PageID] {
+			if !overwrite {
+				report.SkippedPages++
+				report.SkippedPageIDs = append(report.SkippedPageIDs, page.PageID)
+				continue
+			}
+			if err := sduiService.SaveSystemSeedPage(page, cleanActor, "歌推推 1:1 模板覆盖同步", 0); err != nil {
+				return nil, fmt.Errorf("覆盖更新页面 %s 失败: %w", page.PageID, err)
+			}
+			report.UpdatedPages++
+			report.SyncedPageIDs = append(report.SyncedPageIDs, page.PageID)
+			continue
+		}
+
+		if err := sduiService.SaveSystemSeedPage(page, cleanActor, "歌推推 1:1 模板一键初始化", 0); err != nil {
+			return nil, fmt.Errorf("初始化页面 %s 失败: %w", page.PageID, err)
+		}
+		report.CreatedPages++
+		report.SyncedPageIDs = append(report.SyncedPageIDs, page.PageID)
+	}
+
+	return report, nil
 }

@@ -1,9 +1,10 @@
 // minifront/src/pages/dynamic/index.config.ts
 export default definePageConfig({
-  navigationBarTitleText: '热点精选',
+  navigationBarTitleText: '',
   enableShareAppMessage: true,
   enableShareTimeline: true,
   enablePullDownRefresh: true,
+  enablePageMeta: true,
   navigationStyle: 'custom'
 })
 

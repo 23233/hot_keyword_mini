@@ -1,13 +1,26 @@
 // url.ts
 
+/** 安全解码 URL 组件，遇到非法百分号编码时保留原串不抛异常。 */
+function safeDecodeURIComponent(raw: string): string {
+  try {
+    return decodeURIComponent(raw)
+  } catch {
+    return raw
+  }
+}
+
 /** 在目标路径或查询串中设置参数，保留原 query/hash 并覆盖同名键。 */
 export function setUrlQueryParams(target: string, params: Record<string, string>): string {
-  const [beforeHash, hash = ''] = target.split('#')
-  const [pathPart, rawQuery = ''] = beforeHash.split('?')
+  const hashIdx = target.indexOf('#')
+  const beforeHash = hashIdx >= 0 ? target.slice(0, hashIdx) : target
+  const hash = hashIdx >= 0 ? target.slice(hashIdx + 1) : ''
+  const queryIdx = beforeHash.indexOf('?')
+  const pathPart = queryIdx >= 0 ? beforeHash.slice(0, queryIdx) : beforeHash
+  const rawQuery = queryIdx >= 0 ? beforeHash.slice(queryIdx + 1) : ''
   const entries = new Map<string, string>()
   rawQuery.split('&').filter(Boolean).forEach((pair) => {
     const [rawKey, ...rest] = pair.split('=')
-    entries.set(decodeURIComponent(rawKey), rest.join('='))
+    entries.set(safeDecodeURIComponent(rawKey), rest.join('='))
   })
   Object.entries(params).forEach(([key, value]) => {
     if (value !== undefined && value !== null && String(value) !== '') {

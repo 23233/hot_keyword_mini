@@ -1,11 +1,42 @@
 // minifront/src/utils/action.ts
 import Taro from '@tarojs/taro'
-import { BlockAction } from '../types/sdui'
-import { ensureSession } from './auth'
-import { request } from './request'
+import { BlockAction, ResponseInterceptor } from '../types/sdui'
+import { ensureSession, getStoredSession, getValidAccessToken, loginWithWechat, refreshSession } from './auth'
+import { request, getCurrentAppId } from './request'
 import { evaluateCondition, isKnownScopedPath } from './condition'
-import { resolveRemoteUrl } from '../config/env'
-import { addCartItem, updateCartItem, removeCartItem, clearCart, cartTotals } from './cart'
+import { getBaseUrl, resolveRemoteUrl } from '../config/env'
+import { applyPipes, evaluatePipeExpression } from './pipes'
+import { appStore } from './appStore'
+import { audioPlayer } from './audioPlayer'
+
+// 全局 Loading 引用计数：防止并发 hideLoading 误杀 Taro.showToast
+let activeLoadingCount = 0
+
+/** 引用计数安全展示加载态 */
+export function showSafeLoading(options?: { title?: string; mask?: boolean }): void {
+  activeLoadingCount += 1
+  Taro.showLoading({
+    title: options?.title || '加载中...',
+    mask: options?.mask !== false
+  })
+}
+
+/** 引用计数安全关闭加载态：仅在计数归零时调用 Taro.hideLoading，避免误杀 showToast */
+export function hideSafeLoading(): void {
+  if (activeLoadingCount <= 0) {
+    activeLoadingCount = 0
+    return
+  }
+  activeLoadingCount -= 1
+  if (activeLoadingCount === 0) {
+    Taro.hideLoading()
+  }
+}
+
+/** 重置 Loading 引用计数（仅供单测清理状态使用） */
+export function resetSafeLoadingCount(): void {
+  activeLoadingCount = 0
+}
 
 /**
  * 统一万能交互动作执行上下文
@@ -23,6 +54,8 @@ export interface ActionContext {
   state?: Record<string, any>
   // 响应式状态更新回调 (触发 React 页面重新渲染)
   updateState?: (key: string, value: any) => void
+  // 页面声明式数据源原地更新回调 ($data.* 刷新)
+  updateDataSource?: (key: string, value: any) => void
   // 请求动作关联 block 的状态切换
   blockStates?: Record<string, string>
   setBlockState?: (blockId: string, state: string) => void
@@ -37,22 +70,29 @@ export interface ActionContext {
   capabilities?: string[]
   // 访问者与租户能力摘要；包含已启用的公共能力键
   viewer?: Record<string, any>
+  // 页面声明式数据源结果集合 ($data.*)
+  data?: Record<string, any>
+  // 跨页全局响应式状态快照 ($app.*)
+  app?: Record<string, any>
+  // 运行时环境信息 ($env.*)
+  env?: Record<string, any>
+  $env?: Record<string, any>
+  // 租户本地存储快照 ($storage.*)
+  storage?: Record<string, any>
+  $storage?: Record<string, any>
+  // 异常上下文对象 ($error)
+  error?: any
+  $error?: any
+  // 声明式错误码拦截器列表
+  responseInterceptors?: ResponseInterceptor[]
 }
 
-const isHTTPSURL = (value: unknown): boolean => /^https:\/\/[^/\s?#]+(?:[/?#]\S*)?$/i.test(String(value || ''))
+const isHTTPSURL = (value: unknown): boolean => /^https:\/\/[^/\s?#@]+(?:[/?#]\S*)?$/i.test(String(value || ''))
 const isEndpointName = (value: unknown): boolean => /^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+$/.test(String(value || ''))
 
-// request 动作无 endpoint 时允许命中的同源业务路由前缀白名单
+// request 动作无 endpoint 时允许命中的同源业务路由前缀白名单（放行 /api/v1/ 并配合严格黑名单）
 const ALLOWED_RELATIVE_API_PREFIXES = [
-  '/api/v1/page/',
-  '/api/v1/action/execute',
-  '/api/v1/drama/',
-  '/api/v1/share/card',
-  '/api/v1/articles',
-  '/api/v1/article-categories',
-  '/api/v1/comments',
-  '/api/v1/membership/plans',
-  '/api/v1/membership/orders'
+  '/api/v1/'
 ]
 
 // 无论白名单如何演化都禁止命中的敏感内部路由前缀
@@ -69,20 +109,148 @@ const DENIED_RELATIVE_API_PREFIXES = [
 // 原型污染危险键：协议数据中禁止作为对象键写入或读取
 const UNSAFE_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 
-/** 判断相对请求地址是否落在受控业务路由白名单内 */
-function isAllowedRelativeAPI(targetUrl: string): boolean {
-  if (DENIED_RELATIVE_API_PREFIXES.some((prefix) => targetUrl === prefix || targetUrl.startsWith(`${prefix}/`) || targetUrl.startsWith(`${prefix}?`))) {
-    return false
+// 合法页面标识与本地存储键格式
+const SAFE_PAGE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/
+const SAFE_STORAGE_KEY_RE = /^[a-zA-Z0-9_.:-]{1,64}$/
+
+// audio_play 防快速连点回切竞态的模块级递增纪元
+let audioPlayEpoch = 0
+
+// 按租户隔离的轻量本地存储内存缓存与订阅者集合
+const tenantStorageCache = new Map<string, Record<string, any>>()
+const tenantStorageListeners = new Set<() => void>()
+
+/** 订阅租户本地存储变更（storage_set / storage_remove 时触发） */
+export function subscribeTenantStorage(listener: () => void): () => void {
+  if (typeof listener !== 'function') return () => {}
+  tenantStorageListeners.add(listener)
+  return () => {
+    tenantStorageListeners.delete(listener)
   }
-  return ALLOWED_RELATIVE_API_PREFIXES.some((prefix) => targetUrl === prefix || targetUrl.startsWith(prefix))
 }
 
-function externalUploadHeaders(value: unknown): Record<string, string> {
+/** 通知所有租户本地存储订阅者 */
+function notifyTenantStorageListeners(): void {
+  tenantStorageListeners.forEach((listener) => {
+    try {
+      listener()
+    } catch {
+      // 忽略单个订阅者异常，避免阻断其他订阅者更新
+    }
+  })
+}
+
+/** 按租户懒加载内存缓存 */
+function loadTenantStorageCache(appId: string): Record<string, any> {
+  const existing = tenantStorageCache.get(appId)
+  if (existing) return existing
+  const snapshot: Record<string, any> = {}
+  const prefix = `sdui_kv_${appId}_`
+  try {
+    const info = typeof Taro.getStorageInfoSync === 'function' ? Taro.getStorageInfoSync() : null
+    const keys: string[] = Array.isArray(info?.keys) ? info.keys : []
+    for (const fullKey of keys) {
+      if (typeof fullKey !== 'string' || !fullKey.startsWith(prefix)) continue
+      const rawKey = fullKey.slice(prefix.length)
+      if (!rawKey || UNSAFE_PROTO_KEYS.has(rawKey)) continue
+      try {
+        snapshot[rawKey] = Taro.getStorageSync(fullKey)
+      } catch {
+        // 忽略单个键读取异常
+      }
+    }
+  } catch {
+    // 忽略非小程序环境或存储信息不可用异常
+  }
+  tenantStorageCache.set(appId, snapshot)
+  return snapshot
+}
+
+/**
+ * 读取当前租户隔离的本地持久化快照，供页面容器注入 $storage 作用域
+ */
+export function getTenantStorageSnapshot(): Record<string, any> {
+  const appId = getCurrentAppId() || 'default'
+  return { ...loadTenantStorageCache(appId) }
+}
+
+/** 判断路径是否按 / 边界命中前缀 */
+function matchesPathPrefix(pathname: string, prefix: string): boolean {
+  if (prefix.endsWith('/')) {
+    return pathname.startsWith(prefix)
+  }
+  return pathname === prefix || pathname.startsWith(`${prefix}/`)
+}
+
+/** 判断相对请求地址是否落在受控业务路由白名单内 */
+function isAllowedRelativeAPI(targetUrl: string): boolean {
+  if (!targetUrl || typeof targetUrl !== 'string') return false
+  if (!targetUrl.startsWith('/') || targetUrl.startsWith('//')) return false
+  // 提取纯 pathname（去除 query 与 hash）
+  const cutIdx = targetUrl.search(/[?#]/)
+  const pathname = cutIdx >= 0 ? targetUrl.slice(0, cutIdx) : targetUrl
+  // 拒绝路径穿越、反斜杠、双斜杠、编码穿越与控制字符
+  if (
+    /[\x00-\x1f\x7f]/.test(pathname) ||
+    pathname.includes('..') ||
+    pathname.includes('\\') ||
+    pathname.includes('//') ||
+    /%2e/i.test(pathname) ||
+    /%2f/i.test(pathname)
+  ) {
+    return false
+  }
+  if (DENIED_RELATIVE_API_PREFIXES.some((prefix) => matchesPathPrefix(pathname, prefix))) {
+    return false
+  }
+  return ALLOWED_RELATIVE_API_PREFIXES.some((prefix) => matchesPathPrefix(pathname, prefix))
+}
+
+// 动态请求头严格黑名单（小写匹配）：拦截凭证、租户、代理、传输控制与 SDUI 内部协议头
+const BLOCKED_REQUEST_HEADERS = new Set([
+  'authorization',
+  'cookie',
+  'x-wx-appid',
+  'x-app-id',
+  'host',
+  'x-forwarded-for',
+  'x-real-ip',
+  'x-forwarded-host',
+  'origin',
+  'referer',
+  'content-length',
+  'transfer-encoding',
+  'connection',
+  'proxy-authorization',
+  'content-type',
+  'x-sdui-version',
+  'x-client-version',
+  'x-client-capabilities',
+  'x-admin-token',
+  'x-mcp-token'
+])
+
+const SAFE_HEADER_KEY_RE = /^[a-zA-Z0-9-]+$/
+const UNSAFE_HEADER_VALUE_RE = /[\r\n\x00-\x1f\x7f]/
+const MAX_HEADER_VALUE_LEN = 2048
+
+/** 严格净化动态自定义请求头：校验键名字符集、拦截黑名单头、拒绝控制字符与超长值 */
+export function sanitizeRequestHeaders(
+  value: unknown,
+  options?: { allowContentType?: boolean }
+): Record<string, string> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return {}
-  const blocked = new Set(['authorization', 'cookie', 'x-wx-appid', 'x-app-id'])
+  const allowContentType = options?.allowContentType === true
   const headers: Record<string, string> = {}
-  Object.entries(value as Record<string, unknown>).forEach(([key, item]) => {
-    if (!blocked.has(key.toLowerCase()) && (typeof item === 'string' || typeof item === 'number')) headers[key] = String(item)
+  Object.entries(value as Record<string, unknown>).forEach(([rawKey, item]) => {
+    const key = String(rawKey || '').trim()
+    if (!key || !SAFE_HEADER_KEY_RE.test(key)) return
+    const lowerKey = key.toLowerCase()
+    if (BLOCKED_REQUEST_HEADERS.has(lowerKey) && !(allowContentType && lowerKey === 'content-type')) return
+    if (typeof item !== 'string' && typeof item !== 'number') return
+    const strVal = String(item)
+    if (strVal.length > MAX_HEADER_VALUE_LEN || UNSAFE_HEADER_VALUE_RE.test(strVal)) return
+    headers[key] = strVal
   })
   return headers
 }
@@ -98,40 +266,61 @@ function getByPath(obj: any, path: string): any {
   for (const p of parts) {
     // 阻断原型链危险键读取，避免绑定表达式越界访问内部原型
     if (UNSAFE_PROTO_KEYS.has(p)) return undefined
-    if (curr == null) return undefined
+    if (curr == null || typeof curr !== 'object') return undefined
+    if (!Object.prototype.hasOwnProperty.call(curr, p)) return undefined
     curr = curr[p]
   }
   return curr
 }
 
 /**
+ * 判断对象是否为受控绑定描述（仅允许 { path: "$scope.xxx", pipes?: [...] }，避免把含 path 字段的普通业务对象如 /api/v1/data/query 请求体误判为绑定）
+ */
+function isBindingDescriptor(val: any): boolean {
+  if (!val || typeof val !== 'object' || Array.isArray(val)) return false
+  if (typeof val.path !== 'string' || !isKnownScopedPath(val.path)) return false
+  return Object.keys(val).every((k) => k === 'path' || k === 'pipes')
+}
+
+/**
  * 受控绑定路径求值辅助函数
- * 支持解析 $entity.*, entity.*, $query.*, $item.*, $state.*, $result.*
+ * 支持解析 $entity.*, $data.*, $app.*, $query.*, $item.*, $state.*, $result.* 及受控 Safe Pipes
  */
 export function resolveBindingValue(val: any, context?: ActionContext): any {
   if (val == null) return val
 
-  // 1. 处理显式对象路径形式: { path: "$entity.title" } 或 { path: "entity.title" }
-  if (typeof val === 'object' && val.path && typeof val.path === 'string') {
-    return resolvePathString(val.path, context)
+  // 1. 处理显式对象路径形式: { path: "$entity.title", pipes?: [...] }
+  if (isBindingDescriptor(val)) {
+    const baseVal = resolvePathString(val.path, context)
+    if (Array.isArray(val.pipes) && val.pipes.length > 0) {
+      return applyPipes(baseVal, val.pipes, (p) => resolvePathString(p, context))
+    }
+    return baseVal
   }
 
-  // 2. 处理直接字符串路径形式: "$entity.title", "entity.title", "{{entity.title}}" 或内嵌插值文本 "前缀 {{path}} 后缀"
+  // 2. 处理直接字符串路径形式: "$entity.title", "{{$data.x | format_wan}}" 或内嵌插值文本
   if (typeof val === 'string') {
-    if (val.startsWith('$')) {
+    if (val.startsWith('$') && isKnownScopedPath(val.split('|')[0].trim())) {
+      if (val.includes('|')) {
+        return evaluatePipeExpression(val, (p) => resolvePathString(p, context))
+      }
       return resolvePathString(val, context)
     }
     if (val.startsWith('{{') && val.endsWith('}}') && !val.slice(2, -2).includes('{{')) {
-      const path = val.slice(2, -2).trim()
-      return resolvePathString(path.startsWith('$') ? path : `$${path}`, context)
-    }
-    if (isKnownScopedPath(val)) {
-      return resolvePathString(val, context)
+      const expr = val.slice(2, -2).trim()
+      if (expr.includes('|')) {
+        return evaluatePipeExpression(expr, (p) => resolvePathString(p, context))
+      }
+      return resolvePathString(expr, context)
     }
     if (val.includes('{{') && val.includes('}}')) {
-      return val.replace(/\{\{\s*(\$?[a-zA-Z0-9_.]+)\s*\}\}/g, (_match, path) => {
-        const resolved = resolvePathString(path.startsWith('$') ? path : `$${path}`, context)
-        return resolved !== undefined && resolved !== null ? String(resolved) : _match
+      return val.replace(/\{\{\s*([^{}]+?)\s*\}\}/g, (_match, rawExpr) => {
+        const expr = String(rawExpr || '').trim()
+        const resolved = expr.includes('|')
+          ? evaluatePipeExpression(expr, (p) => resolvePathString(p, context))
+          : resolvePathString(expr, context)
+        if (resolved !== undefined && resolved !== null) return String(resolved)
+        return ''
       })
     }
   }
@@ -140,18 +329,22 @@ export function resolveBindingValue(val: any, context?: ActionContext): any {
 }
 
 function resolvePathString(path: string, context?: ActionContext): any {
-  if (!path) return undefined
-  const normalizedPath = path.startsWith('$') ? path : `$${path}`
-  const segments = normalizedPath.split('.')
+  if (!path || !path.startsWith('$')) return undefined
+  const segments = path.split('.')
   const root = segments[0]
-  const rawRoot = root.startsWith('$') ? root.slice(1) : root
+  const rawRoot = root.slice(1)
+  if (!rawRoot || UNSAFE_PROTO_KEYS.has(rawRoot) || UNSAFE_PROTO_KEYS.has(root)) return undefined
   const ctx = context as Record<string, any> | undefined
   if (!ctx) return undefined
 
-  // 双向兼容：支持 context 中无论以 $xxx 还是以无 $ 存储均能精准读取
-  const scopeVal = ctx[root] ?? ctx[rawRoot] ?? ctx[`$${rawRoot}`]
+  // 支持 context 中以 $xxx 或无 $ 存储的顶层作用域对象，阻断原型链穿透
+  const scopeVal = Object.prototype.hasOwnProperty.call(ctx, root)
+    ? ctx[root]
+    : Object.prototype.hasOwnProperty.call(ctx, rawRoot)
+      ? ctx[rawRoot]
+      : undefined
   if (scopeVal === undefined || scopeVal === null) return undefined
-  return getByPath(scopeVal, normalizedPath.slice(root.length + 1))
+  return getByPath(scopeVal, path.slice(root.length + 1))
 }
 
 /**
@@ -161,7 +354,7 @@ export function resolveObjectBindings(target: any, context?: ActionContext): any
   if (target == null) return target
 
   // 若自身是绑定描述
-  if (typeof target === 'object' && target.path && typeof target.path === 'string') {
+  if (isBindingDescriptor(target)) {
     return resolveBindingValue(target, context)
   }
 
@@ -192,34 +385,59 @@ function resolveActionPayload(payload: Record<string, any>, context?: ActionCont
   Object.keys(payload || {}).forEach((key) => {
     // 阻断原型污染：危险键直接丢弃
     if (UNSAFE_PROTO_KEYS.has(key)) return
-    resolved[key] = key === 'on_success' || key === 'on_error' || key === 'endpoint'
+    resolved[key] = key === 'on_success' || key === 'on_error' || key === 'on_accept' || key === 'on_reject' || key === 'on_complete' || key === 'fallback_action' || key === 'endpoint'
       ? payload[key]
       : resolveObjectBindings(payload[key], context)
   })
   return resolved
 }
 
+// 属于嵌套子积木/插槽/动作的结构键：跳过提前绑定求值，交由子积木或触发时解析
+const STRUCTURAL_PROP_KEYS = new Set([
+  'children',
+  'blocks',
+  'template',
+  'empty_node',
+  'loading',
+  'empty',
+  'error',
+  'fallback',
+  'slots',
+  'action',
+  'change_action',
+  'confirm_action',
+  'close_action',
+  'longpress_action',
+  'scroll_to_lower_action',
+  'scroll_to_upper_action',
+  'refresher_action',
+  'blur_action',
+  'focus_action',
+  'column_change_action',
+  'changing_action'
+])
+
 /**
- * 解析 block 属性但保留嵌套子 block，避免父容器提前消费子项的 $item/$state 绑定。
+ * 解析 block 属性但保留嵌套子 block 与动作结构键，避免父容器提前消费子项的 $item/$state 绑定。
  */
-export function resolveBlockPropsBindings(props: Record<string, any>, context: ActionContext | undefined, blockType: string): Record<string, any> {
-  const tabField = Array.isArray(props.tabs) ? 'tabs' : 'items'
-  const resolve = (value: any, preserveIdentity = false): any => {
+export function resolveBlockPropsBindings(props: Record<string, any>, context: ActionContext | undefined, _blockType?: string): Record<string, any> {
+  const resolve = (value: any): any => {
     if (value == null) return value
-    if (Array.isArray(value)) return value.map(item => resolve(item, preserveIdentity))
+    if (Array.isArray(value)) return value.map(item => resolve(item))
     if (typeof value === 'object') {
-      if (typeof value.type === 'string') return value
-      if (Object.keys(value).length === 1 && typeof value.path === 'string' && isKnownScopedPath(value.path)) {
-        return resolveBindingValue(value.path, context)
+      if (isBindingDescriptor(value)) {
+        return resolveBindingValue(value, context)
       }
       const result: Record<string, any> = {}
       Object.keys(value).forEach((key) => {
         // 阻断原型污染：危险键直接丢弃
         if (UNSAFE_PROTO_KEYS.has(key)) return
-        // 只有 tabs 块直接选项列表的 key/id 属于结构字段。
-        result[key] = preserveIdentity && (key === 'key' || key === 'id')
-          ? value[key]
-          : resolve(value[key], value === props && blockType === 'tabs' && key === tabField)
+        // 跳过明确的子积木/插槽/动作结构键及任意 *_action 后缀键，保留原始定义
+        if (STRUCTURAL_PROP_KEYS.has(key) || /_action$/.test(key)) {
+          result[key] = value[key]
+          return
+        }
+        result[key] = resolve(value[key])
       })
       return result
     }
@@ -286,6 +504,40 @@ async function runPaymentFlow(data: Record<string, any>, idempotencyKey: string)
 // 动作级联链最大执行深度熔断阈值，防止协议配置出环或超深导致死循环
 const MAX_ACTION_CHAIN_DEPTH = 32
 
+// 允许位于 subscribe_message 之前的纯同步动作白名单（不含任何 await）
+const SYNC_SAFE_ACTION_TYPES = new Set([
+  'set_state',
+  'toggle_state',
+  'reset_state',
+  'batch_state',
+  'append_list',
+  'prepend_list',
+  'remove_list_item',
+  'update_list_item',
+  'storage_set',
+  'storage_get',
+  'storage_remove',
+  'set_app_state',
+  'toast',
+  'vibrate',
+  'show_loading',
+  'hide_loading',
+  'show_error_state',
+  'show_empty_state',
+  'show_loading_state',
+  'reset_block_state',
+  'refresh'
+])
+
+/** 同步首拍发起的订阅请求句柄 */
+interface PrestartedSubscribe {
+  skipped: boolean
+  payload: Record<string, any>
+  tmplIds: string[]
+  isWeapp: boolean
+  subscribePromise: Promise<Record<string, any>> | null
+}
+
 /**
  * 批量分发积木事件动作列表 (支持 events.tap 动作序列按序执行、前置失败安全阻断与上下文流转管道)
  */
@@ -301,13 +553,82 @@ export async function dispatchEvents(events?: Record<string, BlockAction[] | Blo
     return false
   }
 
-  let currentContext: ActionContext = { ...context, __chain_depth: chainDepth + 1 } as ActionContext
+  let currentContext: ActionContext = { ...context, __chain_depth: chainDepth } as ActionContext
   let lastResult: any = currentContext.result
 
   if (Array.isArray(target)) {
-    for (const action of target) {
-      const actResult = await dispatchAction(action, currentContext)
-      // 若关键动作执行失败或用户取消，阻断后续强依赖的动作序列
+    // 同步 TAP 手势保护：先识别首位（或纯同步动作之后）的至多 1 个 subscribe_message，
+    // 同步执行前置纯同步动作更新上下文后，再在首拍同步触发 requestSubscribeMessage
+    let prestartedIndex = -1
+    let prestartedSub: PrestartedSubscribe | null = null
+    let syncExecutedEnd = 0
+    let allPrecedingSync = true
+    for (let i = 0; i < target.length; i++) {
+      const act = target[i]
+      if (!act) continue
+      if (act.type === 'subscribe_message') {
+        if (allPrecedingSync && !act.confirm && !act.require_auth) {
+          // 同步执行前置纯同步动作（如 set_state / set_app_state），仅当全部前置动作均可同步预执行完毕才预启订阅
+          let allPreExecuted = true
+          for (let j = 0; j < i; j++) {
+            const preAct = target[j]
+            if (!preAct) continue
+            const preCondition = (preAct as any).when ?? (preAct as any).condition
+            if (preCondition && !evaluateCondition(preCondition, currentContext)) {
+              syncExecutedEnd = j + 1
+              continue
+            }
+            const prePayload = resolveObjectBindings(preAct.payload || {}, currentContext)
+            const preType = String(preAct.type)
+            if (preType === 'set_state') {
+              const key = String(prePayload.key || prePayload.name || prePayload.target || '').trim()
+              const val = prePayload.value !== undefined ? prePayload.value : prePayload.val
+              if (key && !UNSAFE_PROTO_KEYS.has(key)) {
+                currentContext.updateState?.(key, val)
+                currentContext = {
+                  ...currentContext,
+                  state: { ...(currentContext.state || {}), [key]: val }
+                }
+              }
+            } else if (preType === 'set_app_state') {
+              const statePath = String(prePayload.path || prePayload.key || prePayload.name || '').trim()
+              const stateVal = prePayload.value !== undefined ? prePayload.value : prePayload.val
+              if (statePath) {
+                appStore.set(statePath, stateVal)
+                currentContext = {
+                  ...currentContext,
+                  app: appStore.getSnapshot()
+                }
+              }
+            } else {
+              // 遇到未支持同步预执行的动作，放弃预启订阅，留待主循环按序执行
+              allPreExecuted = false
+              break
+            }
+            syncExecutedEnd = j + 1
+          }
+          if (allPreExecuted) {
+            prestartedIndex = i
+            prestartedSub = startSubscribeRequest(act, currentContext)
+            // 防止前置动作阻断时未消费的 subscribePromise 产生 unhandledRejection
+            prestartedSub.subscribePromise?.catch(() => {})
+          }
+        }
+        break
+      }
+      if (act.confirm || act.require_auth || !SYNC_SAFE_ACTION_TYPES.has(String(act.type))) {
+        allPrecedingSync = false
+        break
+      }
+    }
+
+    for (let i = syncExecutedEnd; i < target.length; i++) {
+      const action = target[i]
+      const actResult =
+        i === prestartedIndex && prestartedSub
+          ? await consumeSubscribeRequest(action, prestartedSub, currentContext)
+          : await dispatchAction(action, currentContext)
+      // 若关键动作执行失败或用户取消，阻断后续强依赖的动作序列（包括未消费的订阅回调链）
       if (actResult === false) {
         return false
       }
@@ -325,6 +646,228 @@ export async function dispatchEvents(events?: Record<string, BlockAction[] | Blo
   return lastResult
 }
 
+/** 将单个动作对象或动作数组规整为标准动作列表 */
+function normalizeActionList(raw: any): BlockAction[] {
+  if (Array.isArray(raw)) return raw.filter((item) => item && typeof item === 'object' && item.type)
+  if (raw && typeof raw === 'object' && raw.type) return [raw as BlockAction]
+  return []
+}
+
+/** 同步提取订阅消息模板 ID 列表（兼容字符串与字符串数组，去重并限制最多 3 个） */
+function extractSubscribeTemplateIds(payload: Record<string, any>): string[] {
+  const candidates = [
+    payload.tmpl_ids,
+    payload.template_ids,
+    payload.template_id,
+    payload.tmpl_id,
+    payload.tmplId
+  ]
+  for (const raw of candidates) {
+    if (Array.isArray(raw)) {
+      const list = Array.from(new Set(raw.map((id) => String(id || '').trim()).filter(Boolean))).slice(0, 3)
+      if (list.length > 0) return list
+    } else if (typeof raw === 'string' && raw.trim()) {
+      return [raw.trim()]
+    }
+  }
+  return []
+}
+
+/**
+ * 同步首拍发起微信订阅消息请求（绝不在此前 await，且不执行任何回调链）
+ */
+function startSubscribeRequest(action: BlockAction, context?: ActionContext): PrestartedSubscribe {
+  const subscribeCond = action.when ?? action.condition
+  if (subscribeCond && !evaluateCondition(subscribeCond, context || {})) {
+    return { skipped: true, payload: {}, tmplIds: [], isWeapp: false, subscribePromise: null }
+  }
+
+  const payload = resolveActionPayload(action.payload || {}, context)
+  const tmplIds = extractSubscribeTemplateIds(payload)
+  const isWeapp = Taro.getEnv() === Taro.ENV_TYPE.WEAPP
+
+  let subscribePromise: Promise<Record<string, any>> | null = null
+  if (tmplIds.length > 0 && isWeapp) {
+    subscribePromise = new Promise<Record<string, any>>((resolve, reject) => {
+      try {
+        const maybePromise = Taro.requestSubscribeMessage({
+          tmplIds,
+          success: (res: any) => resolve(res || {}),
+          fail: (err: any) => reject(err)
+        } as any)
+        if (maybePromise && typeof (maybePromise as any).then === 'function') {
+          ;(maybePromise as Promise<any>).then(
+            (res) => resolve(res || {}),
+            (err) => reject(err)
+          )
+        }
+      } catch (syncErr) {
+        reject(syncErr)
+      }
+    })
+  }
+
+  return { skipped: false, payload, tmplIds, isWeapp, subscribePromise }
+}
+
+/**
+ * 使用最新上下文消费订阅消息结果并按序派发 on_accept / on_reject / on_complete 回调链
+ */
+async function consumeSubscribeRequest(
+  action: BlockAction,
+  started: PrestartedSubscribe,
+  context?: ActionContext
+): Promise<any> {
+  if (started.skipped) {
+    return undefined
+  }
+
+  const { payload, tmplIds, isWeapp, subscribePromise } = started
+  const onAcceptActions = normalizeActionList(action.on_accept ?? payload.on_accept)
+  const onRejectActions = normalizeActionList(action.on_reject ?? payload.on_reject)
+  const onSuccessActions = normalizeActionList(action.on_success ?? payload.on_success)
+  const onErrorActions = normalizeActionList(action.on_error ?? payload.on_error)
+  const onCompleteActions = normalizeActionList(action.on_complete ?? payload.on_complete)
+  const isSilent = payload.silent === true
+
+  if (tmplIds.length === 0) {
+    console.warn('subscribe_message 缺少模板 ID (template_id / tmpl_ids)')
+    if (onCompleteActions.length > 0) {
+      await dispatchEvents({ tap: onCompleteActions }, 'tap', context)
+    }
+    return false
+  }
+
+  if (!isWeapp || !subscribePromise) {
+    if (!isSilent && onCompleteActions.length === 0) {
+      Taro.showToast({
+        title: payload.unsupported_toast || '请在微信客户端内完成消息订阅',
+        icon: 'none'
+      })
+    }
+    if (onCompleteActions.length > 0) {
+      await dispatchEvents({ tap: onCompleteActions }, 'tap', context)
+    }
+    return context?.result
+  }
+
+  let actionSuccess = true
+  let actionResult: any = undefined
+  let finalContext: ActionContext = { ...context }
+
+  try {
+    const res = await subscribePromise
+    actionResult = res
+    const acceptedIds = tmplIds.filter((id) => res && res[id] === 'accept')
+    const rejectedIds = tmplIds.filter((id) => !res || res[id] !== 'accept')
+    const acceptedCount = acceptedIds.length
+
+    finalContext = {
+      ...context,
+      state: { ...(context?.state || {}) },
+      updateState: (key: string, value: any) => {
+        finalContext.state = { ...(finalContext.state || {}), [key]: value }
+        context?.updateState?.(key, value)
+      },
+      result: res,
+      $accepted_template_ids: acceptedIds,
+      accepted_template_ids: acceptedIds,
+      $accepted_count: acceptedCount,
+      accepted_count: acceptedCount,
+      $rejected_template_ids: rejectedIds,
+      rejected_template_ids: rejectedIds,
+      $subscribe_result: res,
+      subscribe_result: res
+    } as ActionContext
+
+    if (acceptedCount > 0) {
+      if (onAcceptActions.length > 0) {
+        if ((await dispatchEvents({ tap: onAcceptActions }, 'tap', finalContext)) === false) {
+          actionSuccess = false
+        }
+      } else if (onSuccessActions.length > 0) {
+        if ((await dispatchEvents({ tap: onSuccessActions }, 'tap', finalContext)) === false) {
+          actionSuccess = false
+        }
+      } else if (!isSilent && onCompleteActions.length === 0) {
+        Taro.showToast({
+          title: payload.toast || '订阅完成',
+          icon: 'success'
+        })
+      }
+    } else {
+      if (onRejectActions.length > 0) {
+        if ((await dispatchEvents({ tap: onRejectActions }, 'tap', finalContext)) === false) {
+          actionSuccess = false
+        }
+      } else if (onSuccessActions.length > 0) {
+        // 兼容旧协议：未配置 on_reject 但配置了 on_success 时继续执行 on_success
+        if ((await dispatchEvents({ tap: onSuccessActions }, 'tap', finalContext)) === false) {
+          actionSuccess = false
+        }
+      }
+    }
+  } catch (err: any) {
+    actionSuccess = false
+    finalContext = {
+      ...context,
+      error: err,
+      $accepted_template_ids: [],
+      accepted_template_ids: [],
+      $accepted_count: 0,
+      accepted_count: 0,
+      $rejected_template_ids: tmplIds,
+      rejected_template_ids: tmplIds,
+      $subscribe_result: err,
+      subscribe_result: err
+    } as ActionContext
+
+    if (onErrorActions.length > 0) {
+      await dispatchEvents({ tap: onErrorActions }, 'tap', finalContext)
+    } else if (!isSilent) {
+      console.error('订阅消息失败:', err)
+      Taro.showToast({
+        title: '已取消订阅或订阅未成功',
+        icon: 'none'
+      })
+    }
+  }
+
+  // 搭便车不阻断核心保障：无论接受、拒绝还是 API 报错，均执行 on_complete 主业务链
+  if (onCompleteActions.length > 0) {
+    if ((await dispatchEvents({ tap: onCompleteActions }, 'tap', finalContext)) === false) {
+      return false
+    }
+    return actionResult !== undefined ? actionResult : true
+  }
+
+  return actionSuccess ? (actionResult !== undefined ? actionResult : context?.result) : false
+}
+
+/**
+ * 同步 TAP 手势订阅消息引擎：
+ * 微信硬规则要求 requestSubscribeMessage 必须在 tap 事件同步调用栈（任何 await 之前）直接发起。
+ */
+function runSubscribeMessageAction(action: BlockAction, context?: ActionContext): Promise<any> {
+  const started = startSubscribeRequest(action, context)
+  return consumeSubscribeRequest(action, started, context)
+}
+
+/** 解析非负整数索引（兼容数字与非负整数字符串） */
+function parseNonNegativeIntIndex(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isInteger(value) && value >= 0) {
+    return value
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (/^\d+$/.test(trimmed)) {
+      const parsed = Number(trimmed)
+      if (Number.isSafeInteger(parsed) && parsed >= 0) return parsed
+    }
+  }
+  return undefined
+}
+
 /**
  * 万能原子交互动作分发器 (Action Dispatcher)
  * 支持登录拦截、跨小程序矩阵互跳、微信视频号原生拉起、剪贴板震动与多页面路由流转
@@ -336,9 +879,25 @@ export async function dispatchAction(action?: BlockAction | BlockAction[], conte
   }
   if (!action.type) return undefined
 
-  // 1. 动作执行前置受控条件求值 (若配置了 condition 且条件不满足则中断)
-  if (action.condition) {
-    const isMet = evaluateCondition(action.condition, context || {})
+  // 统一递归深度熔断守卫：覆盖所有动作分发、fallback_action、响应拦截器与级联回调链
+  const chainDepth = Number((context as any)?.__chain_depth) || 0
+  if (chainDepth >= MAX_ACTION_CHAIN_DEPTH) {
+    console.error('[SDUI 动作熔断] 级联链嵌套超过上限，已停止执行后续动作')
+    return false
+  }
+  const nextChainDepth = chainDepth + 1
+  const nextDepthContext = (extra?: Partial<ActionContext> & Record<string, any>): ActionContext =>
+    ({ ...context, ...extra, __chain_depth: nextChainDepth } as ActionContext)
+
+  // 同步 TAP 手势保护：无 confirm/require_auth 时禁止插入任何 await，直接同步发起 Taro.requestSubscribeMessage
+  if (action.type === 'subscribe_message' && !action.confirm && !action.require_auth) {
+    return runSubscribeMessageAction(action, nextDepthContext())
+  }
+
+  // 1. 动作执行前置受控条件求值 (同时支持 when 与 condition)
+  const actionCond = action.when ?? action.condition
+  if (actionCond) {
+    const isMet = evaluateCondition(actionCond, context || {})
     if (!isMet) {
       return undefined
     }
@@ -373,9 +932,9 @@ export async function dispatchAction(action?: BlockAction | BlockAction[], conte
     }
   }
 
-  // 4. 动作数据埋点上报 (track)
-  if (action.track) {
-    console.log('[SDUI Action Track]', action.track.event_name || action.track.event_id, action.track.params)
+  // 配置了 confirm/require_auth 前置门控的 subscribe_message 在门控通过后执行
+  if (action.type === 'subscribe_message') {
+    return runSubscribeMessageAction(action, nextDepthContext())
   }
 
   const payload = resolveActionPayload(action.payload || {}, context)
@@ -384,10 +943,11 @@ export async function dispatchAction(action?: BlockAction | BlockAction[], conte
   let actionResult: any = undefined
 
   try {
-    // 5. 根据标准动作类型执行对应业务逻辑
-    switch (action.type) {
-      // 强制触发登录授权
-      case 'require_auth': {
+    // 5. 根据标准动作类型执行对应业务逻辑（强转 string 以兼容扩展音频快捷动作类型）
+    const actionType = String(action.type)
+    switch (actionType) {
+      // 强制触发登录授权（纯 SDUI 2.0 标准名）
+      case 'wechat_login': {
         if (!(await ensureSession())) throw new Error('微信登录授权未完成')
         break
       }
@@ -395,7 +955,6 @@ export async function dispatchAction(action?: BlockAction | BlockAction[], conte
     // 复制内容至系统剪贴板 (带震动反馈与 Toast 引导)
     case 'copy_text': {
       let textToCopy = payload.text || payload.content || payload.path || ''
-      textToCopy = resolveBindingValue(textToCopy, context)
 
       // 智能兜底: 若未显式提取出文本，但上下文中存在执行结果兑换码，则自动提取该兑换码
       if (!textToCopy && context?.result) {
@@ -422,7 +981,7 @@ export async function dispatchAction(action?: BlockAction | BlockAction[], conte
 
     // 页面内轻提示 (Toast)
     case 'toast': {
-      const msg = resolveBindingValue(payload.text || payload.message || '操作已执行', context)
+      const msg = payload.text || payload.message || payload.title || '操作已执行'
       actionResult = msg
       Taro.showToast({
         title: String(msg),
@@ -446,9 +1005,9 @@ export async function dispatchAction(action?: BlockAction | BlockAction[], conte
 
     // 页面响应式状态设置，原地同步消除时序竞争
     case 'set_state': {
-      const stateKey = payload.key || payload.name || payload.target
-      const stateVal = resolveBindingValue(payload.value !== undefined ? payload.value : payload.val, context)
-      if (stateKey) {
+      const stateKey = String(payload.key || payload.name || payload.target || '').trim()
+      const stateVal = payload.value !== undefined ? payload.value : payload.val
+      if (stateKey && !UNSAFE_PROTO_KEYS.has(stateKey)) {
         if (context) {
           context.state = { ...(context.state || {}), [stateKey]: stateVal }
         }
@@ -462,8 +1021,8 @@ export async function dispatchAction(action?: BlockAction | BlockAction[], conte
 
     // 页面响应式状态反转/折叠切换
     case 'toggle_state': {
-      const stateKey = payload.key || payload.name || payload.target
-      if (stateKey) {
+      const stateKey = String(payload.key || payload.name || payload.target || '').trim()
+      if (stateKey && !UNSAFE_PROTO_KEYS.has(stateKey)) {
         const curr = context?.state?.[stateKey]
         const toggled = !curr
         if (context) {
@@ -479,8 +1038,11 @@ export async function dispatchAction(action?: BlockAction | BlockAction[], conte
 
     // 页面响应式状态重置
     case 'reset_state': {
-      const stateKey = payload.key || payload.name || payload.target
-      const resetKeys = stateKey ? [stateKey] : Object.keys(context?.state || {})
+      const stateKey = String(payload.key || payload.name || payload.target || '').trim()
+      if (stateKey && UNSAFE_PROTO_KEYS.has(stateKey)) {
+        break
+      }
+      const resetKeys = stateKey ? [stateKey] : Object.keys(context?.state || {}).filter((k) => !UNSAFE_PROTO_KEYS.has(k))
       if (context) {
         if (stateKey) {
           context.state = { ...(context.state || {}), [stateKey]: undefined }
@@ -529,24 +1091,378 @@ export async function dispatchAction(action?: BlockAction | BlockAction[], conte
       break
     }
 
-    // 微信小程序多页面路由流转 (万能动态承载页)
-    case 'navigate_page': {
-      const openType = payload.open_type || payload.type
+    // 批量设置多个页面响应式状态
+    case 'batch_state': {
+      const updates = payload.states || payload.values || payload.updates || {}
+      if (updates && typeof updates === 'object' && !Array.isArray(updates)) {
+        const nextState = { ...(context?.state || {}) }
+        for (const [k, val] of Object.entries(updates)) {
+          if (!k || UNSAFE_PROTO_KEYS.has(k)) continue
+          nextState[k] = val
+          context?.updateState?.(k, val)
+        }
+        if (context) context.state = nextState
+        actionResult = updates
+      }
+      break
+    }
+
+    // 向指定状态数组追加列表项（用于分页加载更多）
+    case 'append_list': {
+      const listKey = String(payload.key || payload.state_key || '').trim()
+      const items = payload.items ?? payload.value
+      if (listKey && !UNSAFE_PROTO_KEYS.has(listKey) && Array.isArray(items)) {
+        const prev = Array.isArray(context?.state?.[listKey]) ? context!.state![listKey] : []
+        const merged = [...prev, ...items]
+        if (context) context.state = { ...(context.state || {}), [listKey]: merged }
+        context?.updateState?.(listKey, merged)
+        actionResult = { key: listKey, count: merged.length }
+      }
+      break
+    }
+
+    // 向指定状态数组头部插入列表项
+    case 'prepend_list': {
+      const listKey = String(payload.key || payload.state_key || '').trim()
+      const rawItems = payload.items !== undefined ? payload.items : payload.value
+      const items = Array.isArray(rawItems) ? rawItems : (rawItems != null ? [rawItems] : [])
+      if (listKey && !UNSAFE_PROTO_KEYS.has(listKey) && items.length > 0) {
+        const prev = Array.isArray(context?.state?.[listKey]) ? context!.state![listKey] : []
+        const merged = [...items, ...prev]
+        if (context) context.state = { ...(context.state || {}), [listKey]: merged }
+        context?.updateState?.(listKey, merged)
+        actionResult = { key: listKey, count: merged.length }
+      }
+      break
+    }
+
+    // 从指定状态数组中移除匹配项（支持 index 或 match_field/match_value 或 id）
+    case 'remove_list_item': {
+      const listKey = String(payload.key || payload.state_key || '').trim()
+      if (listKey && !UNSAFE_PROTO_KEYS.has(listKey)) {
+        const prev = Array.isArray(context?.state?.[listKey]) ? context!.state![listKey] : []
+        let next = prev
+        const targetIndex = parseNonNegativeIntIndex(payload.index)
+        if (targetIndex !== undefined && targetIndex < prev.length) {
+          next = prev.filter((_: any, i: number) => i !== targetIndex)
+        } else {
+          const matchField = String(payload.match_field || payload.field || (payload.id !== undefined ? 'id' : '')).trim()
+          const matchValue = payload.match_value !== undefined ? payload.match_value : (payload.value !== undefined ? payload.value : payload.id)
+          if (matchValue !== undefined && matchValue !== null) {
+            if (matchField && !UNSAFE_PROTO_KEYS.has(matchField)) {
+              next = prev.filter((item: any) => !(item && typeof item === 'object' && Object.prototype.hasOwnProperty.call(item, matchField) && String(item[matchField]) === String(matchValue)))
+            } else if (!matchField) {
+              next = prev.filter((item: any) => String(item) !== String(matchValue))
+            }
+          }
+        }
+        if (context) context.state = { ...(context.state || {}), [listKey]: next }
+        context?.updateState?.(listKey, next)
+        actionResult = { key: listKey, count: next.length }
+      }
+      break
+    }
+
+    // 更新指定状态数组中的匹配项（支持 index 或 match_field/match_value 或 id）
+    case 'update_list_item': {
+      const listKey = String(payload.key || payload.state_key || '').trim()
+      const patch = payload.patch ?? payload.value
+      if (listKey && !UNSAFE_PROTO_KEYS.has(listKey) && patch !== undefined) {
+        const prev = Array.isArray(context?.state?.[listKey]) ? context!.state![listKey] : []
+        const applyPatch = (item: any): any => {
+          if (item && typeof item === 'object' && !Array.isArray(item) && patch && typeof patch === 'object' && !Array.isArray(patch)) {
+            const safePatch: Record<string, any> = {}
+            for (const [k, v] of Object.entries(patch)) {
+              if (!UNSAFE_PROTO_KEYS.has(k)) safePatch[k] = v
+            }
+            return { ...item, ...safePatch }
+          }
+          return patch
+        }
+        let next = prev
+        const targetIndex = parseNonNegativeIntIndex(payload.index)
+        if (targetIndex !== undefined && targetIndex < prev.length) {
+          next = prev.map((item: any, i: number) => (i === targetIndex ? applyPatch(item) : item))
+        } else {
+          const matchField = String(payload.match_field || payload.field || (payload.id !== undefined ? 'id' : '')).trim()
+          const matchValue = payload.match_value !== undefined ? payload.match_value : payload.id
+          if (matchField && !UNSAFE_PROTO_KEYS.has(matchField) && matchValue !== undefined && matchValue !== null) {
+            next = prev.map((item: any) =>
+              item && typeof item === 'object' && Object.prototype.hasOwnProperty.call(item, matchField) && String(item[matchField]) === String(matchValue)
+                ? applyPatch(item)
+                : item
+            )
+          }
+        }
+        if (context) context.state = { ...(context.state || {}), [listKey]: next }
+        context?.updateState?.(listKey, next)
+        actionResult = { key: listKey, count: next.length }
+      }
+      break
+    }
+
+    // 本地持久化读取、写入与删除（强制按租户 AppID 命名空间隔离并校验键格式）
+    case 'storage_get': {
+      const sKey = String(payload.key || '').trim()
+      if (!sKey || !SAFE_STORAGE_KEY_RE.test(sKey) || UNSAFE_PROTO_KEYS.has(sKey)) {
+        actionSuccess = false
+        break
+      }
+      const appId = getCurrentAppId() || 'default'
+      const namespacedKey = `sdui_kv_${appId}_${sKey}`
+      let sVal: any = undefined
+      try {
+        sVal = Taro.getStorageSync(namespacedKey)
+      } catch {
+        sVal = undefined
+      }
+      if ((sVal === '' || sVal === undefined || sVal === null) && payload.default !== undefined) {
+        sVal = payload.default
+      }
+      const saveAs = String(payload.save_as || '').trim()
+      if (saveAs && !UNSAFE_PROTO_KEYS.has(saveAs)) {
+        if (context) context.state = { ...(context.state || {}), [saveAs]: sVal }
+        context?.updateState?.(saveAs, sVal)
+      }
+      actionResult = { key: sKey, storage_key: namespacedKey, value: sVal }
+      break
+    }
+    case 'storage_set': {
+      const sKey = String(payload.key || '').trim()
+      if (!sKey || !SAFE_STORAGE_KEY_RE.test(sKey) || UNSAFE_PROTO_KEYS.has(sKey)) {
+        actionSuccess = false
+        break
+      }
+      const appId = getCurrentAppId() || 'default'
+      const namespacedKey = `sdui_kv_${appId}_${sKey}`
+      const sVal = payload.value
+      Taro.setStorageSync(namespacedKey, sVal)
+      const cache = loadTenantStorageCache(appId)
+      cache[sKey] = sVal
+      const snapshot = { ...cache }
+      if (context) {
+        context.storage = snapshot
+        context.$storage = snapshot
+      }
+      notifyTenantStorageListeners()
+      actionResult = { key: sKey, storage_key: namespacedKey, value: sVal }
+      break
+    }
+    case 'storage_remove': {
+      const sKey = String(payload.key || '').trim()
+      if (!sKey || !SAFE_STORAGE_KEY_RE.test(sKey) || UNSAFE_PROTO_KEYS.has(sKey)) {
+        actionSuccess = false
+        break
+      }
+      const appId = getCurrentAppId() || 'default'
+      const namespacedKey = `sdui_kv_${appId}_${sKey}`
+      Taro.removeStorageSync(namespacedKey)
+      const cache = loadTenantStorageCache(appId)
+      delete cache[sKey]
+      const snapshot = { ...cache }
+      if (context) {
+        context.storage = snapshot
+        context.$storage = snapshot
+      }
+      notifyTenantStorageListeners()
+      actionResult = { key: sKey, storage_key: namespacedKey, removed: true }
+      break
+    }
+
+    // 系统交互：确认框 / 底部操作菜单 / 震动 / 扫码 / 拨打电话
+    case 'confirm': {
+      const modalRes = await Taro.showModal({
+        title: String(payload.title || '提示'),
+        content: String(payload.content || payload.message || ''),
+        confirmText: String(payload.confirm_text || '确定'),
+        cancelText: String(payload.cancel_text || '取消')
+      })
+      actionResult = { confirm: modalRes.confirm }
+      if (!modalRes.confirm) actionSuccess = false
+      break
+    }
+    case 'action_sheet': {
+      const itemList = Array.isArray(payload.items)
+        ? payload.items.map((x: any) => String(typeof x === 'object' ? (x.label || x.title || '') : x))
+        : (Array.isArray(payload.item_list) ? payload.item_list.map(String) : [])
+      if (itemList.length > 0) {
+        const res = await Taro.showActionSheet({ itemList })
+        actionResult = { tapIndex: res.tapIndex, item: payload.items?.[res.tapIndex] ?? itemList[res.tapIndex] }
+      }
+      break
+    }
+    case 'vibrate': {
+      if (payload.long) {
+        Taro.vibrateLong()
+      } else {
+        Taro.vibrateShort({ type: payload.type || 'medium' })
+      }
+      break
+    }
+    case 'scan_code': {
+      const scanRes = await Taro.scanCode({ onlyFromCamera: Boolean(payload.only_from_camera) })
+      actionResult = { result: scanRes.result, scanType: scanRes.scanType }
+      const saveAsKey = String(payload.save_as || '').trim()
+      if (saveAsKey && !UNSAFE_PROTO_KEYS.has(saveAsKey)) {
+        if (context) context.state = { ...(context.state || {}), [saveAsKey]: scanRes.result }
+        context?.updateState?.(saveAsKey, scanRes.result)
+      }
+      break
+    }
+    case 'make_phone_call': {
+      const phoneNumber = String(payload.phone_number || payload.phone || '').trim()
+      if (!phoneNumber) {
+        actionSuccess = false
+        break
+      }
+      await Taro.makePhoneCall({ phoneNumber })
+      break
+    }
+
+    // 页面滚动、动态导航栏、延时与加载态控制
+    case 'page_scroll_to': {
+      const scrollOpts: Record<string, any> = {
+        duration: Number.isFinite(Number(payload.duration)) ? Math.max(0, Number(payload.duration)) : 300
+      }
+      if (payload.selector && typeof payload.selector === 'string') {
+        scrollOpts.selector = payload.selector
+      } else {
+        scrollOpts.scrollTop = Number.isFinite(Number(payload.scroll_top ?? payload.scrollTop ?? 0))
+          ? Math.max(0, Number(payload.scroll_top ?? payload.scrollTop ?? 0))
+          : 0
+      }
+      if (typeof Taro.pageScrollTo === 'function') {
+        await Taro.pageScrollTo(scrollOpts as any)
+      }
+      actionResult = scrollOpts
+      break
+    }
+    case 'set_navigation_bar': {
+      if (payload.title && typeof Taro.setNavigationBarTitle === 'function') {
+        await Taro.setNavigationBarTitle({ title: String(payload.title) })
+      }
+      const frontColor = payload.front_color || payload.frontColor
+      const backgroundColor = payload.background_color || payload.backgroundColor
+      if (frontColor && backgroundColor && typeof Taro.setNavigationBarColor === 'function') {
+        await Taro.setNavigationBarColor({
+          frontColor: String(frontColor),
+          backgroundColor: String(backgroundColor),
+          animation: payload.animation
+        } as any)
+      }
+      actionResult = { title: payload.title, frontColor, backgroundColor }
+      break
+    }
+    case 'delay': {
+      const rawMs = Number(payload.ms ?? payload.duration ?? 0)
+      const ms = Number.isFinite(rawMs) ? Math.max(0, Math.min(30000, Math.floor(rawMs))) : 0
+      if (ms > 0) {
+        await new Promise((resolve) => setTimeout(resolve, ms))
+      }
+      actionResult = { delayed_ms: ms }
+      break
+    }
+    case 'show_loading': {
+      showSafeLoading({
+        title: String(payload.title || payload.text || '加载中...'),
+        mask: payload.mask !== false
+      })
+      actionResult = { loading: true }
+      break
+    }
+    case 'hide_loading': {
+      hideSafeLoading()
+      actionResult = { loading: false }
+      break
+    }
+
+    // 微信小程序多页面路由流转 (万能动态承载页，支持 navigate / navigate_back / redirect / relaunch / back 与 /subgames/ 原生分包路径)
+    case 'navigate':
+    case 'navigate_back':
+    case 'redirect':
+    case 'relaunch':
+    case 'back': {
+      const openType = actionType === 'back' || actionType === 'navigate_back'
+        ? 'back'
+        : actionType === 'redirect'
+          ? 'redirect'
+          : actionType === 'relaunch'
+            ? 'reLaunch'
+            : (payload.open_type || payload.type)
       if (openType === 'back' || payload.delta) {
-        Taro.navigateBack({ delta: Number(payload.delta) || 1 })
+        const pages = typeof Taro.getCurrentPages === 'function' ? Taro.getCurrentPages() : null
+        if (Array.isArray(pages) && pages.length <= 1) {
+          Taro.reLaunch({ url: '/pages/index/index' })
+        } else {
+          Taro.navigateBack({ delta: Number(payload.delta) || 1 })
+        }
         break
       }
 
-      const targetPageId = payload.page_id || 'home'
+      // 放行 /subgames/ 原生分包路径（拒绝路径穿越与控制字符）
+      const rawSubgameUrl = String(payload.url || payload.path || '').trim()
+      if (rawSubgameUrl.startsWith('/subgames/')) {
+        if (rawSubgameUrl.includes('..') || rawSubgameUrl.includes('\\') || /[\x00-\x1f\x7f]/.test(rawSubgameUrl)) {
+          console.error(`[安全拦截] navigate 拒绝非法分包路径: ${rawSubgameUrl}`)
+          Taro.showToast({ title: '目标页面路径无效', icon: 'none' })
+          actionSuccess = false
+          break
+        }
+        let targetUrl = rawSubgameUrl
+        if (payload.query && typeof payload.query === 'object') {
+          const extraParts: string[] = []
+          Object.entries(payload.query).forEach(([k, v]) => {
+            if (v !== undefined && v !== null) {
+              extraParts.push(`${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`)
+            }
+          })
+          if (extraParts.length > 0) {
+            targetUrl += (targetUrl.includes('?') ? '&' : '?') + extraParts.join('&')
+          }
+        }
+        if (openType === 'reLaunch') {
+          Taro.reLaunch({ url: targetUrl })
+        } else if (openType === 'redirect') {
+          Taro.redirectTo({ url: targetUrl })
+        } else {
+          Taro.navigateTo({
+            url: targetUrl,
+            fail: (err) => {
+              console.warn('分包页面 navigateTo 失败，尝试以 redirectTo 打开:', err)
+              Taro.redirectTo({ url: targetUrl })
+            }
+          })
+        }
+        break
+      }
+
+      // 支持 route_map + route_key 条件分流路由，优先按映射决定目标 page_id
+      let targetPageId = String(payload.page_id || 'home').trim()
+      if (payload.route_map && typeof payload.route_map === 'object' && !Array.isArray(payload.route_map)) {
+        const rawRouteKey = payload.route_key !== undefined ? payload.route_key : ''
+        const routeKey = String(rawRouteKey ?? '').trim()
+        const mappedPageId = routeKey && !UNSAFE_PROTO_KEYS.has(routeKey) && Object.prototype.hasOwnProperty.call(payload.route_map, routeKey)
+          ? payload.route_map[routeKey]
+          : undefined
+        if (typeof mappedPageId === 'string' && mappedPageId.trim()) {
+          targetPageId = mappedPageId.trim()
+        }
+      }
+      if (!SAFE_PAGE_ID_RE.test(targetPageId)) {
+        console.error(`[安全拦截] navigate_page 拒绝非法 page_id: ${targetPageId}`)
+        Taro.showToast({ title: '目标页面标识无效', icon: 'none' })
+        actionSuccess = false
+        break
+      }
       const queryParts: string[] = [`page_id=${encodeURIComponent(targetPageId)}`]
 
       if (payload.id) {
-        queryParts.push(`id=${encodeURIComponent(String(resolveBindingValue(payload.id, context)))}`)
+        queryParts.push(`id=${encodeURIComponent(String(payload.id))}`)
       }
       if (payload.query && typeof payload.query === 'object') {
         Object.entries(payload.query).forEach(([k, v]) => {
           if (v !== undefined && v !== null) {
-            queryParts.push(`${encodeURIComponent(k)}=${encodeURIComponent(String(resolveBindingValue(v, context)))}`)
+            queryParts.push(`${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`)
           }
         })
       }
@@ -576,35 +1492,9 @@ export async function dispatchAction(action?: BlockAction | BlockAction[], conte
       break
     }
 
-    // 微信视频号动态原生拉起 (调起微信原生剧场)
-    case 'open_channels_activity': {
-      const feedId = String(resolveBindingValue(payload.feed_id || payload.feedId, context) || '')
-      const finderUserName = String(resolveBindingValue(payload.finder_user_name || payload.finderUserName, context) || '')
-
-      if (!feedId || !finderUserName) {
-        Taro.showToast({ title: '视频号参数未配置完整', icon: 'none' })
-        actionSuccess = false
-        break
-      }
-
-      const isWeapp = Taro.getEnv() === Taro.ENV_TYPE.WEAPP
-      if (isWeapp && typeof (wx as any) !== 'undefined' && typeof (wx as any).openChannelsActivity === 'function') {
-        await new Promise<void>((resolve, reject) => {
-          ;(wx as any).openChannelsActivity({
-            feedId, finderUserName,
-            success: () => resolve(),
-            fail: (err: any) => reject(new Error(err?.errMsg || '拉起视频号失败'))
-          })
-        })
-      } else {
-        throw new Error('当前环境不支持视频号动态')
-      }
-      break
-    }
-
     // 跨小程序矩阵跳转 (流量互导与分流承接)
-    case 'open_mini_program': {
-      const targetAppId = String(resolveBindingValue(payload.target_app_id || payload.app_id || payload.appId, context) || '')
+    case 'open_miniprogram': {
+      const targetAppId = String(payload.target_app_id || payload.app_id || payload.appId || '')
       if (!targetAppId) {
         Taro.showToast({ title: '目标小程序 AppID 未指定', icon: 'none' })
         actionSuccess = false
@@ -625,7 +1515,7 @@ export async function dispatchAction(action?: BlockAction | BlockAction[], conte
       break
     }
 
-    // 网页 WebView H5 直达打开：客户端只传 url_key，由 WebView 页面向服务端解析受控地址。
+    // 网页 WebView H5 直达打开：客户端只传 url_key，由 WebView 页面向服务端解析受控地址，并透传 query / params。
     case 'open_webview': {
       const urlKey = String(payload.url_key || '')
       if (!urlKey) {
@@ -635,8 +1525,23 @@ export async function dispatchAction(action?: BlockAction | BlockAction[], conte
       }
       const authFlag = action.require_auth ? '1' : '0'
       const pageTheme = String((context?.page as any)?.theme || '')
+      const webviewQuery: string[] = [
+        `url_key=${encodeURIComponent(urlKey)}`,
+        `title=${encodeURIComponent(payload.title || '')}`,
+        `auth=${authFlag}`,
+        `theme=${encodeURIComponent(pageTheme)}`
+      ]
+      const reservedWebviewKeys = new Set(['url_key', 'title', 'auth', 'theme'])
+      const extraQueryObj = {
+        ...(payload.params && typeof payload.params === 'object' && !Array.isArray(payload.params) ? payload.params : {}),
+        ...(payload.query && typeof payload.query === 'object' && !Array.isArray(payload.query) ? payload.query : {})
+      }
+      Object.entries(extraQueryObj).forEach(([k, v]) => {
+        if (!k || reservedWebviewKeys.has(k) || UNSAFE_PROTO_KEYS.has(k) || v === undefined || v === null) return
+        webviewQuery.push(`${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`)
+      })
       Taro.navigateTo({
-        url: `/pages/webview/index?url_key=${encodeURIComponent(urlKey)}&title=${encodeURIComponent(payload.title || '')}&auth=${authFlag}&theme=${encodeURIComponent(pageTheme)}`
+        url: `/pages/webview/index?${webviewQuery.join('&')}`
       })
       break
     }
@@ -658,8 +1563,7 @@ export async function dispatchAction(action?: BlockAction | BlockAction[], conte
     }
 
     // 异步受控业务数据请求与事务触发 (支持 path_params / query / body / response / timeout / on_error 完整规范)
-    case 'request':
-    case 'request_data': {
+    case 'request': {
       const endpoint = payload.endpoint || action.endpoint || (action as any).endpoint || ''
       let targetUrl = payload.url || action.url || (action as any).url || '/api/v1/action/execute'
       const method = endpoint ? 'POST' : (payload.method || 'POST').toUpperCase()
@@ -672,168 +1576,223 @@ export async function dispatchAction(action?: BlockAction | BlockAction[], conte
         actionSuccess = false
         break
       }
-      if (stateTarget && context?.setBlockState) context.setBlockState(stateTarget, 'loading')
+      let loadingShown = false
+      try {
+        if (stateTarget && context?.setBlockState) context.setBlockState(stateTarget, 'loading')
 
-      // 1. 严格端点安全白名单门禁: endpoint 优先；若为自定义 url 必须为同源且命中受控业务路由白名单
-      if (endpoint) {
-        targetUrl = '/api/v1/action/execute'
-      } else {
-        const isRelative = targetUrl.startsWith('/') && !targetUrl.startsWith('//')
-        if (!isRelative || !isAllowedRelativeAPI(targetUrl)) {
-          console.error(`[安全拦截] request_data 拒绝未授权的请求地址: ${targetUrl}`)
+        // 1. 严格端点安全白名单门禁: endpoint 优先；若为自定义 url 必须为同源且命中受控业务路由白名单
+        if (endpoint) {
+          targetUrl = '/api/v1/action/execute'
+        } else {
+          const isRelative = targetUrl.startsWith('/') && !targetUrl.startsWith('//')
+          if (!isRelative || !isAllowedRelativeAPI(targetUrl)) {
+            console.error(`[安全拦截] request_data 拒绝未授权的请求地址: ${targetUrl}`)
+            Taro.showToast({ title: '非法请求端点被拦截', icon: 'none' })
+            if (stateTarget && context?.setBlockState) context.setBlockState(stateTarget, 'error')
+            actionSuccess = false
+            break
+          }
+        }
+
+        // 2. 提取已解析的 path_params、query 与 body（payload 已在入口统一解析，不再二次求值）
+        const resolvedPathParams = payload.path_params || {}
+        const resolvedQuery = payload.query || {}
+
+        // 智能提取请求体: 优先读取 payload.body、payload.payload 或 payload.data; 若未显式包裹，则提取 payload 顶层业务参数
+        let rawBody = payload.body ?? payload.payload ?? payload.data
+        if (!rawBody || (typeof rawBody === 'object' && Object.keys(rawBody).length === 0)) {
+          const reservedKeys = new Set([
+            'endpoint', 'url', 'method', 'idempotency_key', 'timeout_ms', 'timeout',
+            'target', 'response', 'on_success', 'on_error', 'path_params', 'query', 'headers',
+            'body', 'payload', 'data', 'require_auth', 'save_as', 'save_to_data', 'data_path', 'silent',
+            'append', 'append_field'
+          ])
+          const extracted: Record<string, any> = {}
+          for (const [k, v] of Object.entries(payload)) {
+            if (!reservedKeys.has(k)) {
+              extracted[k] = v
+            }
+          }
+          if (Object.keys(extracted).length > 0) {
+            rawBody = extracted
+          }
+        }
+
+        let resolvedBody = rawBody || {}
+        if (typeof resolvedBody !== 'object' || resolvedBody === null) {
+          resolvedBody = {}
+        }
+
+        // 3. 处理 URL 路径参数替换 (如 /api/v1/actions/game/{game_id}/redeem)；使用字符串替换避免键名注入正则元字符
+        if (resolvedPathParams && typeof resolvedPathParams === 'object') {
+          for (const [k, v] of Object.entries(resolvedPathParams)) {
+            if (!k || UNSAFE_PROTO_KEYS.has(k)) continue
+            targetUrl = targetUrl.split(`{${k}}`).join(encodeURIComponent(String(v)))
+          }
+        }
+
+        // 替换 path_params 后执行二次白名单与路径穿越校验
+        if (!endpoint && !isAllowedRelativeAPI(targetUrl)) {
+          console.error(`[安全拦截] request_data 路径参数替换后触发非法地址拦截: ${targetUrl}`)
           Taro.showToast({ title: '非法请求端点被拦截', icon: 'none' })
           if (stateTarget && context?.setBlockState) context.setBlockState(stateTarget, 'error')
           actionSuccess = false
           break
         }
-      }
 
-      // 2. 递归求值解析 path_params、query 与 body
-      const resolvedPathParams = resolveObjectBindings(payload.path_params || {}, context)
-      const resolvedQuery = resolveObjectBindings(payload.query || {}, context)
-
-      // 智能提取请求体: 优先读取 payload.body 或 payload.payload; 若未显式包裹，则提取 payload 顶层业务参数
-      let rawBody = payload.body ?? payload.payload
-      if (!rawBody || (typeof rawBody === 'object' && Object.keys(rawBody).length === 0)) {
-        const reservedKeys = new Set([
-          'endpoint', 'url', 'method', 'idempotency_key', 'timeout_ms', 'timeout',
-          'target', 'response', 'on_success', 'on_error', 'path_params', 'query',
-          'body', 'payload', 'require_auth'
-        ])
-        const extracted: Record<string, any> = {}
-        for (const [k, v] of Object.entries(payload)) {
-          if (!reservedKeys.has(k)) {
-            extracted[k] = v
-          }
+        // 4. 拼接 Query 参数
+        if (resolvedQuery && Object.keys(resolvedQuery).length > 0) {
+          const queryParts = Object.entries(resolvedQuery).map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`)
+          targetUrl += (targetUrl.includes('?') ? '&' : '?') + queryParts.join('&')
         }
-        if (Object.keys(extracted).length > 0) {
-          rawBody = extracted
-        }
-      }
 
-      let resolvedBody = resolveObjectBindings(rawBody || {}, context)
-      if (typeof resolvedBody !== 'object' || resolvedBody === null) {
-        resolvedBody = {}
-      }
-
-      // 智能业务端点上下文兜底注入 (覆盖表单查询、礼包套餐等关键链路)
-      if (endpoint === 'query.score' && !(resolvedBody as any).query_value && !(resolvedBody as any).code) {
-        const fallbackVal = (context as any)?.query_value ?? (context?.item as any)?.query_value ?? (context?.state as any)?.query_value ?? (context?.state as any)?.form?.query_value
-        if (fallbackVal) {
-          resolvedBody = { ...(resolvedBody as any), query_value: fallbackVal }
-        }
-      }
-      if (endpoint === 'game.redeem' && !(resolvedBody as any).package_id) {
-        const fallbackPkg = (context as any)?.package_id ?? (context?.item as any)?.package_id
-        if (fallbackPkg) {
-          resolvedBody = { ...(resolvedBody as any), package_id: fallbackPkg }
-        }
-      }
-
-      // 3. 处理 URL 路径参数替换 (如 /api/v1/actions/game/{game_id}/redeem)；使用字符串替换避免键名注入正则元字符
-      if (resolvedPathParams && typeof resolvedPathParams === 'object') {
-        for (const [k, v] of Object.entries(resolvedPathParams)) {
-          if (!k || UNSAFE_PROTO_KEYS.has(k)) continue
-          targetUrl = targetUrl.split(`{${k}}`).join(encodeURIComponent(String(v)))
-        }
-      }
-
-      // 4. 拼接 Query 参数
-      if (resolvedQuery && Object.keys(resolvedQuery).length > 0) {
-        const queryParts = Object.entries(resolvedQuery).map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`)
-        targetUrl += (targetUrl.includes('?') ? '&' : '?') + queryParts.join('&')
-      }
-
-      // 5. 仅对协议明确声明 require_auth 的动作执行登录门禁；游戏兑换首发允许匿名领取
-      if (action.require_auth) {
-        const session = await ensureSession()
-        if (!session) {
-          Taro.showToast({ title: '请先完成微信授权登录', icon: 'none' })
-          if (stateTarget && context?.setBlockState) context.setBlockState(stateTarget, 'error')
-          actionSuccess = false
-          break
-        }
-      }
-
-      Taro.showLoading({ title: '正在处理...', mask: true })
-      try {
-        let requestData: any = resolvedBody
-        if (targetUrl.startsWith('/api/v1/action/execute')) {
-          requestData = {
-            endpoint: endpoint || 'game.redeem',
-            payload: resolvedBody,
-            idempotency_key: idempotencyKey
+        // 5. 仅对协议明确声明 require_auth 的动作执行登录门禁；游戏兑换首发允许匿名领取
+        if (action.require_auth) {
+          const session = await ensureSession()
+          if (!session) {
+            Taro.showToast({ title: '请先完成微信授权登录', icon: 'none' })
+            if (stateTarget && context?.setBlockState) context.setBlockState(stateTarget, 'error')
+            actionSuccess = false
+            break
           }
         }
 
-        const res = await request<any>({
-          url: targetUrl,
-          method: method as any,
-          data: requestData,
-          timeout: timeoutMs
-        })
-        Taro.hideLoading()
-        if (stateTarget && context?.setBlockState) context.setBlockState(stateTarget, 'normal')
-
-        // 契约对齐: request 层已解包返回 data，直接消费 res；若为未解包原始业务信封 ({ code: 0, data: ... }) 则消费 res.data
-        const resultData = (res && typeof res === 'object' && typeof res.code === 'number' && res.data !== undefined) ? res.data : res
-
-        // 6. response 状态持久化映射 (save_as 与 data_path) 并触发 React 响应式渲染
-        let extractedData = resultData
-        if (payload.response) {
-          if (payload.response.data_path) {
-            extractedData = getByPath(resultData, payload.response.data_path) ?? resultData
+        if (!payload.silent) {
+          showSafeLoading({ title: '正在处理...', mask: true })
+          loadingShown = true
+        }
+        try {
+          let requestData: any = resolvedBody
+          if (targetUrl.startsWith('/api/v1/action/execute')) {
+            if (!endpoint) {
+              throw new Error('缺少受控动作端点 (endpoint)')
+            }
+            requestData = {
+              endpoint,
+              payload: resolvedBody,
+              idempotency_key: idempotencyKey
+            }
           }
-          if (payload.response.save_as) {
-            const saveKey = payload.response.save_as
-            if (context) {
-              context.state = { ...(context.state || {}), [saveKey]: extractedData }
-              if (context.updateState) {
-                context.updateState(saveKey, extractedData)
+
+          // 提取安全动态自定义请求头（过滤认证、租户与底层保留头）
+          const safeDynamicHeaders = sanitizeRequestHeaders(payload.headers)
+          const res = await request<any>({
+            url: targetUrl,
+            method: method as any,
+            data: requestData,
+            ...(Object.keys(safeDynamicHeaders).length > 0 ? { header: safeDynamicHeaders } : {}),
+            timeout: timeoutMs
+          })
+          // 当前 HTTP 请求已完成，先释放同块互斥锁，避免 on_success 中复用同一路由（如 /api/v1/data/query）触发自锁
+          if (requestLock.key) {
+            inFlightActions.delete(requestLock.key)
+            requestLock.key = ''
+          }
+          if (loadingShown) {
+            hideSafeLoading()
+            loadingShown = false
+          }
+          if (stateTarget && context?.setBlockState) context.setBlockState(stateTarget, 'normal')
+
+          // 契约对齐: request 层已解包返回 data，直接消费 res；若为未解包原始业务信封 ({ code: 0, data: ... }) 则消费 res.data
+          const resultData = (res && typeof res === 'object' && typeof res.code === 'number' && res.data !== undefined) ? res.data : res
+
+          // 6. response 状态持久化映射 (save_as / save_to_data / data_path，兼容 response 子对象与顶层写法) 并触发 React 响应式渲染
+          let extractedData = resultData
+          const dataPath = payload.response?.data_path || payload.data_path
+          const saveAs = String(payload.response?.save_as || payload.save_as || '').trim()
+          const saveToData = String(payload.response?.save_to_data || payload.save_to_data || '').trim()
+          if (dataPath) {
+            extractedData = getByPath(resultData, dataPath) ?? resultData
+          }
+          if (saveAs && !UNSAFE_PROTO_KEYS.has(saveAs) && context) {
+            context.state = { ...(context.state || {}), [saveAs]: extractedData }
+            if (context.updateState) {
+              context.updateState(saveAs, extractedData)
+            }
+          }
+          if (saveToData && !UNSAFE_PROTO_KEYS.has(saveToData) && context) {
+            const appendMode = Boolean(payload.response?.append ?? payload.append)
+            const appendField = String(payload.response?.append_field || payload.append_field || '').trim()
+            let nextDataValue = extractedData
+            if (appendMode) {
+              const prevData = context.data?.[saveToData]
+              if (appendField && !UNSAFE_PROTO_KEYS.has(appendField)) {
+                if (extractedData && typeof extractedData === 'object' && !Array.isArray(extractedData)) {
+                  const prevArr = Array.isArray(prevData?.[appendField]) ? prevData[appendField] : []
+                  const nextArr = Array.isArray(extractedData[appendField]) ? extractedData[appendField] : []
+                  nextDataValue = {
+                    ...(prevData && typeof prevData === 'object' && !Array.isArray(prevData) ? prevData : {}),
+                    ...extractedData,
+                    [appendField]: [...prevArr, ...nextArr]
+                  }
+                }
+              } else if (Array.isArray(extractedData)) {
+                const prevArr = Array.isArray(prevData) ? prevData : []
+                nextDataValue = [...prevArr, ...extractedData]
               }
+            }
+            context.data = { ...(context.data || {}), [saveToData]: nextDataValue }
+            if (context.updateDataSource) {
+              context.updateDataSource(saveToData, nextDataValue)
+            }
+          }
+          actionResult = extractedData
+
+          // 7. 执行级联成功动作链 (on_success，兼容单个对象与数组)
+          const nextContext: ActionContext = nextDepthContext({
+            state: context?.state,
+            data: context?.data,
+            result: extractedData
+          })
+
+          const successActions = normalizeActionList(action.on_success ?? payload.on_success)
+          if (successActions.length > 0) {
+            successChainHandled = true
+            if ((await dispatchEvents({ tap: successActions }, 'tap', nextContext)) === false) actionSuccess = false
+          } else if (!payload.silent) {
+            // 默认成功反馈；静默拉数 (silent: true) 不弹提示
+            Taro.showToast({
+              title: extractedData?.msg || '操作成功',
+              icon: 'success'
+            })
+          }
+        } catch (err: any) {
+          // 异常分支入口立即释放同块互斥锁，避免 on_error 或拦截器重试同一路由触发自锁
+          if (requestLock.key) {
+            inFlightActions.delete(requestLock.key)
+            requestLock.key = ''
+          }
+          actionSuccess = false
+          if (loadingShown) {
+            hideSafeLoading()
+            loadingShown = false
+          }
+          if (stateTarget && context?.setBlockState) context.setBlockState(stateTarget, 'error')
+          // 8. 异常动作链调度：优先匹配声明式 responseInterceptors，其次执行 on_error（兼容单对象与数组），最后兜底 Toast
+          const errorContext: ActionContext = nextDepthContext({
+            error: err
+          })
+          const errCode = String(err?.errorCode || err?.raw?.error_code || '').trim()
+          const matchedInterceptor = errCode && Array.isArray(context?.responseInterceptors)
+            ? context.responseInterceptors.find((item) => item && item.error_code === errCode && item.action)
+            : undefined
+          if (matchedInterceptor) {
+            await dispatchAction(matchedInterceptor.action, errorContext)
+          } else {
+            const errorActions = normalizeActionList(action.on_error ?? payload.on_error)
+            if (errorActions.length > 0) {
+              await dispatchEvents({ tap: errorActions }, 'tap', errorContext)
+            } else {
+              Taro.showToast({
+                title: err.message || '操作未完成，请重试',
+                icon: 'none'
+              })
             }
           }
         }
-        actionResult = extractedData
-
-        // 7. 执行级联成功动作链 (on_success)
-        const nextContext: ActionContext = {
-          ...context,
-          result: extractedData
-        }
-
-        const successActions = Array.isArray(action.on_success) && action.on_success.length > 0
-          ? action.on_success
-          : payload.on_success
-        if (Array.isArray(successActions) && successActions.length > 0) {
-          successChainHandled = true
-          if ((await dispatchEvents({ tap: successActions }, 'tap', nextContext)) === false) actionSuccess = false
-        } else {
-          // 默认成功反馈；兑换码等敏感内容必须由协议显式配置 copy_text 动作链，通用层不代劳
-          Taro.showToast({
-            title: extractedData?.msg || '操作成功',
-            icon: 'success'
-          })
-        }
-      } catch (err: any) {
-        actionSuccess = false
-        Taro.hideLoading()
-        if (stateTarget && context?.setBlockState) context.setBlockState(stateTarget, 'error')
-        // 8. 异常动作链调度 (on_error)
-        const errorContext: ActionContext = {
-          ...context,
-          error: err
-        } as any
-        const errorActions = Array.isArray(action.on_error) && action.on_error.length > 0 ? action.on_error : payload.on_error
-        if (Array.isArray(errorActions) && errorActions.length > 0) {
-          await dispatchEvents({ tap: errorActions }, 'tap', errorContext)
-        } else {
-          Taro.showToast({
-            title: err.message || '操作未完成，请重试',
-            icon: 'none'
-          })
-        }
       } finally {
+        if (loadingShown) hideSafeLoading()
         if (requestLock.key) inFlightActions.delete(requestLock.key)
       }
       break
@@ -846,7 +1805,7 @@ export async function dispatchAction(action?: BlockAction | BlockAction[], conte
         actionSuccess = false
         break
       }
-      let sku = String(resolveBindingValue(payload.sku || payload.product_sku, context) || '')
+      let sku = String(payload.sku || payload.product_sku || '')
       if (!sku) {
         // 智能从上下文 item 或 actionPayload 中兜底提取 sku
         const fallbackSku = (context as any)?.sku ?? (context?.item as any)?.sku ?? (context?.item as any)?.product_sku ?? (context?.item as any)?.id ?? (context as any)?.actionPayload?.sku ?? (context as any)?.actionPayload?.id
@@ -854,25 +1813,12 @@ export async function dispatchAction(action?: BlockAction | BlockAction[], conte
           sku = String(fallbackSku)
         }
       }
-
-      // 购物车结算：优先使用显式 items，其次复用 cart_summary 传入的 actionPayload.items。
-      const resolvedItems = resolveBindingValue(payload.items, context)
-      const sourceItems = Array.isArray(resolvedItems)
-        ? resolvedItems
-        : (Array.isArray((context as any)?.actionPayload?.items) ? (context as any).actionPayload.items : [])
-      const cartItems = sourceItems
-        .map((item: any) => ({ sku: String(item?.sku || '').trim(), quantity: Math.floor(Number(item?.quantity || 0)) }))
-        .filter((item: any) => item.sku !== '' && item.quantity >= 1 && item.quantity <= 99)
-        .slice(0, 20)
-      if (cartItems.length === 0 && !sku) {
-        Taro.showToast({ title: '商品 SKU 或购物车明细不能为空', icon: 'none' })
+      if (!sku) {
+        Taro.showToast({ title: '商品 SKU 不能为空', icon: 'none' })
         actionSuccess = false
         break
       }
-      const paymentKey = cartItems.length > 0
-        ? `pay:cart:${cartItems.map((item: any) => `${item.sku}x${item.quantity}`).join(',')}`
-        : `pay:${sku}`
-      const paymentLock = tryAcquireActionLock(context, paymentKey)
+      const paymentLock = tryAcquireActionLock(context, `pay:${sku}`)
       if (paymentLock.busy) {
         Taro.showToast({ title: '支付处理中，请稍候', icon: 'none' })
         actionSuccess = false
@@ -880,9 +1826,9 @@ export async function dispatchAction(action?: BlockAction | BlockAction[], conte
       }
       const idem = String(payload.idempotency_key || `pay_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`)
       try {
-        const couponID = String(resolveBindingValue(payload.coupon_id, context) || '').trim()
-      const paymentData: Record<string, any> = cartItems.length > 0 ? { items: cartItems } : { sku }
-      if (couponID) paymentData.coupon_id = couponID
+        const couponID = String(payload.coupon_id || '').trim()
+        const paymentData: Record<string, any> = { sku }
+        if (couponID) paymentData.coupon_id = couponID
         const { result, orderStatus } = await runPaymentFlow(paymentData, idem)
         actionResult = result
         Taro.showToast({ title: orderStatus === 'paid' ? '支付成功' : '支付已提交', icon: orderStatus === 'paid' ? 'success' : 'none' })
@@ -907,46 +1853,108 @@ export async function dispatchAction(action?: BlockAction | BlockAction[], conte
       break
     }
 
-    // 使用受控预签名地址上传文件，不携带用户会话或任意自定义请求头。
+    // 文件上传：支持预签名 PUT 与标准 Taro.uploadFile multipart 上传
     case 'upload_file': {
-      const filePath = String(resolveBindingValue(payload.file_path || payload.temp_file_path, context) || '')
-      const uploadUrl = String(resolveBindingValue(payload.presigned_url, context) || '')
-      if (!filePath || !isHTTPSURL(uploadUrl)) throw new Error('上传文件或预签名地址无效')
-      const fileData = await new Promise<ArrayBuffer>((resolve, reject) => {
-        const manager = Taro.getFileSystemManager()
-        manager.readFile({ filePath, success: (result: any) => resolve(result.data as ArrayBuffer), fail: reject })
+      const filePath = String(payload.file_path || payload.temp_file_path || '')
+      const presignedUrl = String(payload.presigned_url || '')
+      const rawMultipartUrl = String(payload.url || '').trim()
+      if (!filePath) throw new Error('上传文件或预签名地址无效')
+
+      if (presignedUrl) {
+        if (!isHTTPSURL(presignedUrl)) throw new Error('上传文件或预签名地址无效')
+        const fileData = await new Promise<ArrayBuffer>((resolve, reject) => {
+          const manager = Taro.getFileSystemManager()
+          manager.readFile({ filePath, success: (result: any) => resolve(result.data as ArrayBuffer), fail: reject })
+        })
+        const result = await Taro.request({ url: presignedUrl, method: 'PUT', data: fileData, header: sanitizeRequestHeaders(payload.upload_headers, { allowContentType: true }) })
+        if (result.statusCode < 200 || result.statusCode >= 300) throw new Error(`上传失败 (${result.statusCode})`)
+        actionResult = { url: payload.final_url || payload.final_cos_file_url || '', status_code: result.statusCode }
+        break
+      }
+
+      if (!rawMultipartUrl) throw new Error('上传文件或预签名地址无效')
+      const isRelative = rawMultipartUrl.startsWith('/') && !rawMultipartUrl.startsWith('//')
+      if (isRelative && !isAllowedRelativeAPI(rawMultipartUrl)) {
+        throw new Error('非法上传端点被拦截')
+      }
+      const uploadUrl = isRelative ? resolveRemoteUrl(rawMultipartUrl) : rawMultipartUrl
+      if (!isHTTPSURL(uploadUrl) && !isRelative) throw new Error('上传文件或预签名地址无效')
+      const extractUploadOrigin = (u: string): string => {
+        const m = u.match(/^(https?:\/\/[^/?#@]+)/i)
+        return m ? m[1].toLowerCase() : ''
+      }
+      const isSameOriginUpload =
+        isRelative ||
+        (Boolean(extractUploadOrigin(uploadUrl)) && extractUploadOrigin(uploadUrl) === extractUploadOrigin(getBaseUrl()))
+
+      const buildMultipartHeaders = async (): Promise<Record<string, string>> => {
+        const h: Record<string, string> = sanitizeRequestHeaders(payload.headers || payload.upload_headers)
+        if (isSameOriginUpload) {
+          const appId = getCurrentAppId()
+          if (appId) h['X-WX-AppID'] = appId
+          const token = (await getValidAccessToken()) || getStoredSession()?.access_token || ''
+          if (token) h['Authorization'] = `Bearer ${token}`
+        }
+        return h
+      }
+
+      const uploadFieldName = String(payload.name || payload.field_name || 'file')
+      const uploadFormData = payload.form_data && typeof payload.form_data === 'object' ? payload.form_data : undefined
+      let headers = await buildMultipartHeaders()
+      let uploadRes = await Taro.uploadFile({
+        url: uploadUrl,
+        filePath,
+        name: uploadFieldName,
+        formData: uploadFormData,
+        header: headers
       })
-      const result = await Taro.request({ url: uploadUrl, method: 'PUT', data: fileData, header: externalUploadHeaders(payload.upload_headers) })
-      if (result.statusCode < 200 || result.statusCode >= 300) throw new Error(`上传失败 (${result.statusCode})`)
-      actionResult = { url: payload.final_url || payload.final_cos_file_url || '', status_code: result.statusCode }
+      // 同源 401 时先刷新会话，失败则回退一次微信登录，再单次重试
+      if (uploadRes.statusCode === 401 && isSameOriginUpload) {
+        const refreshed = (await refreshSession()) || (await loginWithWechat())
+        if (refreshed?.access_token) {
+          headers = await buildMultipartHeaders()
+          uploadRes = await Taro.uploadFile({
+            url: uploadUrl,
+            filePath,
+            name: uploadFieldName,
+            formData: uploadFormData,
+            header: headers
+          })
+        }
+      }
+      if (uploadRes.statusCode < 200 || uploadRes.statusCode >= 300) {
+        throw new Error(`上传失败 (${uploadRes.statusCode})`)
+      }
+      let parsedData: any = uploadRes.data
+      if (typeof uploadRes.data === 'string') {
+        try {
+          parsedData = JSON.parse(uploadRes.data)
+        } catch {
+          // 保留原始文本
+        }
+      }
+      if (parsedData && typeof parsedData === 'object' && typeof parsedData.code === 'number' && parsedData.code !== 0) {
+        throw new Error(parsedData.msg || parsedData.message || `上传失败 (${parsedData.code})`)
+      }
+      const unwrapped = parsedData && typeof parsedData === 'object' && typeof parsedData.code === 'number' && parsedData.data !== undefined
+        ? parsedData.data
+        : parsedData
+      actionResult = {
+        url: unwrapped?.url || payload.final_url || '',
+        data: unwrapped,
+        status_code: uploadRes.statusCode
+      }
+      const saveAs = String(payload.save_as || payload.response?.save_as || '').trim()
+      if (saveAs && !UNSAFE_PROTO_KEYS.has(saveAs) && context) {
+        context.state = { ...(context.state || {}), [saveAs]: actionResult }
+        context.updateState?.(saveAs, actionResult)
+      }
       break
     }
 
-    // 删除媒体必须走受控后端端点，客户端不直接操作对象存储。
-    case 'delete_media': {
-      const endpoint = String(payload.endpoint || action.endpoint || '')
-      if (!isEndpointName(endpoint)) throw new Error('删除媒体必须指定合法的受控端点')
-      actionResult = await request<any>({ url: '/api/v1/action/execute', method: 'POST', data: { endpoint, payload: payload.body || payload, idempotency_key: payload.idempotency_key || `media_delete_${Date.now()}` } })
-      break
-    }
-
-    case 'request_location': {
-      if (Taro.getEnv() !== Taro.ENV_TYPE.WEAPP) throw new Error('当前环境不支持定位')
-      const result = await Taro.getLocation({ type: 'gcj02', altitude: false })
-      actionResult = { latitude: result.latitude, longitude: result.longitude, accuracy: result.accuracy }
-      break
-    }
-
-    case 'choose_location': {
-      if (Taro.getEnv() !== Taro.ENV_TYPE.WEAPP) throw new Error('当前环境不支持位置选择')
-      const result = await Taro.chooseLocation({})
-      actionResult = { name: result.name, address: result.address, latitude: result.latitude, longitude: result.longitude }
-      break
-    }
-
-    case 'open_map': {
-      const latitude = Number(resolveBindingValue(payload.latitude, context))
-      const longitude = Number(resolveBindingValue(payload.longitude, context))
+    case 'open_location': {
+      const latitude = Number(payload.latitude)
+      const longitude = Number(payload.longitude)
       const scale = Number(payload.scale || 16)
       if (!Number.isFinite(latitude) || latitude < -90 || latitude > 90 || !Number.isFinite(longitude) || longitude < -180 || longitude > 180 || !Number.isFinite(scale) || scale < 3 || scale > 20) throw new Error('地图坐标或缩放级别无效')
       await Taro.openLocation({ latitude, longitude, name: String(payload.name || payload.title || ''), address: String(payload.address || ''), scale })
@@ -954,7 +1962,7 @@ export async function dispatchAction(action?: BlockAction | BlockAction[], conte
     }
 
     // 非 open-type 入口可使用微信原生客服 API；默认客服按钮仍由组件 open-type=contact 承载。
-    case 'open_wechat_service': {
+    case 'open_customer_service': {
       const api = typeof wx !== 'undefined' ? (wx as any).openCustomerServiceChat : undefined
       if (typeof api !== 'function') throw new Error('当前微信版本不支持客服会话')
       const extInfo = payload.ext_info && typeof payload.ext_info === 'object' ? payload.ext_info : { url: payload.url || '' }
@@ -969,66 +1977,13 @@ export async function dispatchAction(action?: BlockAction | BlockAction[], conte
       break
     }
 
-    case 'save_qr': {
-      const url = String(resolveBindingValue(payload.url || payload.image_url, context) || '')
-      if (!isHTTPSURL(url)) throw new Error('二维码地址无效')
+    case 'save_image': {
+      const url = String(payload.url || payload.image_url || '')
+      if (!isHTTPSURL(url)) throw new Error('图片地址无效')
       const downloaded = await Taro.downloadFile({ url })
-      if (downloaded.statusCode !== 200) throw new Error('二维码下载失败')
+      if (downloaded.statusCode !== 200) throw new Error('图片下载失败')
       await Taro.saveImageToPhotosAlbum({ filePath: downloaded.tempFilePath })
-      Taro.showToast({ title: '二维码已保存', icon: 'success' })
-      break
-    }
-
-    case 'open_internal_chat': {
-      const pageId = String(payload.page_id || 'customer_service')
-      if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(pageId)) throw new Error('内部客服页面标识无效')
-      const query = payload.context && typeof payload.context === 'object' ? payload.context : {}
-      const queryParts = [`page_id=${encodeURIComponent(pageId)}`, ...Object.entries(query).map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(String(value))}`)]
-      await Taro.navigateTo({ url: `/pages/dynamic/index?${queryParts.join('&')}` })
-      break
-    }
-
-    // 通用领域动作统一走后端登记端点；端点映射固定，禁止协议传入任意 URL。
-    case 'send_message':
-    case 'mark_read':
-    case 'poll_messages':
-    case 'connect_message':
-    case 'upload_chat_media':
-    case 'create_order':
-    case 'confirm_order':
-    case 'cancel_order':
-    case 'confirm_receipt':
-    case 'refresh_logistics':
-    case 'apply_after_sale':
-    case 'upload_evidence':
-    case 'accept_task':
-    case 'reject_task':
-    case 'submit_quote':
-    case 'update_service_status':
-    case 'open_membership':
-    case 'load_ad':
-    case 'refresh_wallet':
-    case 'request_withdraw': {
-      const endpointMap: Record<string, string> = {
-        send_message: 'chat.send', mark_read: 'chat.mark_read', poll_messages: 'chat.poll', connect_message: 'chat.connect', upload_chat_media: 'chat.upload_media',
-        create_order: 'order.create', confirm_order: 'order.confirm', cancel_order: 'order.cancel', confirm_receipt: 'order.confirm_receipt',
-        refresh_logistics: 'logistics.refresh', apply_after_sale: 'after_sale.apply', upload_evidence: 'after_sale.upload_evidence',
-        accept_task: 'service.accept_task', reject_task: 'service.reject_task', submit_quote: 'service.submit_quote', update_service_status: 'service.update_status',
-        open_membership: 'membership.open', load_ad: 'ads.load', refresh_wallet: 'wallet.refresh', request_withdraw: 'wallet.withdraw'
-      }
-      const endpoint = endpointMap[action.type]
-      if (!endpoint) throw new Error('未登记的领域动作')
-      if (['send_message', 'mark_read', 'poll_messages', 'connect_message', 'upload_chat_media', 'create_order', 'confirm_order', 'cancel_order', 'confirm_receipt', 'refresh_logistics', 'apply_after_sale', 'upload_evidence', 'accept_task', 'reject_task', 'submit_quote', 'update_service_status', 'open_membership', 'refresh_wallet', 'request_withdraw'].includes(action.type)) {
-        if (!(await ensureSession())) throw new Error('此动作必须在微信授权登录后执行')
-      }
-      const result = await request<any>({
-        url: '/api/v1/action/execute',
-        method: 'POST',
-        data: { endpoint, payload, idempotency_key: payload.idempotency_key || `${endpoint}_${Date.now()}` }
-      })
-      actionResult = result
-      if (payload.response?.save_as && context?.updateState) context.updateState(payload.response.save_as, result)
-      Taro.showToast({ title: result?.message || '操作已提交', icon: 'none' })
+      Taro.showToast({ title: payload.toast || '图片已保存', icon: 'success' })
       break
     }
 
@@ -1058,95 +2013,347 @@ export async function dispatchAction(action?: BlockAction | BlockAction[], conte
       break
     }
 
-    // 检查租户能力是否启用；未启用时执行协议声明的降级动作链。
-    case 'check_capability': {
-      const capability = String(payload.capability || '').trim()
-      if (!capability) {
+    // 写入跨页全局白名单状态 ($app.*)
+    case 'set_app_state': {
+      const statePath = String(payload.path || payload.key || payload.name || '').trim()
+      const stateVal = payload.value !== undefined ? payload.value : payload.val
+      if (!statePath) {
         actionSuccess = false
-        Taro.showToast({ title: '能力检查缺少 capability', icon: 'none' })
         break
       }
-      const enabledCapabilities: string[] = Array.isArray(context?.viewer?.capabilities)
-        ? context.viewer.capabilities
-        : []
-      const requiredCapabilities: string[] = Array.isArray(context?.capabilities)
-        ? context.capabilities
-        : []
-      const enabled = enabledCapabilities.includes(capability)
-      actionResult = { capability, enabled }
-      if (!enabled) {
+      const ok = appStore.set(statePath, stateVal)
+      if (!ok) {
+        console.warn(`[SDUI set_app_state] 拒绝写入非白名单或危险路径: ${statePath}`)
         actionSuccess = false
-        const errorActions = Array.isArray(action.on_error) && action.on_error.length > 0
-          ? action.on_error
-          : (Array.isArray(payload.on_error) ? payload.on_error : [])
-        if (errorActions.length > 0) {
-          await dispatchEvents({ tap: errorActions }, 'tap', { ...context, result: actionResult })
-        } else {
-          Taro.showToast({ title: payload.unavailable_text || '当前功能暂未开放', icon: 'none' })
+        break
+      }
+      if (context) {
+        context.app = appStore.getSnapshot()
+      }
+      actionResult = { path: statePath, value: stateVal }
+      break
+    }
+
+    // 受控文档下载与打开（支持相对路径解析、同源鉴权与 401 刷新+微信登录回退、fileType 推断白名单、.json 兼容）
+    case 'download_file': {
+      const rawFileUrl = String(payload.url || payload.file_url || '').trim()
+      const fileUrl = rawFileUrl ? resolveRemoteUrl(rawFileUrl) : ''
+      if (!isHTTPSURL(fileUrl)) {
+        Taro.showToast({ title: '文件下载地址无效', icon: 'none' })
+        actionSuccess = false
+        break
+      }
+      const OPEN_DOC_WHITELIST = new Set(['doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'pdf'])
+      const extractExt = (source?: string): string => {
+        if (!source || typeof source !== 'string') return ''
+        const clean = source.split(/[?#]/)[0].trim()
+        const match = clean.match(/\.([a-zA-Z0-9]{1,8})$/)
+        return match ? match[1].toLowerCase() : ''
+      }
+      const getHeaderValue = (headers: any, targetName: string): string => {
+        if (!headers || typeof headers !== 'object') return ''
+        const lower = targetName.toLowerCase()
+        for (const [k, v] of Object.entries(headers)) {
+          if (k.toLowerCase() === lower && v != null) return String(v)
         }
-        // requiredCapabilities 仅作为旧后端能力声明的兜底，未启用时仍以 viewer 为准。
-        console.info('[SDUI 能力检查]', capability, enabled, requiredCapabilities)
-        break
+        return ''
       }
+      const extractDispositionFilename = (disposition: string): string => {
+        if (!disposition) return ''
+        const utf8Match = disposition.match(/filename\*\s*=\s*(?:UTF-8''|utf-8'')?([^;\s]+)/i)
+        if (utf8Match?.[1]) {
+          try {
+            return decodeURIComponent(utf8Match[1].replace(/^["']|["']$/g, ''))
+          } catch {
+            return utf8Match[1].replace(/^["']|["']$/g, '')
+          }
+        }
+        const plainMatch = disposition.match(/filename\s*=\s*"?([^";]+)"?/i)
+        return plainMatch?.[1] ? plainMatch[1].trim() : ''
+      }
+
+      const CONTENT_TYPE_EXT_MAP: Record<string, string> = {
+        'application/pdf': 'pdf',
+        'application/msword': 'doc',
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx',
+        'application/vnd.ms-excel': 'xls',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'xlsx',
+        'application/vnd.ms-powerpoint': 'ppt',
+        'application/vnd.openxmlformats-officedocument.presentationml.presentation': 'pptx'
+      }
+      const mapContentTypeToExt = (ct: string): string => {
+        if (!ct) return ''
+        const mime = ct.split(';')[0].trim().toLowerCase()
+        return CONTENT_TYPE_EXT_MAP[mime] || ''
+      }
+
+      const payloadFileType = payload.file_type ? String(payload.file_type).trim().toLowerCase().replace(/^\./, '') : ''
+      const payloadFilename = payload.filename ? String(payload.filename).trim() : ''
+      const extractOrigin = (u: string): string => {
+        const match = u.match(/^(https?:\/\/[^/?#]+)/i)
+        return match ? match[1].toLowerCase() : ''
+      }
+      const isSameOrigin = Boolean(extractOrigin(fileUrl)) && extractOrigin(fileUrl) === extractOrigin(getBaseUrl())
+
+      if (Taro.getEnv() === Taro.ENV_TYPE.WEAPP && typeof Taro.downloadFile === 'function') {
+        let loadingShown = false
+        const safeHideLoading = () => {
+          if (loadingShown) {
+            hideSafeLoading()
+            loadingShown = false
+          }
+        }
+        try {
+          const buildDownloadHeader = async (): Promise<Record<string, string>> => {
+            if (!isSameOrigin) return {}
+            const h: Record<string, string> = {}
+            const appId = getCurrentAppId()
+            if (appId) h['X-WX-AppID'] = appId
+            const token = (await getValidAccessToken()) || getStoredSession()?.access_token || ''
+            if (token) h['Authorization'] = `Bearer ${token}`
+            return h
+          }
+
+          if (isSameOrigin) {
+            await ensureSession()
+          }
+          showSafeLoading({ title: '正在下载...', mask: true })
+          loadingShown = true
+          let header = await buildDownloadHeader()
+          let downloaded: any = await Taro.downloadFile({
+            url: fileUrl,
+            ...(Object.keys(header).length > 0 ? { header } : {})
+          })
+          // 同源 401 时先刷新会话，失败则回退一次微信登录，再单次重试
+          if (downloaded.statusCode === 401 && isSameOrigin) {
+            const refreshed = (await refreshSession()) || (await loginWithWechat())
+            if (refreshed?.access_token) {
+              header = await buildDownloadHeader()
+              downloaded = await Taro.downloadFile({
+                url: fileUrl,
+                ...(Object.keys(header).length > 0 ? { header } : {})
+              })
+            }
+          }
+          safeHideLoading()
+          if (downloaded.statusCode !== 200 || !downloaded.tempFilePath) {
+            throw new Error(`文件下载失败(${downloaded.statusCode})`)
+          }
+
+          const contentDisposition = getHeaderValue(downloaded.header, 'content-disposition')
+          const contentType = getHeaderValue(downloaded.header, 'content-type').toLowerCase()
+          const dispositionFilename = extractDispositionFilename(contentDisposition)
+          const resolvedFileType =
+            payloadFileType ||
+            extractExt(payloadFilename) ||
+            extractExt(dispositionFilename) ||
+            mapContentTypeToExt(contentType) ||
+            extractExt(fileUrl)
+
+          const isExplicitJson =
+            resolvedFileType === 'json' ||
+            /\.json$/i.test(payloadFilename) ||
+            /\.json(?:[?#].*)?$/i.test(fileUrl)
+
+          // 非显式 .json 文件但返回 application/json 时，检查是否为业务错误信封（code !== 0）
+          if (!isExplicitJson && contentType.includes('application/json')) {
+            let parsedErrBody: any = null
+            try {
+              const fs = typeof Taro.getFileSystemManager === 'function' ? Taro.getFileSystemManager() : null
+              if (fs && typeof fs.readFileSync === 'function') {
+                const rawText = fs.readFileSync(downloaded.tempFilePath, 'utf8')
+                if (typeof rawText === 'string' && rawText.trim()) {
+                  parsedErrBody = JSON.parse(rawText)
+                }
+              }
+            } catch {
+              // 非 JSON 或读取不可用时按普通 JSON 文件继续处理
+            }
+            if (parsedErrBody && typeof parsedErrBody === 'object' && typeof parsedErrBody.code === 'number' && parsedErrBody.code !== 0) {
+              throw new Error(parsedErrBody.msg || parsedErrBody.message || `文件下载失败(${parsedErrBody.code})`)
+            }
+          }
+
+          const isJsonFile = isExplicitJson || contentType.includes('application/json')
+
+          if (isJsonFile) {
+            Taro.showToast({ title: payload.toast || 'JSON 文件已下载', icon: 'success' })
+            actionResult = { filePath: downloaded.tempFilePath, url: fileUrl, fileType: 'json' }
+            break
+          }
+          if (typeof Taro.openDocument === 'function') {
+            const openDocParams: Record<string, any> = {
+              filePath: downloaded.tempFilePath,
+              showMenu: payload.show_menu !== false
+            }
+            if (resolvedFileType && OPEN_DOC_WHITELIST.has(resolvedFileType)) {
+              openDocParams.fileType = resolvedFileType
+            }
+            await Taro.openDocument(openDocParams as any)
+          }
+          actionResult = { filePath: downloaded.tempFilePath, url: fileUrl, fileType: resolvedFileType || undefined }
+          break
+        } catch (downloadErr) {
+          safeHideLoading()
+          console.warn('[SDUI download_file] 原生下载或打开失败:', downloadErr)
+          // 同源受保护资源需携带 JWT，失败时不再误导用户复制 401 链接
+          if (isSameOrigin) {
+            Taro.showToast({ title: payload.error_toast || '文件下载失败，请稍后重试', icon: 'none' })
+            actionSuccess = false
+            break
+          }
+        }
+      }
+      // 非微信环境或非同源公开链接打开失败时降级复制下载链接
+      await Taro.setClipboardData({ data: fileUrl })
+      Taro.showToast({ title: payload.fallback_toast || '已复制下载链接', icon: 'none' })
+      actionResult = { url: fileUrl, fallback: 'clipboard' }
       break
     }
 
-    // 本地购物车动作：按当前租户隔离存储，并同步页面响应式状态。
-    case 'add_to_cart': {
-      const sku = String(payload.sku || payload.product_sku || '').trim()
-      if (!sku) {
-        Taro.showToast({ title: '商品 SKU 不能为空', icon: 'none' })
+    // 提交微信手机号授权 code 至受控后端端点
+    case 'bind_phone': {
+      const code = String(
+        payload.code ||
+        (context as any)?.actionPayload?.code ||
+        ''
+      ).trim()
+      if (!code) {
+        Taro.showToast({ title: '缺少微信手机号授权凭证', icon: 'none' })
         actionSuccess = false
         break
       }
-      const cart = addCartItem({
-        sku,
-        title: String(payload.title || payload.name || ''),
-        price_fen: payload.price_fen !== undefined ? Number(payload.price_fen) : undefined,
-        price_text: payload.price_text ? String(payload.price_text) : undefined,
-        image_url: payload.image_url ? String(payload.image_url) : undefined,
-        spec: payload.spec ? String(payload.spec) : undefined,
-        quantity: Math.max(1, Number(payload.quantity || 1))
-      })
-      const totals = cartTotals(cart)
-      actionResult = { cart, count: totals.count, total_fen: totals.totalFen }
-      context?.updateState?.('cart', cart)
-      Taro.showToast({ title: payload.toast || '已加入购物车', icon: 'success' })
-      break
-    }
-
-    case 'update_cart_quantity': {
-      const sku = String(payload.sku || payload.product_sku || '').trim()
-      if (!sku) {
+      if (!(await ensureSession())) {
+        Taro.showToast({ title: '请先完成微信授权登录', icon: 'none' })
         actionSuccess = false
         break
       }
-      const cart = updateCartItem(sku, Number(payload.quantity || 0))
-      const totals = cartTotals(cart)
-      actionResult = { cart, count: totals.count, total_fen: totals.totalFen }
-      context?.updateState?.('cart', cart)
+      const endpoint = String(payload.endpoint || action.endpoint || '').trim()
+      const targetUrl = endpoint && isEndpointName(endpoint) ? '/api/v1/action/execute' : '/api/v1/auth/bind-phone'
+      const reqData = endpoint && isEndpointName(endpoint)
+        ? { endpoint, payload: { code }, idempotency_key: payload.idempotency_key || `bind_phone_${Date.now()}` }
+        : { code }
+      const res = await request<any>({ url: targetUrl, method: 'POST', data: reqData })
+      actionResult = res
+      const boundPhone = res?.phone_number || res?.phone
+      if (boundPhone) {
+        appStore.set('user.phone', boundPhone)
+        if (context) {
+          context.app = appStore.getSnapshot()
+        }
+      }
+      Taro.showToast({ title: payload.toast || '手机号绑定成功', icon: 'success' })
       break
     }
 
-    case 'remove_from_cart': {
-      const sku = String(payload.sku || payload.product_sku || '').trim()
-      if (!sku) {
+    // 播放指定音频作品并同步 $app.player（若缺 audio_url 且含 play_url_endpoint + play_url_upstream + work_id，先调 /api/v1/data/query 换取真实 play_url）
+    case 'audio_play': {
+      const myEpoch = ++audioPlayEpoch
+      let work = payload.work && typeof payload.work === 'object' ? { ...payload.work } : { ...payload }
+      const queue = Array.isArray(payload.queue) ? payload.queue : undefined
+      const existingUrl = String(
+        work.audio_url || work.play_url || work.preview_url || work.mp3_url || work.src || work.url || ''
+      ).trim()
+      const playUrlEndpoint = String(payload.play_url_endpoint || work.play_url_endpoint || '').trim()
+      const playUrlUpstream = String(payload.play_url_upstream || work.play_url_upstream || '').trim()
+      const workId = String(
+        payload.work_id ||
+        payload.song_id ||
+        payload.track_id ||
+        work.work_id ||
+        work.song_id ||
+        work.track_id ||
+        work.id ||
+        ''
+      ).trim()
+      if (workId && !work.id) {
+        work.id = workId
+      }
+      let finalAudioUrl = existingUrl
+      if (!finalAudioUrl && playUrlEndpoint && workId) {
+        if (!playUrlUpstream) {
+          console.warn('[SDUI audio_play] 缺少 play_url_upstream，跳过动态换链')
+        } else {
+          try {
+            const res = await request<any>({
+              url: '/api/v1/data/query',
+              method: 'POST',
+              data: {
+                upstream: playUrlUpstream,
+                path: playUrlEndpoint,
+                method: 'GET',
+                query: { work_id: workId }
+              }
+            })
+            // 防快速连点回切：若期间已有更新的 audio_play 触发，丢弃过期结果
+            if (myEpoch !== audioPlayEpoch) {
+              break
+            }
+            const resolvedPlayUrl = String(
+              res?.play_url || res?.audio_url || res?.url || res?.data?.play_url || res?.data?.audio_url || res?.data?.url || ''
+            ).trim()
+            if (resolvedPlayUrl) {
+              finalAudioUrl = resolvedPlayUrl
+              work = { ...work, audio_url: resolvedPlayUrl, play_url: resolvedPlayUrl }
+            }
+          } catch (playUrlErr) {
+            if (myEpoch !== audioPlayEpoch) {
+              break
+            }
+            console.warn('[SDUI audio_play] 动态换链失败:', playUrlErr)
+          }
+        }
+      }
+      if (myEpoch !== audioPlayEpoch) {
+        break
+      }
+      if (!finalAudioUrl) {
+        Taro.showToast({ title: payload.error_toast || '音频地址暂不可用', icon: 'none' })
         actionSuccess = false
         break
       }
-      const cart = removeCartItem(sku)
-      const totals = cartTotals(cart)
-      actionResult = { cart, count: totals.count, total_fen: totals.totalFen }
-      context?.updateState?.('cart', cart)
-      Taro.showToast({ title: payload.toast || '已移出购物车', icon: 'none' })
+      actionResult = audioPlayer.play(work, queue)
       break
     }
 
-    case 'clear_cart': {
-      const cart = clearCart()
-      actionResult = { cart, count: 0, total_fen: 0 }
-      context?.updateState?.('cart', cart)
-      Taro.showToast({ title: payload.toast || '购物车已清空', icon: 'none' })
+    // 控制全局音频播放器（play/resume/pause/toggle/stop/seek/next/prev）
+    case 'audio_control': {
+      const cmd = String(payload.command || payload.action || payload.op || 'toggle').toLowerCase()
+      if (cmd === 'play' || cmd === 'resume') actionResult = audioPlayer.resume()
+      else if (cmd === 'pause') actionResult = audioPlayer.pause()
+      else if (cmd === 'toggle') actionResult = audioPlayer.toggle()
+      else if (cmd === 'stop') actionResult = audioPlayer.stop()
+      else if (cmd === 'next') actionResult = audioPlayer.next()
+      else if (cmd === 'prev') actionResult = audioPlayer.prev()
+      else if (cmd === 'seek') actionResult = audioPlayer.seek(Number(payload.seconds ?? payload.time ?? payload.position ?? 0))
+      else {
+        actionSuccess = false
+      }
+      break
+    }
+
+    // 独立音频快捷控制动作（audio_toggle / audio_next / audio_prev / audio_pause / audio_resume / audio_stop / audio_seek）
+    case 'audio_toggle':
+    case 'audio_next':
+    case 'audio_prev':
+    case 'audio_pause':
+    case 'audio_resume':
+    case 'audio_stop':
+    case 'audio_seek': {
+      if (actionType === 'audio_toggle') actionResult = audioPlayer.toggle()
+      else if (actionType === 'audio_next') actionResult = audioPlayer.next()
+      else if (actionType === 'audio_prev') actionResult = audioPlayer.prev()
+      else if (actionType === 'audio_pause') actionResult = audioPlayer.pause()
+      else if (actionType === 'audio_resume') actionResult = audioPlayer.resume()
+      else if (actionType === 'audio_stop') actionResult = audioPlayer.stop()
+      else if (actionType === 'audio_seek') actionResult = audioPlayer.seek(Number(payload.seconds ?? payload.time ?? payload.position ?? 0))
+      break
+    }
+
+    // 将音频作品加入全局播放队列（纯 SDUI 2.0 标准名）
+    case 'audio_queue': {
+      const items = payload.items || payload.works || payload.work || payload
+      actionResult = audioPlayer.enqueue(items, Boolean(payload.play_now))
       break
     }
 
@@ -1167,108 +2374,66 @@ export async function dispatchAction(action?: BlockAction | BlockAction[], conte
         }
       } else {
         Taro.showToast({
-          title: `[模拟分享] ${payload.title || '精彩内容分享'}`,
+          title: payload.toast || '请使用右上角菜单分享',
           icon: 'none'
         })
       }
       break
     }
 
-    // 微信小程序消息订阅授权
-    case 'subscribe_message': {
-      const tmplIds: string[] = Array.isArray(payload.tmpl_ids)
-        ? payload.tmpl_ids
-        : Array.isArray(payload.template_ids)
-          ? payload.template_ids
-          : typeof payload.template_id === 'string'
-            ? [payload.template_id]
-            : typeof payload.tmpl_id === 'string'
-              ? [payload.tmpl_id]
-              : typeof payload.tmplId === 'string'
-                ? [payload.tmplId]
-                : []
+    // 打开微信小程序设置页（默认附带订阅消息设置）
+    case 'open_setting': {
+      const res = await Taro.openSetting({
+        withSubscriptions: payload.with_subscriptions !== false
+      } as any)
+      actionResult = res
+      break
+    }
 
-      if (tmplIds.length === 0) {
-        console.warn('subscribe_message 缺少模板 ID (template_id / tmpl_ids)')
-        actionSuccess = false
+    default: {
+      const fallbackAction = (action as any).fallback_action ?? payload?.fallback_action
+      if (fallbackAction && fallbackAction !== action) {
+        const fallbackResult = await dispatchAction(fallbackAction, nextDepthContext())
+        if (fallbackResult === false) {
+          actionSuccess = false
+        } else {
+          actionResult = fallbackResult
+        }
         break
       }
-
-      if (Taro.getEnv() === Taro.ENV_TYPE.WEAPP) {
-        try {
-          const res = await Taro.requestSubscribeMessage({
-            tmplIds: tmplIds
-          } as any)
-          actionResult = res
-          const subContext: ActionContext = {
-            ...context,
-            result: res
-          }
-          const successActions = Array.isArray(action.on_success) && action.on_success.length > 0
-            ? action.on_success
-            : payload.on_success
-          if (Array.isArray(successActions) && successActions.length > 0) {
-            successChainHandled = true
-            if ((await dispatchEvents({ tap: successActions }, 'tap', subContext)) === false) actionSuccess = false
-          } else {
-            Taro.showToast({
-              title: payload.toast || '订阅完成',
-              icon: 'success'
-            })
-          }
-        } catch (err: any) {
-          actionSuccess = false
-          const errContext: ActionContext = {
-            ...context,
-            error: err
-          } as any
-          const errorActions = Array.isArray(action.on_error) && action.on_error.length > 0 ? action.on_error : payload.on_error
-          if (Array.isArray(errorActions) && errorActions.length > 0) {
-            await dispatchEvents({ tap: errorActions }, 'tap', errContext)
-          } else {
-            console.error('订阅消息失败:', err)
-            Taro.showToast({
-              title: '已取消订阅或订阅未成功',
-              icon: 'none'
-            })
-          }
-        }
+      console.warn(`未识别或暂不支持的 SDUI 动作类型: ${action.type}`)
+      if ((action as any).strict === true || payload?.strict === true) {
+        actionSuccess = false
       } else {
-        Taro.showToast({
-          title: `[模拟订阅] 模板: ${tmplIds.join(',')}`,
-          icon: 'none'
-        })
+        // 向前兼容：未知动作默认跳过返回 undefined，不阻断后续动作链
+        return undefined
       }
       break
     }
-
-    default:
-      actionSuccess = false
-      console.warn(`未识别或暂不支持的 SDUI 动作类型: ${action.type}`)
-      break
     }
   } catch (err: any) {
     actionSuccess = false
     console.error(`动作 ${action.type} 执行异常:`, err)
-    if (Array.isArray(action.on_error) && action.on_error.length > 0) {
-      await dispatchEvents({ tap: action.on_error }, 'tap', { ...context, result: err })
+    const fallbackErrorActions = normalizeActionList(action.on_error ?? payload?.on_error)
+    if (fallbackErrorActions.length > 0) {
+      await dispatchEvents({ tap: fallbackErrorActions }, 'tap', nextDepthContext({ result: err }))
     } else {
       Taro.showToast({ title: err?.message || '操作执行失败', icon: 'none' })
     }
   }
 
-  // 6. 执行通用 on_success 动作链 (兼容 action.on_success 与 payload.on_success)
-  const successActions = (Array.isArray(action.on_success) && action.on_success.length > 0)
-    ? action.on_success
-    : (Array.isArray(payload?.on_success) && payload.on_success.length > 0 && action.type !== 'request_data' && action.type !== 'request' && action.type !== 'subscribe_message'
-      ? payload.on_success
-      : null)
+  // 6. 执行通用 on_success 动作链 (兼容单个对象与数组，以及 action.on_success 与 payload.on_success)
+  const successActions = normalizeActionList(
+    action.on_success ?? (action.type !== 'request' ? payload?.on_success : undefined)
+  )
 
-  if (actionSuccess && !successChainHandled && successActions && successActions.length > 0) {
-    const successContext: ActionContext = {
-      ...context,
+  if (actionSuccess && !successChainHandled && successActions.length > 0) {
+    const successContext: ActionContext = nextDepthContext({
+      state: context?.state,
+      app: context?.app,
+      data: context?.data,
       result: actionResult !== undefined ? actionResult : context?.result
-    }
+    })
     if ((await dispatchEvents({ tap: successActions }, 'tap', successContext)) === false) return false
   }
 

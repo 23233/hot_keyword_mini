@@ -2,7 +2,7 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://hotkeyword.cn/schemas/sdui.schema.json",
   "title": "PageResponseEnvelope",
-  "description": "服务端驱动动态组件引擎 (SDUI) 统一响应信封与动态页面契约标准 Schema (Version 1.1)",
+  "description": "服务端驱动动态组件引擎 (SDUI) 统一响应信封与动态页面契约标准 Schema (Version 2.0)",
   "type": "object",
   "required": [
     "protocol_version",
@@ -13,8 +13,8 @@
   "properties": {
     "protocol_version": {
       "type": "string",
-      "description": "协议版本号，当前基准为 1.1",
-      "enum": ["1.0", "1.1"]
+      "description": "协议版本号，仅支持纯 SDUI 2.0",
+      "enum": ["2.0"]
     },
     "schema_version": {
       "type": "integer",
@@ -64,8 +64,8 @@
         },
         "business_type": {
           "type": "string",
-          "description": "业务领域类型",
-      "enum": ["drama", "game", "query", "download", "custom", "ai_breakthrough", "ai_article"]
+          "description": "业务领域类型（支持任意小写字母、数字、下划线与连字符）",
+          "pattern": "^[a-z0-9_-]{1,64}$"
         },
         "intent": {
           "type": "string",
@@ -95,6 +95,13 @@
           "items": {
             "$ref": "#/definitions/BlockItem"
           }
+        },
+        "data_sources": {
+          "type": "array",
+          "description": "页面级受控数据源声明列表",
+          "items": {
+            "$ref": "#/definitions/PageDataSource"
+          }
         }
       }
     },
@@ -102,6 +109,18 @@
       "type": "object",
       "description": "后端绑定的主业务实体详情与受控上下文数据",
       "additionalProperties": true
+    },
+    "theme_tokens": {
+      "type": "object",
+      "description": "租户设计令牌覆盖（CSS 变量键值对）",
+      "additionalProperties": { "type": "string" }
+    },
+    "response_interceptors": {
+      "type": "array",
+      "description": "租户全局错误码响应拦截器列表",
+      "items": {
+        "$ref": "#/definitions/ResponseInterceptor"
+      }
     },
     "layout_ir": {
       "type": "object",
@@ -167,7 +186,7 @@
     },
     "BlockItem": {
       "type": "object",
-      "required": ["id", "type", "props"],
+      "required": ["id", "type"],
       "properties": {
         "id": {
           "type": "string",
@@ -175,49 +194,62 @@
         },
         "type": {
           "type": "string",
-          "description": "原子积木组件标识；未知扩展类型由客户端按 fallback 或占位策略降级"
+          "description": "SDUI 2.0 18 个纯无样式原子原语类型",
+          "enum": [
+            "view",
+            "text",
+            "image",
+            "scroll",
+            "for",
+            "input",
+            "textarea",
+            "switch",
+            "slider",
+            "swiper",
+            "video",
+            "picker",
+            "button",
+            "icon",
+            "modal",
+            "chart",
+            "webview",
+            "canvas_stage"
+          ]
         },
         "props": {
           "type": "object",
           "description": "传递给积木的属性，支持受控数据绑定求值"
         },
-        "style": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-              "utilities": {
-                "type": "array",
-                "items": {
-                  "type": "string",
-                  "enum": [
-                    "layout/flat", "layout/card",
-                    "surface/canvas", "surface/base", "surface/raised", "surface/ink",
-                    "border/none", "border/subtle", "border/strong",
-                    "radius/none", "radius/sm", "radius/md", "radius/lg", "radius/xl", "radius/full",
-                    "space/y-0", "space/y-2", "space/y-4", "space/y-6", "space/y-8", "space/y-10", "space/y-12",
-                    "padding/none", "padding/0", "padding/2", "padding/4", "padding/5", "padding/6", "padding/8", "padding/x-4", "padding/x-5", "padding/x-6", "padding/y-4", "padding/y-6",
-                    "gap/2", "gap/4", "gap/6", "gap/8",
-                    "text/display", "text/section", "text/muted", "text/inverse",
-                    "accent/blue", "accent/ink", "accent/amber", "accent/green",
-                    "elevation/none", "elevation/sm", "elevation/md", "media/rounded"
-                  ]
-                },
-                "description": "受控原子样式令牌列表；组合语义与 Tailwind 相同，但仅允许此白名单"
-              },
-              "glass_blur": { "type": "boolean" }
+        "tw": {
+          "type": "string",
+          "description": "SDUI 2.0 双端同构 Mini-Tailwind 原子样式类字符串"
+        },
+        "active_tw": {
+          "type": "string",
+          "description": "SDUI 2.0 按压态/激活态 Mini-Tailwind 样式字符串"
+        },
+        "conditional_tw": {
+          "type": "array",
+          "description": "SDUI 2.0 条件动态样式规则列表",
+          "items": {
+            "type": "object",
+            "properties": {
+              "when": { "type": "object" },
+              "tw": { "type": "string" }
+            }
           }
+        },
+        "template": {
+          "$ref": "#/definitions/BlockItem",
+          "description": "SDUI 2.0 for 循环原语的单项渲染模板节点"
+        },
+        "empty_node": {
+          "$ref": "#/definitions/BlockItem",
+          "description": "SDUI 2.0 for 循环原语数据为空时的占位节点"
         },
         "visible_when": {
-          "description": "受控条件可见性表达式",
+          "description": "受控条件可见性表达式（支持 17 个安全操作符）",
           "type": "object"
-        },
-        "repeat": {
-          "type": "object",
-          "description": "列表循环展开配置",
-          "properties": {
-            "path": { "type": "string" },
-            "items": { "type": "array" }
-          }
         },
         "loading": {
           "$ref": "#/definitions/BlockItem"
@@ -240,7 +272,45 @@
         },
         "fallback": {
           "$ref": "#/definitions/BlockItem"
+        },
+        "children": {
+          "type": "array",
+          "description": "一等公民嵌套子积木列表",
+          "items": { "$ref": "#/definitions/BlockItem" }
+        },
+        "slots": {
+          "type": "object",
+          "description": "一等公民具名插槽子积木映射",
+          "additionalProperties": {
+            "type": "array",
+            "items": { "$ref": "#/definitions/BlockItem" }
+          }
         }
+      }
+    },
+    "PageDataSource": {
+      "type": "object",
+      "required": ["key", "path"],
+      "properties": {
+        "key": { "type": "string" },
+        "upstream": { "type": "string" },
+        "path": { "type": "string" },
+        "method": { "type": "string", "enum": ["GET", "POST"] },
+        "query": { "type": "object" },
+        "body": { "type": "object" },
+        "trigger": { "type": "string" },
+        "target_blocks": { "type": "array", "items": { "type": "string" } },
+        "optional": { "type": "boolean" },
+        "require_auth": { "type": "boolean" },
+        "response_path": { "type": "string" }
+      }
+    },
+    "ResponseInterceptor": {
+      "type": "object",
+      "required": ["error_code", "action"],
+      "properties": {
+        "error_code": { "type": "string" },
+        "action": { "$ref": "#/definitions/BlockAction" }
       }
     },
     "BlockAction": {
@@ -249,59 +319,77 @@
       "properties": {
         "type": {
           "type": "string",
-          "description": "标准动作类型",
+          "description": "SDUI 2.0 标准动作类型",
           "enum": [
-            "copy_text",
-            "navigate_page",
-            "open_channels_activity",
-            "open_mini_program",
-            "preview_image",
+            "navigate",
+            "redirect",
+            "relaunch",
+            "back",
             "open_webview",
-            "request_data",
-            "request",
-            "request_payment",
-            "require_auth",
-            "toast",
+            "open_miniprogram",
             "refresh",
-            "share",
-            "subscribe_message",
             "set_state",
             "toggle_state",
             "reset_state",
+            "batch_state",
+            "set_app_state",
+            "append_list",
+            "prepend_list",
+            "update_list_item",
+            "remove_list_item",
             "show_error_state",
             "show_empty_state",
             "show_loading_state",
-            "reset_block_state"
-            ,"choose_media"
-            ,"upload_file"
-            ,"delete_media"
-            ,"request_location"
-            ,"choose_location"
-            ,"open_map"
-            ,"open_wechat_service"
-            ,"save_qr"
-            ,"open_internal_chat"
-            ,"send_message"
-            ,"mark_read"
-            ,"poll_messages"
-            ,"connect_message"
-            ,"upload_chat_media"
-            ,"create_order"
-            ,"confirm_order"
-            ,"cancel_order"
-            ,"confirm_receipt"
-            ,"refresh_logistics"
-            ,"apply_after_sale"
-            ,"upload_evidence"
-            ,"accept_task"
-            ,"reject_task"
-            ,"submit_quote"
-            ,"update_service_status"
-            ,"open_membership"
-            ,"load_ad"
-            ,"refresh_wallet"
-            ,"request_withdraw"
+            "reset_block_state",
+            "storage_set",
+            "storage_get",
+            "storage_remove",
+            "request",
+            "choose_media",
+            "upload_file",
+            "download_file",
+            "preview_image",
+            "save_image",
+            "audio_play",
+            "audio_pause",
+            "audio_resume",
+            "audio_stop",
+            "audio_toggle",
+            "audio_next",
+            "audio_prev",
+            "audio_seek",
+            "audio_queue",
+            "audio_control",
+            "toast",
+            "confirm",
+            "action_sheet",
+            "show_loading",
+            "hide_loading",
+            "delay",
+            "copy_text",
+            "vibrate",
+            "scan_code",
+            "open_location",
+            "make_phone_call",
+            "page_scroll_to",
+            "set_navigation_bar",
+            "open_setting",
+            "open_policy",
+            "wechat_login",
+            "bind_phone",
+            "request_payment",
+            "subscribe_message",
+            "open_customer_service",
+            "share"
           ]
+        },
+        "endpoint": {
+          "type": "string",
+          "description": "受控后端端点名称（request 动作顶层简写）"
+        },
+        "url": {
+          "type": "string",
+          "description": "同源相对路径或受控目标地址（顶层简写）"
         },
         "require_auth": {
           "type": "boolean",
@@ -332,6 +420,27 @@
         "on_error": {
           "type": "array",
           "description": "动作执行失败/异常后的链式动作列表",
+          "items": {
+            "$ref": "#/definitions/BlockAction"
+          }
+        },
+        "on_accept": {
+          "type": "array",
+          "description": "用户确认/授权接受后的链式动作列表",
+          "items": {
+            "$ref": "#/definitions/BlockAction"
+          }
+        },
+        "on_reject": {
+          "type": "array",
+          "description": "用户取消/授权拒绝后的链式动作列表",
+          "items": {
+            "$ref": "#/definitions/BlockAction"
+          }
+        },
+        "on_complete": {
+          "type": "array",
+          "description": "动作最终完成后的链式动作列表",
           "items": {
             "$ref": "#/definitions/BlockAction"
           }

@@ -28,6 +28,29 @@ export function getCurrentAppId(): string {
   return ''
 }
 
+// 请求错误扩展类型（保留后端业务 error_code 与原始响应）
+export interface RequestError extends Error {
+  errorCode?: string
+  statusCode?: number
+  raw?: any
+}
+
+/** 构造带 errorCode 与 raw 的标准化请求异常 */
+function createRequestError(message: string, raw?: any, statusCode?: number): RequestError {
+  const err = new Error(message) as RequestError
+  const code = raw?.error_code ?? raw?.errorCode
+  if (typeof code === 'string' && code.trim()) {
+    err.errorCode = code.trim()
+  }
+  if (typeof statusCode === 'number') {
+    err.statusCode = statusCode
+  }
+  if (raw !== undefined) {
+    err.raw = raw
+  }
+  return err
+}
+
 // 请求参数配置接口
 export interface RequestOptions {
   url: string
@@ -48,12 +71,26 @@ export async function request<T>(options: RequestOptions): Promise<T> {
   const { url, method = 'GET', data, header = {}, timeout, _isRetry = false } = options
   const baseUrl = getBaseUrl()
 
-  // 判断是否为同源受信任地址 (相对路径或与当前 baseUrl 同源)
+  // 判断是否为同源受信任地址 (相对路径或与当前 baseUrl 严格同源，拒绝 userinfo @ 伪造)
   const isRelative = url.startsWith('/') && !url.startsWith('//')
-  const isSameOrigin = url.startsWith(baseUrl)
+  const hasUserInfo = /^https?:\/\/[^/?#]*@/i.test(url)
+  const isSameOrigin =
+    !hasUserInfo &&
+    Boolean(baseUrl) &&
+    (url === baseUrl ||
+      url.startsWith(`${baseUrl}/`) ||
+      url.startsWith(`${baseUrl}?`) ||
+      url.startsWith(`${baseUrl}#`))
+  const normalizedPath = isRelative ? url : (isSameOrigin ? url.slice(baseUrl.length) : '')
+  const normalizedPathname = normalizedPath.split(/[?#]/)[0]
+  // 精确限定登录/刷新/登出端点，避免误排除 /api/v1/auth/bind-phone 等需要登录态与 401 刷新的接口
+  const isAuthEndpoint =
+    normalizedPathname === '/api/v1/auth/wechat-login' ||
+    normalizedPathname === '/api/v1/auth/refresh' ||
+    normalizedPathname === '/api/v1/auth/logout'
 
   // 1. 无感预刷新检查 (仅对同源受信任且非 auth 接口生效)
-  if ((isRelative || isSameOrigin) && !url.startsWith('/api/v1/auth/')) {
+  if ((isRelative || isSameOrigin) && !isAuthEndpoint) {
     const session = getStoredSession()
     if (session && isAccessTokenExpiringSoon(session)) {
       await refreshSession()
@@ -64,13 +101,39 @@ export async function request<T>(options: RequestOptions): Promise<T> {
   const session = getStoredSession()
   const requestHeaders: Record<string, string> = {
     'content-type': 'application/json',
-    'X-SDUI-Version': '1.1',
-    'X-Client-Capabilities': 'custom,custom_block,image,text,rich_text,container,stack,grid,tabs,carousel,list,spacer,empty,skeleton,media_hero,resource_card,action_button,notice,game_card,form,episode_list,item_grid,timeline,score_panel,coupon_card,countdown,result_table,contact_card,map_card,address_card,game_header,redeem_code_card,server_status,product_card,download_card,payment_result,price_breakdown,event_card,poll,feed_list,collection_nav,content_feed,content_detail,offer_list,discussion_thread,category_nav,article_feed,article_detail,membership_plan_list,comment_thread,bottom_nav,floating_action,media_picker,upload_progress,media_gallery,location_picker,service_entry,qr_code,webview_entry,webview_state,feature_gate,compliance_panel,chat_thread,message_list,message_composer,unread_badge,order_card,order_summary,order_timeline,logistics_track,after_sale_form,evidence_list,service_card,task_card,quote_card,schedule_picker,membership_card,ad_slot,wallet_card,withdraw_form,dialog,action_sheet,bottom_sheet,sku_selector,quantity_stepper,cart_item_list,cart_summary,address_book,address_form,coupon_list,invoice_form,filter_bar,filter_sheet,rating,review_summary,profile_card,user_header,clipboard,video,channels,request_payment,subscribe_message,media_upload,location,wechat_customer_service,internal_chat,realtime_chat,orders,logistics,after_sale,service_orders,membership,ads,wallet,webview,privacy,check_capability,open_policy,add_to_cart,update_cart_quantity,remove_from_cart,clear_cart',
     ...header
   }
 
-  // 严密安全门禁: 仅向同源或受信任白名单后端地址发送多租户与用户 Authorization Token，杜绝凭证泄露
+  // 按大小写无关方式删除指定 Header 集合，杜绝调用方通过大小写变体覆写受保护头
+  const deleteHeadersCaseInsensitive = (target: Record<string, string>, names: Set<string>) => {
+    for (const key of Object.keys(target)) {
+      if (names.has(key.toLowerCase())) {
+        delete target[key]
+      }
+    }
+  }
+
+  // 严密安全门禁: 仅向同源或受信任白名单后端地址发送 SDUI 协议头、多租户与用户 Authorization Token，杜绝凭证泄露
   if (isRelative || isSameOrigin) {
+    // 先按大小写无关清除所有受保护头，再由请求层强制覆写，杜绝调用方伪造或降级协议头与凭证
+    deleteHeadersCaseInsensitive(
+      requestHeaders,
+      new Set([
+        'authorization',
+        'cookie',
+        'x-wx-appid',
+        'x-app-id',
+        'x-sdui-version',
+        'x-client-version',
+        'x-client-capabilities',
+        'x-admin-token',
+        'x-mcp-token'
+      ])
+    )
+    requestHeaders['X-SDUI-Version'] = '2.0'
+    requestHeaders['X-Client-Version'] = '2.0.0'
+    requestHeaders['X-Client-Capabilities'] =
+      'view,text,image,scroll,for,input,textarea,switch,slider,swiper,video,picker,button,icon,modal,chart,webview,canvas_stage,clipboard,request_payment,subscribe_message,media_upload,wechat_customer_service,upstream,charts,audio,set_app_state,download_file,bind_phone,audio_play,audio_control,audio_queue,storage_get,remove_list_item,update_list_item,prepend_list,page_scroll_to,set_navigation_bar,delay,show_loading,hide_loading'
     const currentAppId = getCurrentAppId()
     if (currentAppId) {
       requestHeaders['X-WX-AppID'] = currentAppId
@@ -79,10 +142,21 @@ export async function request<T>(options: RequestOptions): Promise<T> {
       requestHeaders['Authorization'] = `Bearer ${session.access_token}`
     }
   } else {
-    // 跨域或非同源第三方外部请求，清除敏感认证 Header
-    delete requestHeaders['X-WX-AppID']
-    delete requestHeaders['X-App-Id']
-    delete requestHeaders['Authorization']
+    // 跨域或非同源第三方外部请求，按大小写无关方式清除敏感认证与 SDUI 内部 Header
+    deleteHeadersCaseInsensitive(
+      requestHeaders,
+      new Set([
+        'authorization',
+        'cookie',
+        'x-wx-appid',
+        'x-app-id',
+        'x-sdui-version',
+        'x-client-version',
+        'x-client-capabilities',
+        'x-admin-token',
+        'x-mcp-token'
+      ])
+    )
   }
 
   try {
@@ -95,8 +169,8 @@ export async function request<T>(options: RequestOptions): Promise<T> {
       timeout: timeout || 15000
     })
 
-    // 3. 处理 401 Unauthorized 身份失效拦截
-    if (res.statusCode === 401 && !_isRetry && !url.startsWith('/api/v1/auth/')) {
+    // 3. 处理 401 Unauthorized 身份失效拦截（仅限同源受信任且非 auth 端点）
+    if (res.statusCode === 401 && !_isRetry && (isRelative || isSameOrigin) && !isAuthEndpoint) {
       console.warn(`请求 ${url} 触发 401 拦截，尝试无感刷新令牌并单次重试...`)
       const refreshed = await refreshSession()
       if (refreshed) {
@@ -115,7 +189,7 @@ export async function request<T>(options: RequestOptions): Promise<T> {
         })
       }
 
-      throw new Error('用户登录态已失效，请重新授权')
+      throw createRequestError('用户登录态已失效，请重新授权', res.data, 401)
     }
 
     // 4. 处理 2xx 正常响应 (兼容 SDUI 统一响应信封与旧版 ApiResponse)
@@ -130,15 +204,15 @@ export async function request<T>(options: RequestOptions): Promise<T> {
         if (res.data.code === 0) {
           return res.data.data as T
         }
-        throw new Error(res.data.msg || '业务请求返回异常')
+        throw createRequestError(res.data.msg || '业务请求返回异常', res.data, res.statusCode)
       }
 
       // 其他直接返回 JSON
       return res.data as T
     }
 
-    // 5. 非 2xx 异常
-    throw new Error(res.data?.msg || `网络响应异常: ${res.statusCode}`)
+    // 5. 非 2xx 异常（保留后端 error_code 与原始响应）
+    throw createRequestError(res.data?.msg || `网络响应异常: ${res.statusCode}`, res.data, res.statusCode)
   } catch (err: any) {
     console.error(`Request Error [${method} ${url}]:`, err)
     throw err

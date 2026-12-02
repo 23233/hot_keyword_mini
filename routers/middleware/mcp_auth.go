@@ -2,6 +2,7 @@
 package middleware
 
 import (
+	"crypto/subtle"
 	"fmt"
 	"os"
 	"strings"
@@ -48,7 +49,7 @@ func MCPAuthMiddleware(ctx iris.Context) {
 		allowedScopes = strings.Split(customAllowed, ",")
 	}
 
-	if mcpKey != "" && mcpKey == expectedKey {
+	if mcpKey != "" && subtle.ConstantTimeCompare([]byte(mcpKey), []byte(expectedKey)) == 1 {
 		authenticated = true
 		// 密钥通道仅支持通过请求头请求权限子集，严禁超出服务端允许的最大受控权限
 		headerScopes := ctx.GetHeader("X-MCP-Scopes")

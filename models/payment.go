@@ -1,7 +1,11 @@
 // Package models payment.go
 package models
 
-import "time"
+import (
+	"time"
+
+	"gorm.io/gorm"
+)
 
 // Product 后台可售商品。
 type Product struct {
@@ -42,8 +46,8 @@ type PaymentOrder struct {
 	PaidAt        *time.Time `gorm:"column:paid_at" json:"paid_at,omitempty"`
 	// 支付订单类型：product 单商品、cart 多 SKU 购物车。
 	Kind string `gorm:"column:kind;size:16;not null;default:'product';index" json:"kind"`
-	// 购物车订单的商品明细快照（JSON），单商品订单为空。
-	Items string `gorm:"column:items" json:"items,omitempty"`
+	// 购物车订单的商品明细快照（PostgreSQL 原生 JSONB），单商品订单默认为空数组。
+	Items string `gorm:"column:items;type:jsonb;default:'[]'" json:"items,omitempty"`
 	// 使用的优惠券记录 ID，未使用为空。
 	CouponID string `gorm:"column:coupon_id;size:128;index" json:"coupon_id,omitempty"`
 	// 优惠券抵扣金额（分）。
@@ -75,3 +79,9 @@ const (
 
 // TableName 返回支付订单表名。
 func (PaymentOrder) TableName() string { return "payment_orders" }
+
+// BeforeSave 在保存 PaymentOrder 前归一化 Items 为合法 JSONB 数组。
+func (p *PaymentOrder) BeforeSave(_ *gorm.DB) error {
+	p.Items = NormalizeJSONBArray(p.Items)
+	return nil
+}

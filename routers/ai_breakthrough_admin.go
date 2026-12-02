@@ -4,6 +4,7 @@ package routers
 import (
 	"hot_keyword/db"
 	"hot_keyword/models"
+	"hot_keyword/routers/middleware"
 	"hot_keyword/services"
 	"strconv"
 	"strings"
@@ -90,7 +91,7 @@ func RegisterAIBreakthroughAdminRoutes(adminParty iris.Party) {
 		_ = ctx.JSON(iris.Map{"code": 0, "msg": "栏目已停用"})
 	})
 
-	adminParty.Get("/membership/levels", func(ctx iris.Context) {
+	adminParty.Get("/membership/levels", middleware.RequireAdminRole("super_admin", "admin"), func(ctx iris.Context) {
 		appID := strings.TrimSpace(ctx.URLParam("app_id"))
 		var rows []models.MembershipLevel
 		if err := db.DB.Where("app_id = ?", appID).Order("level asc").Find(&rows).Error; err != nil {
@@ -100,7 +101,7 @@ func RegisterAIBreakthroughAdminRoutes(adminParty iris.Party) {
 		}
 		_ = ctx.JSON(iris.Map{"code": 0, "data": rows})
 	})
-	adminParty.Post("/membership/levels", func(ctx iris.Context) {
+	adminParty.Post("/membership/levels", middleware.RequireAdminRole("super_admin", "admin"), func(ctx iris.Context) {
 		var row models.MembershipLevel
 		if err := ctx.ReadJSON(&row); err != nil {
 			ctx.StatusCode(400)
@@ -114,7 +115,7 @@ func RegisterAIBreakthroughAdminRoutes(adminParty iris.Party) {
 		}
 		_ = ctx.JSON(iris.Map{"code": 0, "data": row})
 	})
-	adminParty.Put("/membership/levels/{id:int64}", func(ctx iris.Context) {
+	adminParty.Put("/membership/levels/{id:int64}", middleware.RequireAdminRole("super_admin", "admin"), func(ctx iris.Context) {
 		appID := strings.TrimSpace(ctx.URLParam("app_id"))
 		id, _ := strconv.ParseInt(ctx.Params().Get("id"), 10, 64)
 		var row models.MembershipLevel
@@ -131,7 +132,7 @@ func RegisterAIBreakthroughAdminRoutes(adminParty iris.Party) {
 		}
 		_ = ctx.JSON(iris.Map{"code": 0, "data": row})
 	})
-	adminParty.Delete("/membership/levels/{id:int64}", func(ctx iris.Context) {
+	adminParty.Delete("/membership/levels/{id:int64}", middleware.RequireAdminRole("super_admin", "admin"), func(ctx iris.Context) {
 		appID := strings.TrimSpace(ctx.URLParam("app_id"))
 		id, _ := strconv.ParseInt(ctx.Params().Get("id"), 10, 64)
 		var plan models.MembershipLevel
@@ -213,7 +214,7 @@ func RegisterAIBreakthroughAdminRoutes(adminParty iris.Party) {
 		_ = ctx.JSON(iris.Map{"code": 0, "msg": "文章已下架"})
 	})
 
-	adminParty.Post("/ai-breakthrough/seed", func(ctx iris.Context) {
+	adminParty.Post("/ai-breakthrough/seed", middleware.RequireAdminRole("super_admin", "admin"), func(ctx iris.Context) {
 		appID := strings.TrimSpace(ctx.URLParam("app_id"))
 		if appID == "" {
 			ctx.StatusCode(400)

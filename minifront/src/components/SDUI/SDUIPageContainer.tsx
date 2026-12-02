@@ -1,16 +1,99 @@
 // SDUIPageContainer.tsx
-import { useState, useEffect, useCallback, useMemo } from 'react'
-import { View, Text, ScrollView } from '@tarojs/components'
-import Taro, { useShareAppMessage, useShareTimeline, usePullDownRefresh, useReachBottom } from '@tarojs/taro'
-import { PageResponseEnvelope } from '../../types/sdui'
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
+import { View, Text, PageMeta } from '@tarojs/components'
+import Taro, { useRouter, useShareAppMessage, useShareTimeline, usePullDownRefresh, useReachBottom, useDidShow, useDidHide } from '@tarojs/taro'
+import { PageDataSource, PageResponseEnvelope, ResponseInterceptor } from '../../types/sdui'
 import { request } from '../../utils/request'
-import { dispatchAction } from '../../utils/action'
-import { ensureSession } from '../../utils/auth'
+import { dispatchAction, getTenantStorageSnapshot, resolveObjectBindings, subscribeTenantStorage } from '../../utils/action'
+import { evaluateCondition } from '../../utils/condition'
+import { ensureSession, getStoredSession } from '../../utils/auth'
+import { appStore, AppStoreState } from '../../utils/appStore'
 import { contentPaddingStyle, resolvePageLayout } from '../../utils/pageLayout'
 import { setQueryStringParams, setUrlQueryParams } from '../../utils/url'
 import { AppleNavbar } from '../AppleNavbar'
 import { SafeBlockRenderer } from './BlockRenderer'
+import { PrivacyGuardModal } from './PrivacyGuardModal'
+import { hasTWToken } from './twEngine'
 import './SDUIPageContainer.scss'
+
+// 白名单校验：仅允许 --sdui-* 主题令牌键名与安全 CSS 值，杜绝任意样式注入
+const SAFE_THEME_TOKEN_KEY = /^--sdui-[a-z0-9-]+$/i
+const UNSAFE_THEME_TOKEN_VALUE = /[;{}<>]|url\s*\(|expression\s*\(|@import|javascript:/i
+const UNSAFE_DATA_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+// 页面 ID 安全白名单正则，防止路径穿越或异常路由注入
+const SAFE_PAGE_ID_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/
+
+// 进程级只读 $env 缓存，优先使用新版拆分 API 替代已废弃的 getSystemInfoSync
+interface ReadonlyEnvSnapshot {
+  platform: string
+  envVersion: string
+  SDKVersion: string
+  screenWidth: number
+  safeAreaBottom: number
+}
+let cachedEnvSnapshot: Readonly<ReadonlyEnvSnapshot> | null = null
+
+function getReadonlyEnvSnapshot(): Readonly<ReadonlyEnvSnapshot> {
+  if (cachedEnvSnapshot) return cachedEnvSnapshot
+  let platform = ''
+  let envVersion = 'release'
+  let SDKVersion = ''
+  let screenWidth = 375
+  let safeAreaBottom = 0
+  try {
+    const winInfo = (Taro as any).getWindowInfo?.()
+    const deviceInfo = (Taro as any).getDeviceInfo?.()
+    const appBaseInfo = (Taro as any).getAppBaseInfo?.()
+    const accountInfo = Taro.getAccountInfoSync?.()
+    const fallbackSys = (!winInfo || !deviceInfo || !appBaseInfo) ? Taro.getSystemInfoSync?.() : null
+
+    platform = String(deviceInfo?.platform || fallbackSys?.platform || '')
+    envVersion = String(accountInfo?.miniProgram?.envVersion || 'release')
+    SDKVersion = String(appBaseInfo?.SDKVersion || fallbackSys?.SDKVersion || '')
+    screenWidth = Number(winInfo?.screenWidth || fallbackSys?.screenWidth || 375)
+    const screenHeight = Number(winInfo?.screenHeight || fallbackSys?.screenHeight || 0)
+    const safeBottom = Number(winInfo?.safeArea?.bottom || fallbackSys?.safeArea?.bottom || 0)
+    if (screenHeight > 0 && safeBottom > 0 && screenHeight >= safeBottom) {
+      safeAreaBottom = screenHeight - safeBottom
+    }
+  } catch {
+    // 非小程序环境静默使用安全默认值
+  }
+  cachedEnvSnapshot = Object.freeze({
+    platform,
+    envVersion,
+    SDKVersion,
+    screenWidth,
+    safeAreaBottom
+  })
+  return cachedEnvSnapshot
+}
+
+/** 按安全白名单过滤 theme_tokens，仅返回可安全注入 style 的 CSS 变量键值对 */
+export function filterSafeThemeTokens(tokens?: Record<string, string>): Record<string, string> {
+  if (!tokens || typeof tokens !== 'object' || Array.isArray(tokens)) return {}
+  const safe: Record<string, string> = {}
+  for (const [key, rawVal] of Object.entries(tokens)) {
+    if (!SAFE_THEME_TOKEN_KEY.test(key)) continue
+    if (typeof rawVal !== 'string') continue
+    const val = rawVal.trim()
+    if (!val || val.length > 128 || UNSAFE_THEME_TOKEN_VALUE.test(val)) continue
+    safe[key] = val
+  }
+  return safe
+}
+
+/** 安全按点路径提取响应字段（供 data_sources.response_path 使用） */
+function extractByResponsePath(source: any, path?: string): any {
+  if (!path || typeof path !== 'string') return source
+  const segments = path.split('.').map((s) => s.trim()).filter(Boolean)
+  let current = source
+  for (const seg of segments) {
+    if (UNSAFE_DATA_KEYS.has(seg) || current == null || typeof current !== 'object') return undefined
+    current = current[seg]
+  }
+  return current
+}
 
 /**
  * SDUI 万能动态承载页容器 (Universal Dynamic Page Container)
@@ -29,7 +112,7 @@ interface SDUIPageContainerProps {
 
 export default function SDUIPageContainer({
   pageId: pageIdOverride,
-  defaultTitle = '精选推荐',
+  defaultTitle = '',
   shareBasePath,
   defaultTimelineQuery
 }: SDUIPageContainerProps) {
@@ -43,9 +126,58 @@ export default function SDUIPageContainer({
   const [authRequired, setAuthRequired] = useState<boolean>(false)
   // 页面响应式状态空间 ($state.* 真实闭环)
   const [pageState, setPageState] = useState<Record<string, any>>({})
+  // 页面声明式数据源结果空间 ($data.*)
+  const [dataSourceValues, setDataSourceValues] = useState<Record<string, any>>({})
+  // 跨页全局响应式状态快照 ($app.*)
+  const [appState, setAppState] = useState<AppStoreState>(() => appStore.getSnapshot())
+  // 租户本地存储版本号（由 storage_set / storage_remove 变更驱动，避免高频状态变化触发同步扫盘）
+  const [storageVersion, setStorageVersion] = useState<number>(0)
   const [blockStates, setBlockStates] = useState<Record<string, string>>({})
-  // 任意弹层打开时锁定页面滚动，避免遮罩下内容跟随滑动
-  const [overlayOpen, setOverlayOpen] = useState<boolean>(false)
+  // 活跃弹窗 ID 集合，支持多弹窗并发锁滚动
+  const [activeOverlayIds, setActiveOverlayIds] = useState<Set<string>>(() => new Set())
+  const overlayOpen = activeOverlayIds.size > 0
+  // 防止旧一轮并行拉数回写覆盖新一轮刷新结果
+  const dataFetchEpochRef = useRef<number>(0)
+  // 防止旧一轮协议拉取覆盖新一轮协议
+  const protocolEpochRef = useRef<number>(0)
+  // 组件卸载守卫，避免异步回调在卸载后 setState
+  const unmountedRef = useRef<boolean>(false)
+  // 页面可见性守卫：切入后台时暂停响应 $app 高频推送，切回前台时立即同步最新快照
+  const isPageVisibleRef = useRef<boolean>(true)
+
+  useEffect(() => {
+    unmountedRef.current = false
+    return () => {
+      unmountedRef.current = true
+    }
+  }, [])
+
+  useDidHide(() => {
+    isPageVisibleRef.current = false
+  })
+
+  useDidShow(() => {
+    isPageVisibleRef.current = true
+    setAppState(appStore.getSnapshot())
+  })
+
+  // 订阅跨页全局状态中心 ($app)，仅前台可见页响应高频推送
+  useEffect(() => {
+    setAppState(appStore.getSnapshot())
+    return appStore.subscribe((snapshot) => {
+      if (isPageVisibleRef.current) {
+        setAppState(snapshot)
+      }
+    })
+  }, [])
+
+  // 订阅租户隔离本地存储变更 ($storage)
+  useEffect(() => {
+    if (typeof subscribeTenantStorage !== 'function') return undefined
+    return subscribeTenantStorage(() => {
+      setStorageVersion((v) => v + 1)
+    })
+  }, [])
 
   // 状态原子更新方法 (支持 actions.save_as 触发 React 重新渲染)
   const updateState = useCallback((key: string, value: any) => {
@@ -55,12 +187,175 @@ export default function SDUIPageContainer({
     }))
   }, [])
 
-  // 获取 URL Query 传参
-  const routerParams = Taro.getCurrentInstance().router?.params || {}
-  const pageId = pageIdOverride || routerParams.page_id || 'home'
+  // 页面声明式数据源原地更新方法 (支持 request_data save_to_data 刷新 $data.*)
+  const updateDataSource = useCallback((key: string, value: any) => {
+    setDataSourceValues((prev) => ({
+      ...prev,
+      [key]: value
+    }))
+  }, [])
+
+  // 稳定积木局部状态更新回调
+  const setBlockState = useCallback((blockId: string, state: string) => {
+    setBlockStates((prev) => ({ ...prev, [blockId]: state }))
+  }, [])
+
+  // 多弹窗并发滚动锁管理回调
+  const setOverlayOpen = useCallback((open: boolean, modalId = 'default') => {
+    setActiveOverlayIds((prev) => {
+      const hasId = prev.has(modalId)
+      if (open && hasId) return prev
+      if (!open && !hasId) return prev
+      const next = new Set(prev)
+      if (open) next.add(modalId)
+      else next.delete(modalId)
+      return next
+    })
+  }, [])
+
+  // 首次挂载锁定当前页路由参数，彻底解决切页后后台页被 $app 更新覆盖污染
+  const router = useRouter()
+  const lockedRouterParamsRef = useRef<Record<string, any> | null>(null)
+  if (lockedRouterParamsRef.current === null) {
+    lockedRouterParamsRef.current = { ...(router?.params || Taro.getCurrentInstance().router?.params || {}) }
+  }
+  const routerParams = lockedRouterParamsRef.current
+  const rawPageId = String(pageIdOverride || routerParams.page_id || 'home').trim()
+  const pageId = SAFE_PAGE_ID_PATTERN.test(rawPageId) ? rawPageId : 'home'
+
+  const fetchPageProtocolRef = useRef<(() => Promise<void>) | null>(null)
+  const pageStateRef = useRef<Record<string, any>>(pageState)
+  pageStateRef.current = pageState
+  const blockStatesRef = useRef<Record<string, string>>(blockStates)
+  blockStatesRef.current = blockStates
+  const mergedPageDataRef = useRef<Record<string, any>>({})
+
+  // 只读运行环境快照 ($env)
+  const envSnapshot = useMemo(() => getReadonlyEnvSnapshot(), [])
+  // 租户隔离本地存储快照 ($storage)
+  const storageSnapshot = useMemo(() => {
+    try {
+      return typeof getTenantStorageSnapshot === 'function' ? getTenantStorageSnapshot() : {}
+    } catch {
+      return {}
+    }
+  }, [storageVersion])
+  const storageSnapshotRef = useRef<Record<string, any>>(storageSnapshot)
+  storageSnapshotRef.current = storageSnapshot
+
+  // 并行拉取页面声明式外部数据源 (trigger !== 'manual')，维护 target_blocks 状态并触发 response_interceptors
+  const fetchOnLoadDataSources = useCallback(async (env: PageResponseEnvelope) => {
+    const sources: PageDataSource[] = Array.isArray(env?.page?.data_sources)
+      ? env.page.data_sources.filter((ds) => ds && ds.key && ds.upstream && ds.path && ds.trigger !== 'manual')
+      : []
+    if (sources.length === 0) return
+
+    const epoch = ++dataFetchEpochRef.current
+    const interceptors: ResponseInterceptor[] = Array.isArray(env?.response_interceptors)
+      ? env.response_interceptors
+      : []
+
+    const batchSetBlocks = (ids: string[] | undefined, state: string) => {
+      if (!Array.isArray(ids) || ids.length === 0) return
+      setBlockStates((prev) => {
+        const next = { ...prev }
+        ids.forEach((id) => {
+          if (id) next[id] = state
+        })
+        return next
+      })
+    }
+
+    const bindCtx = {
+      entity: env?.data,
+      data: { ...(env?.data || {}), ...mergedPageDataRef.current },
+      page: env?.page,
+      query: routerParams,
+      state: pageStateRef.current,
+      app: appStore.getSnapshot(),
+      env: envSnapshot,
+      $env: envSnapshot,
+      storage: storageSnapshotRef.current,
+      $storage: storageSnapshotRef.current
+    }
+
+    await Promise.all(
+      sources.map(async (ds) => {
+        if (UNSAFE_DATA_KEYS.has(ds.key)) return
+        batchSetBlocks(ds.target_blocks, 'loading')
+        try {
+          if (ds.require_auth) {
+            const authed = await ensureSession()
+            if (!authed) {
+              batchSetBlocks(ds.target_blocks, 'error')
+              return
+            }
+          }
+          const resolvedQuery = ds.query ? resolveObjectBindings(ds.query, bindCtx) : undefined
+          const resolvedBody = ds.body ? resolveObjectBindings(ds.body, bindCtx) : undefined
+          const res = await request<any>({
+            url: '/api/v1/data/query',
+            method: 'POST',
+            data: {
+              upstream: ds.upstream,
+              path: ds.path,
+              method: (ds.method || 'GET').toUpperCase(),
+              ...(resolvedQuery ? { query: resolvedQuery } : {}),
+              ...(resolvedBody ? { body: resolvedBody } : {})
+            }
+          })
+          if (unmountedRef.current || dataFetchEpochRef.current !== epoch) return
+          const extracted = ds.response_path ? extractByResponsePath(res, ds.response_path) : res
+          setDataSourceValues((prev) => ({
+            ...prev,
+            [ds.key]: extracted
+          }))
+          batchSetBlocks(ds.target_blocks, 'normal')
+        } catch (err: any) {
+          if (unmountedRef.current || dataFetchEpochRef.current !== epoch) return
+          batchSetBlocks(ds.target_blocks, 'error')
+          const errCode = String(err?.errorCode || err?.raw?.error_code || '').trim()
+          const matched = errCode
+            ? interceptors.find((item) => item && item.error_code === errCode && item.action)
+            : undefined
+          if (matched) {
+            dispatchAction(matched.action, {
+              refresh: () => {
+                void fetchPageProtocolRef.current?.()
+              },
+              entity: env?.data,
+              data: mergedPageDataRef.current,
+              page: env?.page,
+              query: routerParams,
+              app: appStore.getSnapshot(),
+              env: envSnapshot,
+              $env: envSnapshot,
+              storage: storageSnapshotRef.current,
+              $storage: storageSnapshotRef.current,
+              state: pageStateRef.current,
+              updateState,
+              updateDataSource,
+              blockStates: blockStatesRef.current,
+              capabilities: env?.capabilities_required || [],
+              viewer: env?.viewer || {},
+              responseInterceptors: interceptors,
+              setBlockState,
+              error: err,
+              result: err
+            })
+          }
+        }
+      })
+    )
+  }, [envSnapshot, pageId, routerParams, setBlockState, updateDataSource, updateState])
 
   // 拉取服务端动态页面协议
   const fetchPageProtocol = useCallback(async () => {
+    const protocolEpoch = ++protocolEpochRef.current
+    // 重拉协议前递增数据源世代号并重置局部状态，避免旧请求回写污染
+    dataFetchEpochRef.current += 1
+    setPageState({})
+    setBlockStates({})
     try {
       setLoading(true)
       setErrorMsg('')
@@ -71,40 +366,74 @@ export default function SDUIPageContainer({
         .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`)
       const queryStr = queryEntries.length > 0 ? `?${queryEntries.join('&')}` : ''
 
-      const res = await request<PageResponseEnvelope>({
-        url: `/api/v1/page/${pageId}${queryStr}`,
+      const beforeToken = getStoredSession()?.access_token || ''
+      const protocolUrl = `/api/v1/page/${encodeURIComponent(pageId)}${queryStr}`
+      let res = await request<PageResponseEnvelope>({
+        url: protocolUrl,
         method: 'GET'
       })
+      if (unmountedRef.current || protocolEpochRef.current !== protocolEpoch) return
 
-      // 若页面要求登录且尚未完成认证，先触发会话校验
+      // 若页面要求登录且尚未完成认证，先触发会话校验；静默登录成功后带新 Token 自动重拉一次协议（单次防递归）
       if (res?.page?.require_auth) {
+        const blocksEmpty = !Array.isArray(res?.page?.blocks) || res.page.blocks.length === 0
         const session = await ensureSession()
+        if (unmountedRef.current || protocolEpochRef.current !== protocolEpoch) return
         if (!session) {
           setAuthRequired(true)
           setEnvelope(res)
           return
         }
+        const afterToken = getStoredSession()?.access_token || ''
+        if (beforeToken !== afterToken || blocksEmpty) {
+          const retriedRes = await request<PageResponseEnvelope>({
+            url: protocolUrl,
+            method: 'GET'
+          })
+          if (unmountedRef.current || protocolEpochRef.current !== protocolEpoch) return
+          res = retriedRes
+        }
       }
 
       setEnvelope(res)
+      setDataSourceValues({})
 
-      // 动态设置小程序导航栏标题
+      // 动态设置小程序导航栏标题与状态栏前景色（白底主题确保状态栏文字为黑色清晰可读）
       if (res?.page?.title) {
-        Taro.setNavigationBarTitle({
-          title: res.page.title
-        })
+        Promise.resolve(
+          Taro.setNavigationBarTitle({
+            title: res.page.title
+          })
+        ).catch(() => {})
       }
+      try {
+        const isLightTheme = res?.page?.theme === 'light_clean'
+        Promise.resolve(
+          Taro.setNavigationBarColor({
+            frontColor: isLightTheme ? '#000000' : '#ffffff',
+            backgroundColor: isLightTheme ? '#ffffff' : '#0b0b0e'
+          })
+        ).catch(() => {})
+      } catch {
+        // 个别运行端不支持动态修改状态栏前景色时静默降级
+      }
+
+      // 页面协议加载完成后并行拉取 on_load 声明式数据源
+      void fetchOnLoadDataSources(res)
     } catch (err: any) {
+      if (unmountedRef.current || protocolEpochRef.current !== protocolEpoch) return
       console.error(`获取 SDUI 动态页面 ${pageId} 失败:`, err)
-      if (err.message && err.message.includes('401')) {
+      if (err?.statusCode === 401 || (err?.message && String(err.message).includes('401'))) {
         setAuthRequired(true)
       } else {
-        setErrorMsg(err.message || '网络连接异常，未能加载内容')
+        setErrorMsg(err?.message || '网络连接异常，未能加载内容')
       }
     } finally {
-      setLoading(false)
+      if (!unmountedRef.current && protocolEpochRef.current === protocolEpoch) {
+        setLoading(false)
+      }
     }
-  }, [pageId])
+  }, [fetchOnLoadDataSources, pageId, routerParams])
 
   useEffect(() => {
     fetchPageProtocol()
@@ -119,7 +448,7 @@ export default function SDUIPageContainer({
     if (accessMode === 'owner' && shareUserId) extras.share_from = String(shareUserId)
     const target = friendConfig?.path || shareBasePath || `/pages/dynamic/index?page_id=${pageId}`
     return {
-      title: friendConfig?.title || envelope?.page?.title || '精选推荐',
+      title: friendConfig?.title || envelope?.page?.title || defaultTitle || '',
       path: setUrlQueryParams(target, extras),
       imageUrl: friendConfig?.image_url || envelope?.page?.share_config?.default_image_url
     }
@@ -134,7 +463,7 @@ export default function SDUIPageContainer({
     if (accessMode === 'owner' && shareUserId) extras.share_from = String(shareUserId)
     const target = timelineConfig?.query || defaultTimelineQuery || `page_id=${pageId}`
     return {
-      title: timelineConfig?.title || envelope?.page?.title || '精选推荐',
+      title: timelineConfig?.title || envelope?.page?.title || defaultTitle || '',
       query: setQueryStringParams(target, extras),
       imageUrl: timelineConfig?.image_url || envelope?.page?.share_config?.default_image_url
     }
@@ -159,19 +488,57 @@ export default function SDUIPageContainer({
     }
   })
 
-  // 处理积木交互点击 (注入响应式 pageState 与 updateState 回调，透传 item 等局部上下文)
+  // 合并页面初始 data 与并行拉取的声明式数据源结果，统一作为 $data 注入
+  const mergedPageData = useMemo(
+    () => ({ ...(envelope?.data || {}), ...dataSourceValues }),
+    [envelope?.data, dataSourceValues]
+  )
+  mergedPageDataRef.current = mergedPageData
+
+  // 微信字体大小设置（默认 16）不会自动缩放部分 WebView 文本，这里只对交互按钮做受控放大。
+  const fontScale = useMemo(() => {
+    try {
+      const appBase = (Taro as any).getAppBaseInfo?.()
+      const setting = Number(appBase?.fontSizeSetting || Taro.getSystemInfoSync?.()?.fontSizeSetting || 16)
+      if (!Number.isFinite(setting)) return 1
+      return Math.min(1.35, Math.max(1, setting / 16))
+    } catch {
+      return 1
+    }
+  }, [])
+
+  // 受控白名单主题令牌样式（仅允许 --sdui-* 键与安全值），纳入 --sdui-font-scale 透传给 RootPortal
+  const themeTokenStyle = useMemo(
+    () => ({
+      ...filterSafeThemeTokens(envelope?.theme_tokens),
+      ['--sdui-font-scale' as any]: String(fontScale)
+    }) as React.CSSProperties,
+    [envelope?.theme_tokens, fontScale]
+  )
+
+  fetchPageProtocolRef.current = fetchPageProtocol
+
+  // 处理积木交互点击 (通过 Ref 读取最新 pageState / blockStates / mergedPageData，消除异步过期闭包脏读)
   const handleBlockAction = (action?: any, extraContext?: Record<string, any>) => {
     dispatchAction(action, {
       refresh: fetchPageProtocol,
       entity: envelope?.data,
+      data: mergedPageDataRef.current,
+      app: appStore.getSnapshot(),
+      env: envSnapshot,
+      $env: envSnapshot,
+      storage: storageSnapshotRef.current,
+      $storage: storageSnapshotRef.current,
       page: envelope?.page,
       query: routerParams,
-      state: pageState,
+      state: pageStateRef.current,
       updateState,
-      blockStates,
+      updateDataSource,
+      blockStates: blockStatesRef.current,
       capabilities: envelope?.capabilities_required || [],
       viewer: envelope?.viewer || {},
-      setBlockState: (blockId: string, state: string) => setBlockStates((prev) => ({ ...prev, [blockId]: state })),
+      responseInterceptors: envelope?.response_interceptors || [],
+      setBlockState,
       ...extraContext
     })
   }
@@ -185,22 +552,91 @@ export default function SDUIPageContainer({
     }
   }
 
-  const themeClass = `dynamic-page-container theme-${envelope?.page?.theme || 'dark_glass'}`
+  const pageThemeClass = `theme-${envelope?.page?.theme || 'dark_glass'}`
+  const themeClass = `dynamic-page-container ${pageThemeClass}`
   const pageTitle = envelope?.page?.title || defaultTitle
 
-  // 微信字体大小设置（默认 16）不会自动缩放部分 WebView 文本，这里只对交互按钮做受控放大。
-  const fontScale = useMemo(() => {
-    try {
-      const setting = Number(Taro.getSystemInfoSync()?.fontSizeSetting || 16)
-      if (!Number.isFinite(setting)) return 1
-      return Math.min(1.35, Math.max(1, setting / 16))
-    } catch {
-      return 1
-    }
+  // 判断顶层节点是否属于固定悬浮层（仅基于 SDUI 2.0 声明：props.fixed === true 或 tw 含 fixed）
+  const isFixedLayerBlock = useCallback((b: any): boolean => {
+    if (!b) return false
+    if (b.props?.fixed === true) return true
+    if (typeof b.tw === 'string' && hasTWToken(b.tw, 'fixed')) return true
+    return false
   }, [])
 
-  // page.blocks 是小程序唯一的运行时渲染输入；layout_ir 仅供服务端验收和截图比对。
+  const boundaryResetKey = `${pageId}:${envelope?.page?.revision ?? 0}:${protocolEpochRef.current}`
+  const cosCdnUrl = String(
+    (envelope as any)?.app?.cos_cdn_url ||
+    (envelope as any)?.cos_cdn_url ||
+    process.env.TARO_APP_CDN_BASE_URL ||
+    ''
+  ).trim()
+  const blockContext = useMemo(() => ({
+    entity: envelope?.data,
+    data: mergedPageData,
+    app: appState,
+    env: envSnapshot,
+    $env: envSnapshot,
+    storage: storageSnapshot,
+    $storage: storageSnapshot,
+    page: envelope?.page,
+    query: routerParams,
+    state: pageState,
+    updateState,
+    updateDataSource,
+    blockStates,
+    responseInterceptors: envelope?.response_interceptors || [],
+    cos_cdn_url: cosCdnUrl,
+    setOverlayOpen,
+    fontScale,
+    setBlockState,
+    themeClass: pageThemeClass,
+    themeTokenStyle,
+    __reset_key: boundaryResetKey
+  }), [
+    envelope,
+    mergedPageData,
+    appState,
+    envSnapshot,
+    storageSnapshot,
+    routerParams,
+    pageState,
+    updateState,
+    updateDataSource,
+    blockStates,
+    cosCdnUrl,
+    setOverlayOpen,
+    fontScale,
+    setBlockState,
+    pageThemeClass,
+    themeTokenStyle,
+    boundaryResetKey
+  ])
+
+  // page.blocks 是小程序唯一的运行时渲染输入
   const effectiveBlocks = envelope?.page?.blocks || []
+  // 拆分为文档流积木（ScrollView 内）与可见固定层积木（ScrollView 外），先过滤 visible_when 隐藏节点避免底部白缝
+  const flowBlocks = useMemo(
+    () => effectiveBlocks.filter((b) => !isFixedLayerBlock(b)),
+    [effectiveBlocks, isFixedLayerBlock]
+  )
+  const fixedBlocks = useMemo(
+    () => effectiveBlocks.filter((b) =>
+      isFixedLayerBlock(b) && (b.visible_when === undefined || evaluateCondition(b.visible_when, blockContext))
+    ),
+    [effectiveBlocks, isFixedLayerBlock, blockContext]
+  )
+  const hasFixedBottomNav = useMemo(
+    () => fixedBlocks.some((b: any) =>
+      b.props?.is_bottom_nav === true ||
+      b.props?.role === 'bottom_nav' ||
+      (typeof b.tw === 'string' && hasTWToken(b.tw, 'fixed') && (hasTWToken(b.tw, 'bottom-0') || hasTWToken(b.tw, 'bottom-[0]')))
+    ),
+    [fixedBlocks]
+  )
+  const safeBottomPadding = hasFixedBottomNav
+    ? '170rpx'
+    : (fixedBlocks.length > 0 ? '140rpx' : undefined)
   // 页面布局由服务端补齐默认值；客户端再兜底一次，兼容旧缓存或旧服务端协议。
   const pageLayout = resolvePageLayout(envelope?.page?.layout_config)
   const shareGuard = (envelope?.viewer as any)?.share_guard as
@@ -223,20 +659,22 @@ export default function SDUIPageContainer({
   }, [shareGuard, handleLoginRetry])
 
   return (
-    <View className={themeClass} style={{ ['--sdui-font-scale' as any]: String(fontScale) }}>
+    <View className={themeClass} style={{ ...themeTokenStyle, ['--sdui-font-scale' as any]: String(fontScale) }}>
+      <PageMeta pageStyle={overlayOpen ? 'overflow: hidden;' : ''} />
       {/* 苹果原生毛玻璃胶囊对齐导航栏 */}
       <AppleNavbar
         title={pageTitle}
         subtitle={pageLayout.navbar.subtitle}
         bottomGap={pageLayout.navbar.bottomGap}
         backMode={pageLayout.navbar.backMode}
+        isTabRoot={hasFixedBottomNav}
+        loading={loading}
         theme={envelope?.page?.theme || 'dark_glass'}
         fontScale={fontScale}
       />
 
-      {/* 页面内容滚动区域 */}
-      <ScrollView
-        scrollY={!overlayOpen}
+      {/* 页面内容文档流区域（由 PageMeta 负责弹窗期间原生滚动锁） */}
+      <View
         className={`page-scroll-body ${overlayOpen ? 'is-overlay-locked' : ''}`.trim()}
         style={{
           padding: contentPaddingStyle(pageLayout.contentPadding),
@@ -290,26 +728,16 @@ export default function SDUIPageContainer({
           </View>
         )}
 
-        {/* 5. 积木列表渲染 */}
+        {/* 5. 文档流积木列表渲染 */}
         {!loading && !shareGuard && !authRequired && !errorMsg && effectiveBlocks.length > 0 && (
-          <View className="blocks-container">
-            {effectiveBlocks.map((block) => (
+          <View className="blocks-container" style={safeBottomPadding ? { paddingBottom: safeBottomPadding } : undefined}>
+            {flowBlocks.map((block) => (
               <SafeBlockRenderer
                 key={block.id}
                 block={block}
                 onAction={handleBlockAction}
-                context={{
-                  entity: envelope?.data,
-                  data: envelope?.data,
-                  page: envelope?.page,
-                  query: routerParams,
-                  state: pageState,
-                  updateState,
-                  blockStates,
-                  setOverlayOpen,
-                  fontScale,
-                  setBlockState: (blockId: string, state: string) => setBlockStates((prev) => ({ ...prev, [blockId]: state }))
-                }}
+                context={blockContext}
+                resetKey={boundaryResetKey}
               />
             ))}
           </View>
@@ -323,7 +751,25 @@ export default function SDUIPageContainer({
             <Text className="empty-desc">该页面暂无积木组件，请在管理后台进行配置</Text>
           </View>
         )}
-      </ScrollView>
+      </View>
+
+      {/* 固定悬浮层：承载 bottom_nav / mini_player_bar / floating_action */}
+      {!loading && !shareGuard && !authRequired && !errorMsg && fixedBlocks.length > 0 && (
+        <View className="sdui-fixed-layer">
+          {fixedBlocks.map((block) => (
+            <SafeBlockRenderer
+              key={block.id}
+              block={block}
+              onAction={handleBlockAction}
+              context={blockContext}
+              resetKey={boundaryResetKey}
+            />
+          ))}
+        </View>
+      )}
+
+      {/* 微信隐私合规全局拦截弹窗 */}
+      <PrivacyGuardModal />
     </View>
   )
 }

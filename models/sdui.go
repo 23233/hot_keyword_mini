@@ -3,6 +3,8 @@ package models
 
 import (
 	"time"
+
+	"gorm.io/gorm"
 )
 
 // ActionConfirm 动作前置二次确认弹窗配置
@@ -31,7 +33,7 @@ type ActionTrack struct {
 
 // BlockAction 定义原子积木组件被触发时的标准动作行为
 type BlockAction struct {
-	// 动作类型: copy_text / navigate_page / open_channels_activity / open_mini_program / preview_image / open_webview / request_data / request_payment / require_auth / toast / refresh / share / subscribe_message / set_state / toggle_state / reset_state / show_error_state / show_empty_state / show_loading_state / reset_block_state
+	// 动作类型: copy_text / navigate / redirect / relaunch / back / open_channels_activity / open_mini_program / preview_image / open_webview / request / request_payment / wechat_login / toast / refresh / share / subscribe_message / set_state / toggle_state / reset_state / batch_state / audio_play / audio_pause / audio_toggle / audio_next / audio_prev / audio_resume / audio_stop / audio_seek / audio_queue 等
 	Type string `json:"type"`
 	// 是否必须登录后方可触发
 	RequireAuth bool `json:"require_auth,omitempty"`
@@ -43,6 +45,12 @@ type BlockAction struct {
 	OnSuccess []BlockAction `json:"on_success,omitempty"`
 	// 动作执行失败/异常后的链式动作列表
 	OnError []BlockAction `json:"on_error,omitempty"`
+	// 订阅消息被用户接受后的链式动作列表
+	OnAccept []BlockAction `json:"on_accept,omitempty"`
+	// 订阅消息被用户拒绝后的链式动作列表
+	OnReject []BlockAction `json:"on_reject,omitempty"`
+	// 动作执行完成后的链式动作列表（无论接受/拒绝或成功/失败均触发）
+	OnComplete []BlockAction `json:"on_complete,omitempty"`
 	// 数据埋点上报配置
 	Track *ActionTrack `json:"track,omitempty"`
 	// 业务端点名称 (如 game.redeem, query.score，与前端及 Schema 对齐)
@@ -51,14 +59,58 @@ type BlockAction struct {
 	Url string `json:"url,omitempty"`
 	// 动作载荷参数字典
 	Payload map[string]interface{} `json:"payload,omitempty"`
+	// 客户端不支持或执行受限时的降级兜底动作
+	FallbackAction *BlockAction `json:"fallback_action,omitempty"`
+	// 是否启用严格模式（失败时阻断后续动作链）
+	Strict bool `json:"strict,omitempty"`
 }
 
-// BlockStyle 定义积木组件视觉渲染样式，优先使用可组合的受控原子令牌。
-type BlockStyle struct {
-	// 受控原子样式令牌列表，由协议白名单校验后映射为客户端工具类，禁止任意 CSS。
-	Utilities []string `json:"utilities,omitempty"`
-	// 是否开启苹果高斯模糊毛玻璃
-	GlassBlur *bool `json:"glass_blur,omitempty"`
+// ConditionRule 定义 SDUI 2.0 受控条件规则表达式，用于 conditional_tw 等动态判断。
+type ConditionRule struct {
+	// 受控数据路径（如 $state.active_tab / $item.value / $data.total）
+	Path string `json:"path,omitempty"`
+	// 等于比较值
+	Eq interface{} `json:"eq,omitempty"`
+	// 不等于比较值
+	Neq interface{} `json:"neq,omitempty"`
+	// 大于比较值
+	Gt interface{} `json:"gt,omitempty"`
+	// 大于等于比较值
+	Gte interface{} `json:"gte,omitempty"`
+	// 小于比较值
+	Lt interface{} `json:"lt,omitempty"`
+	// 小于等于比较值
+	Lte interface{} `json:"lte,omitempty"`
+	// 包含于集合列表
+	In []interface{} `json:"in,omitempty"`
+	// 字段是否存在判断
+	Exists *bool `json:"exists,omitempty"`
+	// 包含匹配值（字符串子串包含或数组元素包含）
+	Contains interface{} `json:"contains,omitempty"`
+	// 字符串前缀匹配值
+	StartsWith string `json:"starts_with,omitempty"`
+	// 字符串后缀匹配值
+	EndsWith string `json:"ends_with,omitempty"`
+	// 是否为空值判断（nil/空串/空集合）
+	Empty *bool `json:"empty,omitempty"`
+	// 长度大于阈值（字符串按字符数、集合按元素数）
+	LengthGt *int `json:"length_gt,omitempty"`
+	// 长度小于等于阈值（字符串按字符数、集合按元素数）
+	LengthLte *int `json:"length_lte,omitempty"`
+	// 逻辑与子条件列表
+	And []ConditionRule `json:"and,omitempty"`
+	// 逻辑或子条件列表
+	Or []ConditionRule `json:"or,omitempty"`
+	// 逻辑非子条件
+	Not *ConditionRule `json:"not,omitempty"`
+}
+
+// ConditionalTW 定义 SDUI 2.0 条件叠加样式规则，当条件满足时叠加对应 Tailwind 类名。
+type ConditionalTW struct {
+	// 触发条件规则表达式
+	When *ConditionRule `json:"when,omitempty"`
+	// 条件满足时叠加的 Mini-Tailwind 样式类名
+	TW string `json:"tw,omitempty"`
 }
 
 // Bool 返回布尔指针，便于构造需要区分未设置与显式 false 的协议样式。
@@ -68,20 +120,26 @@ func Bool(value bool) *bool { return &value }
 type BlockItem struct {
 	// 积木唯一ID (如 block_hero_101)
 	ID string `json:"id"`
-	// 积木类型 (布局块: stack, container, grid, tabs, carousel, list, spacer; 内容块: text, rich_text, image, video, notice, timeline, empty, skeleton; 业务块: media_hero, resource_card, action_button, game_card, form, episode_list, item_grid 等)
+	// 积木类型 (SDUI 2.0 纯原语: view, text, image, button, input, scroll_view, swiper, modal, icon, for, audio_player, canvas, chart, picker, switch, slider, textarea, progress)
 	Type string `json:"type"`
-	// 组件属性字典 (title, subtitle, cover_url, video_url, image_url 等)
+	// 组件属性字典
 	Props map[string]interface{} `json:"props,omitempty"`
-	// 组件样式配置
-	Style *BlockStyle `json:"style,omitempty"`
+	// SDUI 2.0 常态 Mini-Tailwind 原子样式类名
+	TW string `json:"tw,omitempty"`
+	// SDUI 2.0 点击按下态 Mini-Tailwind 原子样式类名
+	ActiveTW string `json:"active_tw,omitempty"`
+	// SDUI 2.0 条件叠加 Mini-Tailwind 样式规则列表
+	ConditionalTW []ConditionalTW `json:"conditional_tw,omitempty"`
+	// SDUI 2.0 声明式循环（for 原语）单项模板子树
+	Template *BlockItem `json:"template,omitempty"`
+	// SDUI 2.0 声明式循环（for 原语）空列表占位节点
+	EmptyNode *BlockItem `json:"empty_node,omitempty"`
 	// 绑定的单一交互动作 (兼容简易场景)
 	Action *BlockAction `json:"action,omitempty"`
 	// 绑定的多事件流动作列表 (如 tap: [Action1, Action2])
 	Events map[string][]BlockAction `json:"events,omitempty"`
 	// 显示条件表达式 (受控操作符: eq, neq, in, exists, gt, gte, lt, lte, and, or, not)
 	VisibleWhen map[string]interface{} `json:"visible_when,omitempty"`
-	// 列表循环展开配置
-	Repeat map[string]interface{} `json:"repeat,omitempty"`
 	// 块级加载中状态组件或配置
 	Loading *BlockItem `json:"loading,omitempty"`
 	// 块级空态组件或配置 (覆盖库存不足、无数据等)
@@ -90,6 +148,44 @@ type BlockItem struct {
 	Error *BlockItem `json:"error,omitempty"`
 	// 兜底降级组件
 	Fallback *BlockItem `json:"fallback,omitempty"`
+	// 嵌套子积木列表（供容器与布局块递归组合使用）
+	Children []BlockItem `json:"children,omitempty"`
+	// 具名插槽子积木映射（如 header / footer / actions 等插槽）
+	Slots map[string][]BlockItem `json:"slots,omitempty"`
+}
+
+// PageDataSource 定义页面级声明式数据源配置，供服务端或客户端按触发时机拉取外部/内部数据。
+type PageDataSource struct {
+	// 数据源唯一键名，供模板表达式引用（如 $ds.feed）
+	Key string `json:"key"`
+	// 关联的租户上游标识（对应 MiniApp.APIUpstreams 中的键名，留空表示内置服务）
+	Upstream string `json:"upstream,omitempty"`
+	// 请求路径（相对路径或受控端点路径）
+	Path string `json:"path"`
+	// HTTP 请求方法（默认 GET）
+	Method string `json:"method,omitempty"`
+	// 查询参数字典
+	Query map[string]interface{} `json:"query,omitempty"`
+	// 请求体参数字典
+	Body map[string]interface{} `json:"body,omitempty"`
+	// 触发时机（如 on_load / on_show / on_pull_down / manual）
+	Trigger string `json:"trigger,omitempty"`
+	// 数据更新后关联刷新的目标积木 ID 列表
+	TargetBlocks []string `json:"target_blocks,omitempty"`
+	// 是否为可选数据源（失败时不阻断页面主渲染）
+	Optional bool `json:"optional,omitempty"`
+	// 是否必须登录后才发起请求
+	RequireAuth bool `json:"require_auth,omitempty"`
+	// 响应数据提取路径（如 data.items）
+	ResponsePath string `json:"response_path,omitempty"`
+}
+
+// ResponseInterceptor 定义全局或页面级响应错误码拦截器，命中错误码时执行受控动作。
+type ResponseInterceptor struct {
+	// 匹配的业务错误码（如 UNAUTHENTICATED / MEMBERSHIP_REQUIRED）
+	ErrorCode string `json:"error_code"`
+	// 命中错误码后执行的受控客户端动作
+	Action BlockAction `json:"action"`
 }
 
 // ShareItem 微信分享单一配置 (朋友或朋友圈)
@@ -190,12 +286,14 @@ type DynamicPage struct {
 	AccentColor string `gorm:"column:accent_color;size:32;default:'#FF9F0A';comment:强调色" json:"accent_color"`
 	// 页面级强制登录拦截
 	RequireAuth bool `gorm:"column:require_auth;default:false;comment:是否需要强制登录" json:"require_auth"`
-	// 分享协议 (JSON序列化存储)
-	ShareConfig string `gorm:"column:share_config;type:text;comment:页面分享配置JSON" json:"share_config"`
-	// 页面布局配置 (JSON序列化存储)：内容内边距、最大宽度与导航栏参数
-	LayoutConfig string `gorm:"column:layout_config;type:text;comment:页面布局配置JSON" json:"layout_config"`
-	// 原子积木组件树列表 (JSON序列化存储)；不写 type 标签，由驱动生成长文本类型 (MySQL=longtext / PG=text)
-	Blocks string `gorm:"column:blocks;comment:积木树JSON" json:"blocks"`
+	// 分享协议 (PostgreSQL 原生 JSONB)
+	ShareConfig string `gorm:"column:share_config;type:jsonb;default:'{}';comment:页面分享配置JSON" json:"share_config"`
+	// 页面布局配置 (PostgreSQL 原生 JSONB)：内容内边距、最大宽度与导航栏参数
+	LayoutConfig string `gorm:"column:layout_config;type:jsonb;default:'{}';comment:页面布局配置JSON" json:"layout_config"`
+	// 原子积木组件树列表 (PostgreSQL 原生 JSONB)
+	Blocks string `gorm:"column:blocks;type:jsonb;default:'[]';comment:积木树JSON" json:"blocks"`
+	// 页面声明式数据源配置列表 (PostgreSQL 原生 JSONB)
+	DataSources string `gorm:"column:data_sources;type:jsonb;default:'[]';comment:页面数据源配置JSON" json:"data_sources,omitempty"`
 	// 当前蹭的上升指数词
 	Keyword string `gorm:"column:keyword;size:128;comment:蹭的热门关键词" json:"keyword"`
 	// 流量来源渠道标识
@@ -213,6 +311,15 @@ type DynamicPage struct {
 // TableName 自定义 DynamicPage 模型的表名
 func (p *DynamicPage) TableName() string {
 	return "dynamic_pages"
+}
+
+// BeforeSave 在保存 DynamicPage 前归一化所有 JSONB 字段，防止空串触发 PostgreSQL 22P02 错误。
+func (p *DynamicPage) BeforeSave(_ *gorm.DB) error {
+	p.ShareConfig = NormalizeJSONBObject(p.ShareConfig)
+	p.LayoutConfig = NormalizeJSONBObject(p.LayoutConfig)
+	p.Blocks = NormalizeJSONBArray(p.Blocks)
+	p.DataSources = NormalizeJSONBArray(p.DataSources)
+	return nil
 }
 
 // DynamicPageDraft 表示服务端驱动的动态页面草稿实体 (草稿与线上发布版本物理独立存储)
@@ -241,12 +348,14 @@ type DynamicPageDraft struct {
 	AccentColor string `gorm:"column:accent_color;size:32;default:'#FF9F0A';comment:强调色" json:"accent_color"`
 	// 页面级强制登录拦截
 	RequireAuth bool `gorm:"column:require_auth;default:false;comment:是否需要强制登录" json:"require_auth"`
-	// 分享协议 (JSON序列化存储)
-	ShareConfig string `gorm:"column:share_config;type:text;comment:页面分享配置JSON" json:"share_config"`
-	// 页面布局配置 (JSON序列化存储)：内容内边距、最大宽度与导航栏参数
-	LayoutConfig string `gorm:"column:layout_config;type:text;comment:页面布局配置JSON" json:"layout_config"`
-	// 原子积木组件树列表 (JSON序列化存储)；不写 type 标签，由驱动生成长文本类型 (MySQL=longtext / PG=text)
-	Blocks string `gorm:"column:blocks;comment:积木树JSON" json:"blocks"`
+	// 分享协议 (PostgreSQL 原生 JSONB)
+	ShareConfig string `gorm:"column:share_config;type:jsonb;default:'{}';comment:页面分享配置JSON" json:"share_config"`
+	// 页面布局配置 (PostgreSQL 原生 JSONB)：内容内边距、最大宽度与导航栏参数
+	LayoutConfig string `gorm:"column:layout_config;type:jsonb;default:'{}';comment:页面布局配置JSON" json:"layout_config"`
+	// 原子积木组件树列表 (PostgreSQL 原生 JSONB)
+	Blocks string `gorm:"column:blocks;type:jsonb;default:'[]';comment:积木树JSON" json:"blocks"`
+	// 页面声明式数据源配置列表 (PostgreSQL 原生 JSONB)
+	DataSources string `gorm:"column:data_sources;type:jsonb;default:'[]';comment:页面数据源配置JSON" json:"data_sources,omitempty"`
 	// 当前蹭的上升指数词
 	Keyword string `gorm:"column:keyword;size:128;comment:蹭的热门关键词" json:"keyword"`
 	// 流量来源渠道标识
@@ -266,6 +375,15 @@ type DynamicPageDraft struct {
 // TableName 自定义 DynamicPageDraft 模型的表名
 func (d *DynamicPageDraft) TableName() string {
 	return "dynamic_page_drafts"
+}
+
+// BeforeSave 在保存 DynamicPageDraft 前归一化所有 JSONB 字段，防止空串触发 PostgreSQL 22P02 错误。
+func (d *DynamicPageDraft) BeforeSave(_ *gorm.DB) error {
+	d.ShareConfig = NormalizeJSONBObject(d.ShareConfig)
+	d.LayoutConfig = NormalizeJSONBObject(d.LayoutConfig)
+	d.Blocks = NormalizeJSONBArray(d.Blocks)
+	d.DataSources = NormalizeJSONBArray(d.DataSources)
+	return nil
 }
 
 // DynamicPageRevision 动态页面版本历史快照模型 (用于原子回滚与审计)
@@ -292,12 +410,14 @@ type DynamicPageRevision struct {
 	AccentColor string `gorm:"column:accent_color;size:32;comment:强调色" json:"accent_color"`
 	// 是否需要强制微信登录拦截
 	RequireAuth bool `gorm:"column:require_auth;default:false;comment:是否需要强制登录" json:"require_auth"`
-	// 原子积木组件树列表快照 (JSON)；不写 type 标签，由驱动生成长文本类型 (MySQL=longtext / PG=text)
-	Blocks string `gorm:"column:blocks;comment:积木树快照JSON" json:"blocks"`
-	// 分享协议快照 (JSON)
-	ShareConfig string `gorm:"column:share_config;type:text;comment:分享协议快照JSON" json:"share_config"`
-	// 页面布局配置快照 (JSON)
-	LayoutConfig string `gorm:"column:layout_config;type:text;comment:页面布局配置快照JSON" json:"layout_config"`
+	// 原子积木组件树列表快照 (PostgreSQL 原生 JSONB)
+	Blocks string `gorm:"column:blocks;type:jsonb;default:'[]';comment:积木树快照JSON" json:"blocks"`
+	// 分享协议快照 (PostgreSQL 原生 JSONB)
+	ShareConfig string `gorm:"column:share_config;type:jsonb;default:'{}';comment:分享协议快照JSON" json:"share_config"`
+	// 页面布局配置快照 (PostgreSQL 原生 JSONB)
+	LayoutConfig string `gorm:"column:layout_config;type:jsonb;default:'{}';comment:页面布局配置快照JSON" json:"layout_config"`
+	// 页面数据源配置快照 (PostgreSQL 原生 JSONB)
+	DataSources string `gorm:"column:data_sources;type:jsonb;default:'[]';comment:页面数据源快照JSON" json:"data_sources,omitempty"`
 	// 热搜关键词快照
 	Keyword string `gorm:"column:keyword;size:128;comment:蹭的热门关键词" json:"keyword"`
 	// 流量来源渠道标识快照
@@ -317,6 +437,15 @@ type DynamicPageRevision struct {
 // TableName 自定义 DynamicPageRevision 模型的表名
 func (r *DynamicPageRevision) TableName() string {
 	return "dynamic_page_revisions"
+}
+
+// BeforeSave 在保存 DynamicPageRevision 前归一化所有 JSONB 字段，防止空串触发 PostgreSQL 22P02 错误。
+func (r *DynamicPageRevision) BeforeSave(_ *gorm.DB) error {
+	r.Blocks = NormalizeJSONBArray(r.Blocks)
+	r.ShareConfig = NormalizeJSONBObject(r.ShareConfig)
+	r.LayoutConfig = NormalizeJSONBObject(r.LayoutConfig)
+	r.DataSources = NormalizeJSONBArray(r.DataSources)
+	return nil
 }
 
 // DynamicPageTemplate 表示可由管理员创建、编辑和复用的 SDUI 页面模板。
@@ -342,10 +471,14 @@ type DynamicPageTemplate struct {
 	Theme string `gorm:"column:theme;size:64;not null;default:'dark_glass';comment:主题风格" json:"theme"`
 	// 默认高光色
 	AccentColor string `gorm:"column:accent_color;size:32;not null;default:'#FF9F0A';comment:强调色" json:"accent_color"`
-	// 原子积木组件树 JSON；不写 type 标签，由驱动生成长文本类型 (MySQL=longtext / PG=text)
-	Blocks string `gorm:"column:blocks;not null;comment:积木树JSON" json:"blocks"`
-	// 页面分享配置 JSON
-	ShareConfig string `gorm:"column:share_config;type:text;comment:分享配置JSON" json:"share_config"`
+	// 原子积木组件树 JSON (PostgreSQL 原生 JSONB)
+	Blocks string `gorm:"column:blocks;type:jsonb;default:'[]';not null;comment:积木树JSON" json:"blocks"`
+	// 页面分享配置 JSON (PostgreSQL 原生 JSONB)
+	ShareConfig string `gorm:"column:share_config;type:jsonb;default:'{}';comment:分享配置JSON" json:"share_config"`
+	// 页面布局配置 JSON (PostgreSQL 原生 JSONB)
+	LayoutConfig string `gorm:"column:layout_config;type:jsonb;default:'{}';comment:布局配置JSON" json:"layout_config,omitempty"`
+	// 页面数据源配置 JSON (PostgreSQL 原生 JSONB)
+	DataSources string `gorm:"column:data_sources;type:jsonb;default:'[]';comment:页面数据源配置JSON" json:"data_sources,omitempty"`
 	// 最后编辑操作人
 	UpdatedBy string `gorm:"column:updated_by;size:64;default:'admin';comment:最后编辑人" json:"updated_by"`
 	// 创建时间
@@ -357,6 +490,15 @@ type DynamicPageTemplate struct {
 // TableName 自定义 DynamicPageTemplate 模型的表名。
 func (t *DynamicPageTemplate) TableName() string {
 	return "dynamic_page_templates"
+}
+
+// BeforeSave 在保存 DynamicPageTemplate 前归一化所有 JSONB 字段，防止空串触发 PostgreSQL 22P02 错误。
+func (t *DynamicPageTemplate) BeforeSave(_ *gorm.DB) error {
+	t.Blocks = NormalizeJSONBArray(t.Blocks)
+	t.ShareConfig = NormalizeJSONBObject(t.ShareConfig)
+	t.LayoutConfig = NormalizeJSONBObject(t.LayoutConfig)
+	t.DataSources = NormalizeJSONBArray(t.DataSources)
+	return nil
 }
 
 // EnvelopeCache 响应信封中的缓存策略
@@ -403,11 +545,13 @@ type DynamicPageDTO struct {
 	LayoutConfig *PageLayoutConfig `json:"layout_config,omitempty"`
 	// 积木组件列表
 	Blocks []BlockItem `json:"blocks"`
+	// 页面声明式数据源配置列表
+	DataSources []PageDataSource `json:"data_sources,omitempty"`
 }
 
 // PageResponseEnvelope 服务端下发 SDUI 页面的统一响应信封
 type PageResponseEnvelope struct {
-	// 协议主版本号 (如 "1.1")
+	// 协议主版本号 ("2.0")
 	ProtocolVersion string `json:"protocol_version"`
 	// 模式Schema版本号 (如 3)
 	SchemaVersion int `json:"schema_version"`
@@ -427,6 +571,12 @@ type PageResponseEnvelope struct {
 	Fallback EnvelopeFallback `json:"fallback"`
 	// 当前访问者登录和会员权益摘要；不包含任何敏感凭证。
 	Viewer map[string]interface{} `json:"viewer,omitempty"`
+	// 租户或页面级主题设计令牌覆盖字典（如 color.primary -> #0A84FF）
+	ThemeTokens map[string]string `json:"theme_tokens,omitempty"`
+	// 全局响应拦截器列表（按业务错误码触发统一受控动作）
+	ResponseInterceptors []ResponseInterceptor `json:"response_interceptors,omitempty"`
+	// 租户腾讯云 COS 自定义加速域名（已去除末尾斜杠）
+	CosCdnURL string `json:"cos_cdn_url,omitempty"`
 }
 
 // BoundingBox 像素级绝对与相对渲染边界框
@@ -467,7 +617,7 @@ func DefaultDeviceParams() DeviceParams {
 type BlockLayoutNode struct {
 	// 积木唯一ID
 	ID string `json:"id"`
-	// 积木类型 (如 image, text, media_hero, game_card, action_button)
+	// 积木类型 (SDUI 2.0 纯原语: view, text, image, button, input 等)
 	Type string `json:"type"`
 	// 经过数据绑定解析后的组件业务属性字典
 	Props map[string]interface{} `json:"props,omitempty"`
@@ -477,8 +627,6 @@ type BlockLayoutNode struct {
 	Visible bool `json:"visible"`
 	// 受控条件可见性求值表达式 (保留至客户端用于状态响应式动态显隐)
 	VisibleWhen interface{} `json:"visible_when,omitempty"`
-	// 列表循环展开配置
-	Repeat map[string]interface{} `json:"repeat,omitempty"`
 	// 垂直外边距(像素)
 	MarginY int `json:"margin_y"`
 	// 内边距(像素)
@@ -499,10 +647,13 @@ type BlockLayoutNode struct {
 	Events map[string][]BlockAction `json:"events,omitempty"`
 	// 递归子节点，布局块通过该字段保留服务端结构对照树
 	Children []BlockLayoutNode `json:"children,omitempty"`
-	// 块级加载态、空态、错误态与降级节点，供截图和结构验收记录
-	Loading  *BlockItem `json:"loading,omitempty"`
-	Empty    *BlockItem `json:"empty,omitempty"`
-	Error    *BlockItem `json:"error,omitempty"`
+	// 块级加载态占位节点，供截图和结构验收记录
+	Loading *BlockItem `json:"loading,omitempty"`
+	// 块级空态占位节点，供截图和结构验收记录
+	Empty *BlockItem `json:"empty,omitempty"`
+	// 块级错误态占位节点，供截图和结构验收记录
+	Error *BlockItem `json:"error,omitempty"`
+	// 块级降级兜底节点，供截图和结构验收记录
 	Fallback *BlockItem `json:"fallback,omitempty"`
 	// 原生能力替身描述 (若涉及微信端独有能力，标注确定性替身说明)
 	NativeStub string `json:"native_stub,omitempty"`

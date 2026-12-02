@@ -4,8 +4,10 @@ package routers
 import (
 	"hot_keyword/routers/middleware"
 	"hot_keyword/services"
+	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/kataras/iris/v12"
 )
@@ -64,8 +66,12 @@ func RegisterAdminUserRoutes(adminParty iris.Party) {
 		}
 		services.ResetAdminLoginFailures(loginKey)
 
-		// 写入 Cookie 便于浏览器会话维护
-		ctx.SetCookieKV("admin_token", token, iris.CookieExpires(24*60*60))
+		// 写入 Cookie 便于浏览器会话维护（强制 HttpOnly 与 SameSite=Lax 防 XSS/CSRF）
+		ctx.SetCookieKV("admin_token", token,
+			iris.CookieExpires(24*time.Hour),
+			iris.CookieHTTPOnly(true),
+			iris.CookieSameSite(http.SameSiteLaxMode),
+		)
 
 		ctx.JSON(iris.Map{
 			"code": 0,
@@ -97,7 +103,7 @@ func RegisterAdminUserRoutes(adminParty iris.Party) {
 	})
 
 	// 4. 管理员用户列表 (List)
-	adminParty.Get("/users", func(ctx iris.Context) {
+	adminParty.Get("/users", middleware.RequireAdminRole("super_admin", "admin"), func(ctx iris.Context) {
 		list, err := authService.ListAdminUsers()
 		if err != nil {
 			ctx.JSON(iris.Map{"code": 500, "msg": "获取管理员列表失败: " + err.Error()})

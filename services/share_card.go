@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -49,14 +50,17 @@ func (s *ShareCardService) RenderShareCard(appID, pageID, cardType string) ([]by
 		}
 	}
 
-	// 1. 安全合规门禁检查: 若页面处于非发布状态(草稿/归档/下架)或已过有效期，渲染安全失效兜底卡片
+	// 1. 安全合规门禁检查: 若页面处于非发布状态(草稿/归档/下架)、已隐藏、强制登录受保或已过有效期，渲染安全失效兜底卡片
 	if page != nil {
 		isExpired := page.ExpiresAt != nil && time.Now().After(*page.ExpiresAt)
 		isUnpublished := page.Status != "published"
-		if isExpired || isUnpublished {
+		isProtected := page.Hidden || page.RequireAuth
+		if isExpired || isUnpublished || isProtected {
 			reason := "内容已下线"
 			if isExpired {
 				reason = "活动已结束"
+			} else if isProtected {
+				reason = "内容暂不可公开预览"
 			}
 			fallbackPage := &models.DynamicPage{
 				AppID:        appID,
@@ -776,13 +780,22 @@ func generateScreenshotSignature(appID, pageID, hash string, expires int64, devi
 	return signScreenshotPayload(raw)
 }
 
+// screenshotFallbackSecret 运行时一次性随机截图签名兜底密钥，杜绝硬编码盐泄露。
+var screenshotFallbackSecret = func() string {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return fmt.Sprintf("sdui_ephemeral_%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(buf)
+}()
+
 func signScreenshotPayload(raw string) string {
 	secret := os.Getenv("ADMIN_JWT_SECRET")
 	if secret == "" {
 		secret = os.Getenv("JWT_SECRET")
 	}
 	if secret == "" {
-		secret = "sdui_screenshot_signature_salt_2026"
+		secret = screenshotFallbackSecret
 	}
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write([]byte(raw))

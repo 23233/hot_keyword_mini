@@ -87,7 +87,7 @@ func TestAdminTokenGenerationAndParse(t *testing.T) {
 	}
 }
 
-// TestAdminLoginValidation 测试登录空参数校验与内存兜底
+// TestAdminLoginValidation 测试登录空参数校验与无数据库拒绝弱口令后门
 func TestAdminLoginValidation(t *testing.T) {
 	service := NewAdminAuthService()
 
@@ -96,12 +96,9 @@ func TestAdminLoginValidation(t *testing.T) {
 		t.Fatalf("空用户名密码应当被拦截报错")
 	}
 
-	// 内存模式下使用初始超管账号
-	user, token, err := service.AdminLogin("admin", "admin123456")
-	if err != nil {
-		t.Fatalf("兜底超级管理员登录失败: %v", err)
-	}
-	if user.Username != "admin" || token == "" {
-		t.Fatalf("登录返回结果不完整: %v", user)
+	// 无数据库环境下禁止弱口令兜底登录
+	_, _, err = service.AdminLogin("admin", "admin123456")
+	if err == nil {
+		t.Fatalf("无数据库环境下应当拒绝弱口令后门登录")
 	}
 }

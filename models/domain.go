@@ -1,7 +1,11 @@
 // Package models domain.go
 package models
 
-import "time"
+import (
+	"time"
+
+	"gorm.io/gorm"
+)
 
 // DomainRecord 保存有归属、状态和版本的业务实体，具体数据由领域服务校验。
 type DomainRecord struct {
@@ -19,14 +23,20 @@ type DomainRecord struct {
 	Status string `gorm:"size:32;not null" json:"status"`
 	// 评价星级（1-5），仅 kind=review 使用，便于 SQL 聚合均分与分布。
 	Rating int `gorm:"not null;default:0" json:"rating,omitempty"`
-	// 数据快照，不直接暴露敏感材料；不写 type 标签，由驱动生成长文本类型 (MySQL=longtext / PG=text)
-	Data string `json:"-"`
+	// 数据快照（PostgreSQL 原生 JSONB），不直接暴露敏感材料。
+	Data string `gorm:"column:data;type:jsonb;default:'{}'" json:"-"`
 	// 乐观锁版本。
 	Revision int64 `gorm:"not null" json:"revision"`
 	// 创建时间。
 	CreatedAt time.Time `json:"created_at"`
 	// 更新时间。
 	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// BeforeSave 在保存 DomainRecord 前归一化 Data 为合法 JSONB 对象。
+func (d *DomainRecord) BeforeSave(_ *gorm.DB) error {
+	d.Data = NormalizeJSONBObject(d.Data)
+	return nil
 }
 
 // ChatMessage 保存会话中的有序消息；序号来自数据库主键。

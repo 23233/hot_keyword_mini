@@ -47,12 +47,14 @@ func ExecuteActionHandler(ctx iris.Context) {
 
 	// 尝试从登录态上下文中提取真实 open_id，未提取到时严格解析并校验 Authorization Header
 	openID := ctx.Values().GetString("open_id")
-	if openID == "" {
-		authHeader := ctx.GetHeader("Authorization")
-		if strings.HasPrefix(authHeader, "Bearer ") {
-			tokenStr := strings.TrimPrefix(authHeader, "Bearer ")
-			_, user, claims, err := jwtToken.ValidateTokenSessionAndTenant(tokenStr, appID)
-			if err == nil {
+	verifiedAuthHeader := ""
+	authHeader := ctx.GetHeader("Authorization")
+	if strings.HasPrefix(authHeader, "Bearer ") {
+		tokenStr := strings.TrimPrefix(authHeader, "Bearer ")
+		_, user, claims, tokenErr := jwtToken.ValidateTokenSessionAndTenant(tokenStr, appID)
+		if tokenErr == nil {
+			verifiedAuthHeader = authHeader
+			if openID == "" {
 				if user != nil && user.WechatOpenID != "" {
 					openID = user.WechatOpenID
 				} else if oid, ok := claims["openId"].(string); ok {
@@ -68,9 +70,17 @@ func ExecuteActionHandler(ctx iris.Context) {
 		openID = stableGuestKey(ctx, appID)
 	}
 
+	// 剥离客户端 payload 中所有 _ 前缀内部键，防止伪造服务端内部字段
+	sanitizedPayload := make(map[string]interface{}, len(req.Payload))
+	for k, v := range req.Payload {
+		if !strings.HasPrefix(strings.TrimSpace(k), "_") {
+			sanitizedPayload[k] = v
+		}
+	}
+
 	actionService := services.NewActionEndpointService()
 	// 运行时能力门禁：公开动作端点必须尊重租户能力矩阵，不能只依赖发布门禁。
-	requiredCapabilities := services.CapabilityKeysForEndpoint(req.Endpoint, req.Payload)
+	requiredCapabilities := services.CapabilityKeysForEndpoint(req.Endpoint, sanitizedPayload)
 	if allowed, capabilityErr := services.EnsureAppCapability(appID, requiredCapabilities); capabilityErr != nil {
 		ctx.StatusCode(iris.StatusInternalServerError)
 		_ = ctx.JSON(iris.Map{"code": 500, "error_code": "CAPABILITY_CHECK_FAILED", "msg": "能力状态检查失败"})
@@ -83,7 +93,7 @@ func ExecuteActionHandler(ctx iris.Context) {
 		})
 		return
 	}
-	res, err := actionService.ExecuteActionEndpoint(appID, openID, req.Endpoint, req.Payload, req.IdempotencyKey)
+	res, err := actionService.ExecuteActionEndpointWithContext(ctx.Request().Context(), appID, openID, verifiedAuthHeader, req.Endpoint, sanitizedPayload, req.IdempotencyKey)
 
 	if err != nil {
 		status, errorCode := actionErrorStatus(err)
@@ -107,7 +117,7 @@ func actionErrorStatus(err error) (int, string) {
 		switch domainErr.Code {
 		case "UNAUTHORIZED":
 			return iris.StatusUnauthorized, domainErr.Code
-		case "FORBIDDEN":
+		case "FORBIDDEN", "CAPABILITY_DISABLED":
 			return iris.StatusForbidden, domainErr.Code
 		case "NOT_FOUND":
 			return iris.StatusNotFound, domainErr.Code
@@ -115,6 +125,10 @@ func actionErrorStatus(err error) (int, string) {
 			return iris.StatusConflict, domainErr.Code
 		case "INVALID_ARGUMENT", "INVALID_STATE", "PAYMENT_REQUIRED", "INSUFFICIENT_BALANCE":
 			return iris.StatusBadRequest, domainErr.Code
+		case "PAYLOAD_TOO_LARGE":
+			return iris.StatusRequestEntityTooLarge, domainErr.Code
+		case "UPSTREAM_ERROR":
+			return iris.StatusBadGateway, domainErr.Code
 		case "UNAVAILABLE":
 			return iris.StatusServiceUnavailable, domainErr.Code
 		default:

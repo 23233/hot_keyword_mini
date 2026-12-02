@@ -3,20 +3,39 @@ import Taro from '@tarojs/taro'
 import { UserSessionState } from '../types/sdui'
 import { getBaseUrl } from '../config/env'
 import { getCurrentAppId } from './request'
+import { appStore } from './appStore'
+import { audioPlayer } from './audioPlayer'
 
-// 本地存储会话键名
-const SESSION_STORAGE_KEY = 'hot_mini_user_session'
+// 本地存储会话键名前缀（按租户 AppID 隔离）
+const SESSION_STORAGE_KEY_PREFIX = 'hot_mini_user_session'
 // 并发刷新请求锁与 Promise 共享句柄
 let refreshPromise: Promise<UserSessionState | null> | null = null
 // 并发微信登录请求锁与 Promise 共享句柄
 let loginPromise: Promise<UserSessionState | null> | null = null
+
+/** 获取当前租户隔离的会话存储键名 */
+function getSessionStorageKey(): string {
+  const appId = getCurrentAppId()
+  return appId ? `${SESSION_STORAGE_KEY_PREFIX}_${appId}` : SESSION_STORAGE_KEY_PREFIX
+}
+
+/** 兼容 iOS 的日期时间解析（YYYY-MM-DD HH:mm:ss 转 YYYY/MM/DD HH:mm:ss），解析失败返回 NaN */
+function parseExpireTimestamp(raw?: string): number {
+  if (!raw || typeof raw !== 'string') return Number.NaN
+  const trimmed = raw.trim()
+  if (!trimmed) return Number.NaN
+  const normalized = /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(:\d{2})?$/.test(trimmed)
+    ? trimmed.replace(/-/g, '/')
+    : trimmed
+  return new Date(normalized).getTime()
+}
 
 /**
  * 获取本地缓存的登录会话信息
  */
 export function getStoredSession(): UserSessionState | null {
   try {
-    const data = Taro.getStorageSync(SESSION_STORAGE_KEY)
+    const data = Taro.getStorageSync(getSessionStorageKey())
     if (data && typeof data === 'object' && data.access_token) {
       return data as UserSessionState
     }
@@ -31,7 +50,7 @@ export function getStoredSession(): UserSessionState | null {
  */
 export function setStoredSession(session: UserSessionState): void {
   try {
-    Taro.setStorageSync(SESSION_STORAGE_KEY, session)
+    Taro.setStorageSync(getSessionStorageKey(), session)
   } catch (err) {
     console.error('保存会话至本地存储失败:', err)
   }
@@ -42,7 +61,7 @@ export function setStoredSession(session: UserSessionState): void {
  */
 export function clearSession(): void {
   try {
-    Taro.removeStorageSync(SESSION_STORAGE_KEY)
+    Taro.removeStorageSync(getSessionStorageKey())
   } catch (err) {
     console.warn('清理本地会话失败:', err)
   }
@@ -53,7 +72,8 @@ export function clearSession(): void {
  */
 export function isAccessTokenExpiringSoon(session: UserSessionState): boolean {
   if (!session.access_expires_at) return true
-  const expireTime = new Date(session.access_expires_at).getTime()
+  const expireTime = parseExpireTimestamp(session.access_expires_at)
+  if (Number.isNaN(expireTime)) return true
   const now = Date.now()
   // 提前 90 秒刷新
   return now >= expireTime - 90 * 1000
@@ -64,7 +84,8 @@ export function isAccessTokenExpiringSoon(session: UserSessionState): boolean {
  */
 export function isRefreshTokenExpired(session: UserSessionState): boolean {
   if (!session.refresh_expires_at) return true
-  const expireTime = new Date(session.refresh_expires_at).getTime()
+  const expireTime = parseExpireTimestamp(session.refresh_expires_at)
+  if (Number.isNaN(expireTime)) return true
   return Date.now() >= expireTime
 }
 
@@ -86,7 +107,8 @@ export async function loginWithWechat(): Promise<UserSessionState | null> {
       const currentAppId = getCurrentAppId()
       const loginHeaders: Record<string, string> = {
         'content-type': 'application/json',
-        'X-SDUI-Version': '1.1'
+        'X-SDUI-Version': '2.0',
+        'X-Client-Version': '2.0.0'
       }
       if (currentAppId) {
         loginHeaders['X-WX-AppID'] = currentAppId
@@ -144,7 +166,8 @@ export async function refreshSession(): Promise<UserSessionState | null> {
       const currentAppId = getCurrentAppId()
       const refreshHeaders: Record<string, string> = {
         'content-type': 'application/json',
-        'X-SDUI-Version': '1.1'
+        'X-SDUI-Version': '2.0',
+        'X-Client-Version': '2.0.0'
       }
       if (currentAppId) {
         refreshHeaders['X-WX-AppID'] = currentAppId
@@ -165,13 +188,19 @@ export async function refreshSession(): Promise<UserSessionState | null> {
         setStoredSession(newSession)
         return newSession
       } else {
+        const isExplicitAuthFailure =
+          res.statusCode === 401 ||
+          res.statusCode === 403 ||
+          (res.statusCode === 200 && res.data && typeof res.data.code === 'number' && res.data.code !== 0)
         console.warn('刷新令牌失效或被拦截:', res.data?.msg)
-        clearSession()
+        if (isExplicitAuthFailure) {
+          clearSession()
+        }
         return null
       }
     } catch (err: any) {
+      // 网络异常或超时保留本地会话，避免弱网抖动导致误登出
       console.error('刷新会话请求异常:', err)
-      clearSession()
       return null
     } finally {
       refreshPromise = null
@@ -224,17 +253,24 @@ export async function logout(): Promise<void> {
   const session = getStoredSession()
   if (session?.session_id && session?.access_token) {
     try {
+      const currentAppId = getCurrentAppId()
+      const headers: Record<string, string> = {
+        'Authorization': `Bearer ${session.access_token}`
+      }
+      if (currentAppId) {
+        headers['X-WX-AppID'] = currentAppId
+      }
       await Taro.request({
         url: `${getBaseUrl()}/api/v1/auth/logout`,
         method: 'POST',
         data: { session_id: session.session_id },
-        header: {
-          'Authorization': `Bearer ${session.access_token}`
-        }
+        header: headers
       })
     } catch (e) {
       // ignore
     }
   }
   clearSession()
+  audioPlayer.destroy()
+  appStore.reset()
 }

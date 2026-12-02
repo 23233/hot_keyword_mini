@@ -3,9 +3,9 @@ import Taro from '@tarojs/taro'
 
 /**
  * 统一线上接口地址。
- * 小程序只连接生产环境，不再保留本地开发回退、环境变量注入与运行时覆盖。
+ * 默认指向生产域名，支持构建期通过 TARO_APP_API_BASE_URL 注入本地验收地址。
  */
-export const API_BASE_URL = 'https://wx.a0free.com'
+export const API_BASE_URL = (process.env.TARO_APP_API_BASE_URL || 'https://wx.a0free.com').replace(/\/+$/, '')
 
 /** 生产环境接口主域名 */
 export const PRODUCTION_API_URL = API_BASE_URL

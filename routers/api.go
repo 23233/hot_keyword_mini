@@ -3,6 +3,7 @@ package routers
 
 import (
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"hot_keyword/jwtToken"
 	"hot_keyword/models"
@@ -49,6 +50,10 @@ func registerAPIRoutes(party iris.Party) {
 
 	// 注册受控业务动作执行接口 (如游戏礼包兑换码防超发领取)
 	api.Post("/action/execute", middleware.ViewerRateLimit(120, time.Minute), ExecuteActionHandler)
+	// 注册受控内网 BFF 统一数据查询代理接口
+	api.Post("/data/query", middleware.ViewerRateLimit(180, time.Minute), DataQueryProxyHandler)
+	// 注册受控内网 BFF 加密文件下载代理接口（需登录鉴权）
+	api.Get("/data/download", jwtToken.CustomJwt.Serve, jwtToken.TokenToUserUidMiddleware, middleware.ViewerRateLimit(60, time.Minute), DataDownloadProxyHandler)
 	api.Post("/payment/orders", middleware.ViewerRateLimit(20, time.Minute), CreatePaymentOrderHandler)
 	api.Post("/payment/notify/{app_id:string}", PaymentNotifyHandler)
 	api.Get("/payment/orders/{out_trade_no:string}", PaymentOrderStatusHandler)
@@ -59,6 +64,7 @@ func registerAPIRoutes(party iris.Party) {
 	// 注册登录 WebView 一次性票据与受控入口解析接口
 	api.Post("/webview/ticket", CreateWebViewTicketHandler)
 	api.Get("/webview/ticket/consume", ConsumeWebViewTicketHandler)
+	api.Post("/webview/ticket/consume", ConsumeWebViewTicketHandler)
 	api.Get("/webview/resolve", ResolveWebViewHandler)
 
 	// 注册 AI Model Context Protocol (MCP) 编排端点 (受 MCP 专属认证与多租户权限中间件保护)
@@ -118,11 +124,11 @@ func RenderSDUIScreenshotHandler(ctx iris.Context) {
 			}
 		}
 
-		// 方式 C: 校验 MCP 通信密钥 (X-MCP-Auth-Key)
+		// 方式 C: 校验 MCP 通信密钥 (X-MCP-Auth-Key，常量时间比对防时序攻击)
 		if !isAuthorized {
 			mcpKey := ctx.GetHeader("X-MCP-Auth-Key")
 			expectedKey := os.Getenv("MCP_AUTH_KEY")
-			if expectedKey != "" && mcpKey == expectedKey {
+			if expectedKey != "" && subtle.ConstantTimeCompare([]byte(mcpKey), []byte(expectedKey)) == 1 {
 				isAuthorized = true
 			}
 		}

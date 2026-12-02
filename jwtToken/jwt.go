@@ -57,25 +57,33 @@ func init() {
 }
 
 // ContextGetClaims 从当前请求上下文中获取 JWT Claims 数据
-// ParseTokenString 解析任意 Token 字符串并验证签名与时效性
+// ParseTokenString 解析任意 Token 字符串并验证签名算法(强制 HS256)与过期时间(exp 必填)
 func ParseTokenString(tokenString string) (golangjwt.MapClaims, error) {
 	token, err := golangjwt.Parse(tokenString, func(t *golangjwt.Token) (interface{}, error) {
+		if t.Method == nil || t.Method.Alg() != golangjwt.SigningMethodHS256.Alg() {
+			return nil, fmt.Errorf("不支持的签名算法: %v", t.Header["alg"])
+		}
 		return MySecret, nil
 	})
 	if err != nil || token == nil || !token.Valid {
 		return nil, errors.New("无效或过期的访问凭证")
 	}
-	if claims, ok := token.Claims.(golangjwt.MapClaims); ok {
-		return claims, nil
+	claims, ok := token.Claims.(golangjwt.MapClaims)
+	if !ok {
+		return nil, errors.New("无法解析凭证 Claims 数据")
 	}
-	return nil, errors.New("无法解析凭证 Claims 数据")
+	if !claims.VerifyExpiresAt(time.Now().Unix(), true) {
+		return nil, errors.New("访问凭证缺少有效过期时间或已过期")
+	}
+	return claims, nil
 }
 
 func ContextGetClaims(ctx iris.Context) (jwt.MapClaims, error) {
 	if ctx.Values().Exists("jwt") {
-		info := ctx.Values().Get("jwt").(*jwt.Token)
-		if claims, ok := info.Claims.(jwt.MapClaims); ok {
-			return claims, nil
+		if info, ok := ctx.Values().Get("jwt").(*jwt.Token); ok && info != nil {
+			if claims, ok := info.Claims.(jwt.MapClaims); ok {
+				return claims, nil
+			}
 		}
 	}
 	return nil, errors.New("上下文中未获取到有效凭证")
@@ -95,12 +103,26 @@ func ContextGetOpenId(ctx iris.Context) (string, error) {
 
 // ContextGetUser 从上下文获取当前登录用户信息并验证会话有效性 (支持多租户与会话撤销检测)
 func ContextGetUser(ctx iris.Context) (*models.User, error) {
+	if db.DB == nil {
+		return nil, errors.New("数据库未初始化")
+	}
 	claims, err := ContextGetClaims(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	// 1. 若携带 sessionId，执行强校验检测是否已被主动撤销或踢出
+	var claimUID int64
+	if uidVal, ok := claims[JwtUserId]; ok {
+		switch v := uidVal.(type) {
+		case float64:
+			claimUID = int64(v)
+		case int64:
+			claimUID = v
+		}
+	}
+
+	// 1. 若携带 sessionId，执行强校验检测是否已被主动撤销、过期、租户不匹配或用户 ID 不一致
+	appId, _ := claims[JwtAppId].(string)
 	if sid, ok := claims[JwtSessionId].(string); ok && sid != "" {
 		var session models.UserSession
 		if err := db.DB.Where("session_id = ?", sid).First(&session).Error; err != nil {
@@ -112,28 +134,35 @@ func ContextGetUser(ctx iris.Context) (*models.User, error) {
 		if time.Now().After(session.ExpiresAt) {
 			return nil, errors.New("会话已过期，请重新登录")
 		}
+		if appId != "" && session.AppID != "" && session.AppID != appId {
+			return nil, errors.New("会话租户与凭证租户不匹配")
+		}
+		if session.UserID <= 0 {
+			return nil, errors.New("会话未绑定有效用户 ID")
+		}
+		if claimUID > 0 && session.UserID != claimUID {
+			return nil, errors.New("会话用户与凭证用户不匹配")
+		}
+		if claimUID == 0 {
+			claimUID = session.UserID
+		}
 	}
 
 	// 2. 根据 userId 或 openid + app_id 查询对应用户实体
 	var user models.User
-	if uidVal, ok := claims[JwtUserId]; ok {
-		var uid int64
-		switch v := uidVal.(type) {
-		case float64:
-			uid = int64(v)
-		case int64:
-			uid = v
+	if claimUID > 0 {
+		q := db.DB.Where("id = ?", claimUID)
+		if appId != "" {
+			q = q.Where("app_id = ?", appId)
 		}
-		if uid > 0 {
-			if err := db.DB.Where("id = ?", uid).First(&user).Error; err == nil {
-				return &user, nil
-			}
+		if err := q.First(&user).Error; err != nil {
+			return nil, errors.New("未能找到对应的有效用户")
 		}
+		return &user, nil
 	}
 
 	// 降级使用 openid 与 app_id 查询
 	openId, _ := claims["openId"].(string)
-	appId, _ := claims[JwtAppId].(string)
 	query := db.DB.Where("wechat_openid = ?", openId)
 	if appId != "" {
 		query = query.Where("app_id = ?", appId)
@@ -145,13 +174,41 @@ func ContextGetUser(ctx iris.Context) (*models.User, error) {
 	return &user, nil
 }
 
-// TokenToUserUidMiddleware 登录 token 信息校验并注入请求上下文
+// TokenToUserUidMiddleware 登录 token 信息校验并注入请求上下文（强校验租户 app_id 与会话一致性）
 func TokenToUserUidMiddleware(ctx iris.Context) {
 	claims, err := ContextGetClaims(ctx)
 	if err != nil {
 		ctx.StopExecution()
 		ctx.StatusCode(iris.StatusUnauthorized)
 		_ = ctx.JSON(iris.Map{"code": 401, "msg": "未登录或登录态无效"})
+		return
+	}
+
+	// 强校验租户 app_id 与当前请求上下文租户一致，防跨租户凭证越权
+	tokenAppID, _ := claims[JwtAppId].(string)
+	reqAppID := ctx.Values().GetString("app_id")
+	if reqAppID == "" {
+		reqAppID = ctx.GetHeader("X-WX-AppID")
+	}
+	if tokenAppID == "" {
+		ctx.StopExecution()
+		ctx.StatusCode(iris.StatusUnauthorized)
+		_ = ctx.JSON(iris.Map{"code": 401, "msg": "凭证缺少租户 app_id 信息"})
+		return
+	}
+	if reqAppID != "" && tokenAppID != reqAppID {
+		ctx.StopExecution()
+		ctx.StatusCode(iris.StatusUnauthorized)
+		_ = ctx.JSON(iris.Map{"code": 401, "msg": "多租户凭证越权拦截: 凭证租户与当前请求不匹配"})
+		return
+	}
+
+	// 强校验必须携带有效 sessionId，杜绝无状态旧 Token 绕过撤销检查
+	sid, _ := claims[JwtSessionId].(string)
+	if sid == "" {
+		ctx.StopExecution()
+		ctx.StatusCode(iris.StatusUnauthorized)
+		_ = ctx.JSON(iris.Map{"code": 401, "msg": "凭证缺少有效会话 sessionId，请重新登录"})
 		return
 	}
 
@@ -162,12 +219,18 @@ func TokenToUserUidMiddleware(ctx iris.Context) {
 		_ = ctx.JSON(iris.Map{"code": 401, "msg": err.Error()})
 		return
 	}
+	if reqAppID != "" && user.AppID != "" && user.AppID != reqAppID {
+		ctx.StopExecution()
+		ctx.StatusCode(iris.StatusUnauthorized)
+		_ = ctx.JSON(iris.Map{"code": 401, "msg": "用户所属租户与当前请求不匹配"})
+		return
+	}
 
 	ctx.Values().Set(JwtUserModel, user)
 	ctx.Values().Set(JwtUserId, user.ID)
 	ctx.Values().Set(JwtUserOpenId, user.WechatOpenID)
-	if appId, ok := claims[JwtAppId].(string); ok {
-		ctx.Values().Set(JwtAppId, appId)
+	if tokenAppID != "" {
+		ctx.Values().Set(JwtAppId, tokenAppID)
 	}
 	if sid, ok := claims[JwtSessionId].(string); ok {
 		ctx.Values().Set(JwtSessionId, sid)
@@ -190,18 +253,6 @@ func GenAccessToken(openId, appId, sessionId string, userId int64) (string, time
 	})
 	tokenString, _ := token.SignedString(MySecret)
 	return tokenString, expireTime
-}
-
-// GenJwtToken 生成兼容旧版的长期单 Token
-func GenJwtToken(openId string) string {
-	token := jwt.NewTokenWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
-		"openId":    openId,
-		"version":   1,
-		"loginTime": time.Now().Format("2006-01-02"),
-		"exp":       time.Now().Add(JwtExpired).Unix(),
-	})
-	tokenString, _ := token.SignedString(MySecret)
-	return tokenString
 }
 
 // ValidateTokenSessionAndTenant 解析并严密校验访问凭证、所属租户匹配性与用户会话有效性
@@ -246,10 +297,18 @@ func ValidateTokenSessionAndTenant(tokenStr string, expectedAppID string) (*mode
 		}
 	}
 
-	// 3. 提取关联用户
+	// 3. 提取关联用户（严禁吞错，session.UserID <= 0 时直接报错并校验用户租户一致性）
 	var user models.User
-	if db.DB != nil && session.UserID > 0 {
-		_ = db.DB.Where("id = ?", session.UserID).First(&user)
+	if db.DB != nil {
+		if session.UserID <= 0 {
+			return nil, nil, nil, errors.New("会话未绑定有效用户 ID")
+		}
+		if err := db.DB.Where("id = ?", session.UserID).First(&user).Error; err != nil {
+			return nil, nil, nil, fmt.Errorf("查询关联用户失败: %w", err)
+		}
+		if user.AppID != "" && user.AppID != tokenAppID {
+			return nil, nil, nil, errors.New("用户所属租户与凭证租户不匹配")
+		}
 	}
 
 	return &session, &user, claims, nil

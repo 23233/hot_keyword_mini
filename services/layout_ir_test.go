@@ -18,81 +18,6 @@ func TestDefaultDeviceParams_WechatBaseline(t *testing.T) {
 	}
 }
 
-// TestLayoutIR_DataBindingAndRepeat 测试同构 IR 的受控数据绑定求值与 Repeat 展开
-func TestLayoutIR_DataBindingAndRepeat(t *testing.T) {
-	page := &models.DynamicPage{
-		AppID:        "wx_test",
-		PageID:       "home",
-		Title:        "同构测试",
-		BusinessType: "custom",
-		Blocks: `[
-			{
-				"id": "block_img",
-				"type": "image",
-				"props": {
-					"image_url": {"path": "$entity.cover_url"},
-					"aspect_ratio": "16:9"
-				}
-			},
-			{
-				"id": "block_repeat_item",
-				"type": "text",
-				"repeat": {
-					"items": [
-						{"name": "选项A"},
-						{"name": "选项B"},
-						{"name": "选项C"}
-					]
-				},
-				"props": {
-					"text": {"path": "$item.name"}
-				}
-			}
-		]`,
-	}
-
-	context := map[string]interface{}{
-		"entity": map[string]interface{}{
-			"cover_url": "https://img.example.com/cover.jpg",
-		},
-	}
-
-	device := DefaultDeviceParams()
-	ir, err := BuildPageLayoutIRWithContext(page, device, "normal", context)
-	if err != nil {
-		t.Fatalf("生成同构 IR 失败: %v", err)
-	}
-
-	// 1 image block + 3 repeat text blocks = 4 nodes
-	if len(ir.Nodes) != 4 {
-		t.Fatalf("预期展开后应有 4 个布局节点，实际得到 %d 个", len(ir.Nodes))
-	}
-
-	// 检查第一张图片的数据绑定解析与真实高度
-	imgNode := ir.Nodes[0]
-	if imgNode.Type != "image" {
-		t.Fatalf("第 1 个节点类型应为 image，实际为 %s", imgNode.Type)
-	}
-	expectedImgH := int(float64(device.Width-32) * 9.0 / 16.0)
-	if imgNode.BoundingBox.Height != expectedImgH {
-		t.Fatalf("16:9 图片自适应高度应为 %d，实际为 %d", expectedImgH, imgNode.BoundingBox.Height)
-	}
-
-	// 检查 Repeat 展开后的文本
-	nodeA := ir.Nodes[1]
-	if nodeA.ID != "block_repeat_item_0" || nodeA.TextSummary != "选项A" {
-		t.Fatalf("Repeat 第 0 项解析异常: ID=%s, TextSummary=%s", nodeA.ID, nodeA.TextSummary)
-	}
-	nodeB := ir.Nodes[2]
-	if nodeB.ID != "block_repeat_item_1" || nodeB.TextSummary != "选项B" {
-		t.Fatalf("Repeat 第 1 项解析异常: ID=%s, TextSummary=%s", nodeB.ID, nodeB.TextSummary)
-	}
-	nodeC := ir.Nodes[3]
-	if nodeC.ID != "block_repeat_item_2" || nodeC.TextSummary != "选项C" {
-		t.Fatalf("Repeat 第 2 项解析异常: ID=%s, TextSummary=%s", nodeC.ID, nodeC.TextSummary)
-	}
-}
-
 // TestResolveBlockPropsBindings_TabAndBusinessKeys 验证仅 Tab 描述对象保留结构键，业务字段仍可绑定。
 func TestResolveBlockPropsBindings_TabAndBusinessKeys(t *testing.T) {
 	props := map[string]interface{}{
@@ -185,37 +110,6 @@ func TestLayoutIR_ConditionEvaluation(t *testing.T) {
 	}
 }
 
-// TestLayoutIR_RepeatConditionKeepsItemContext 验证循环块在 IR 条件求值时保留各自的 $item 上下文。
-func TestLayoutIR_RepeatConditionKeepsItemContext(t *testing.T) {
-	page := &models.DynamicPage{
-		PageID: "repeat_condition",
-		Title:  "循环条件",
-		Blocks: `[
-			{
-				"id":"repeat_text",
-				"type":"text",
-				"repeat":{"items":[{"name":"显示","enabled":true},{"name":"隐藏","enabled":false}]},
-				"visible_when":{"eq":[{"path":"$item.enabled"},true]},
-				"props":{"text":{"path":"$item.name"}}
-			}
-		]`,
-	}
-
-	ir, err := BuildPageLayoutIRWithContext(page, DefaultDeviceParams(), "normal", nil)
-	if err != nil {
-		t.Fatalf("生成循环条件 IR 失败: %v", err)
-	}
-	if len(ir.Nodes) != 2 {
-		t.Fatalf("循环块应展开为 2 个节点，实际为 %d", len(ir.Nodes))
-	}
-	if !ir.Nodes[0].Visible || ir.Nodes[1].Visible {
-		t.Fatalf("循环块条件未按各自 $item 计算: %+v", ir.Nodes)
-	}
-	if _, ok := ir.Nodes[0].Props["_repeat_item"]; !ok {
-		t.Fatal("展开后的 IR 节点必须保留 _repeat_item，供客户端继续求值动作与条件")
-	}
-}
-
 // TestLayoutIR_BlockStateVariants 测试块级 loading/empty/error 状态切换
 func TestLayoutIR_BlockStateVariants(t *testing.T) {
 	block := models.BlockItem{
@@ -262,34 +156,6 @@ func TestLayoutIR_BlockStateVariants(t *testing.T) {
 	resolvedExpired := resolveBlockStateVariant(block, "expired")
 	if resolvedExpired.Type != "empty" {
 		t.Fatalf("expired 态应切换为 error 块，实际为 %s", resolvedExpired.Type)
-	}
-}
-
-// TestLayoutIR_NestedChildrenPreserveBinding 验证容器子块递归生成且不会提前消费 $item 绑定。
-func TestLayoutIR_NestedChildrenPreserveBinding(t *testing.T) {
-	page := &models.DynamicPage{
-		PageID: "nested",
-		Title:  "嵌套布局",
-		Blocks: `[{
-			"id":"container",
-			"type":"container",
-			"props":{"children":[{
-				"id":"child_text",
-				"type":"text",
-				"repeat":{"items":[{"name":"甲"},{"name":"乙"}]},
-				"props":{"text":{"path":"$item.name"}}
-			}]}
-		}]`,
-	}
-	ir, err := BuildPageLayoutIRWithContext(page, DefaultDeviceParams(), "normal", map[string]interface{}{})
-	if err != nil {
-		t.Fatalf("生成嵌套 IR 失败: %v", err)
-	}
-	if len(ir.Nodes) != 1 || len(ir.Nodes[0].Children) != 2 {
-		t.Fatalf("容器应递归生成 2 个子节点，实际顶层=%d 子节点=%d", len(ir.Nodes), len(ir.Nodes[0].Children))
-	}
-	if ir.Nodes[0].Children[0].TextSummary != "甲" || ir.Nodes[0].Children[1].TextSummary != "乙" {
-		t.Fatalf("子节点 $item 绑定丢失: %+v", ir.Nodes[0].Children)
 	}
 }
 
@@ -421,71 +287,6 @@ func TestLayoutIR_CompareLooseEqual(t *testing.T) {
 	// 5. 不可解析数值不能被降级成 0，否则会与客户端结果不一致。
 	if EvaluateCondition(map[string]interface{}{"gt": []interface{}{"invalid-number", -1}}, ctx) {
 		t.Fatal("不可解析数值比较应为 false")
-	}
-}
-
-// TestLayoutIR_VisibleWhenAndRepeatInNode 验证 Layout IR 节点保留 VisibleWhen 与 Repeat 属性以供客户端响应式求值
-func TestLayoutIR_VisibleWhenAndRepeatInNode(t *testing.T) {
-	page := &models.DynamicPage{
-		AppID:  "wx_test",
-		PageID: "test_visible_repeat",
-		Title:  "条件与循环",
-		Blocks: `[
-			{
-				"id": "card_dynamic",
-				"type": "custom",
-				"visible_when": { "eq": [{ "path": "$state.is_open" }, true] },
-				"repeat": { "items": [{"name": "A"}, {"name": "B"}] },
-				"props": { "title": "动态积木" }
-			}
-		]`,
-	}
-
-	ir, err := BuildPageLayoutIRWithContext(page, DefaultDeviceParams(), "normal", map[string]interface{}{})
-	if err != nil {
-		t.Fatalf("生成 IR 失败: %v", err)
-	}
-
-	if len(ir.Nodes) != 2 {
-		t.Fatalf("预期 Repeat 展开 2 个节点，实际: %d", len(ir.Nodes))
-	}
-
-	node := ir.Nodes[0]
-	if node.VisibleWhen == nil {
-		t.Fatalf("IR 节点必须保留 VisibleWhen 原始表达式")
-	}
-}
-
-// TestLayoutIR_EmptyRepeatHandling 验证 Repeat 数据源为空时不应下发幽灵积木
-func TestLayoutIR_EmptyRepeatHandling(t *testing.T) {
-	page := &models.DynamicPage{
-		AppID:  "wx_test",
-		PageID: "test_empty_repeat",
-		Title:  "空循环",
-		Blocks: `[
-			{
-				"id": "card_repeat_empty",
-				"type": "custom",
-				"repeat": { "path": "$entity.list" },
-				"props": { "title": {"path": "$item.name"} }
-			}
-		]`,
-	}
-
-	// 1. 数据列表为空切片
-	ctx := map[string]interface{}{
-		"entity": map[string]interface{}{
-			"list": []interface{}{},
-		},
-	}
-
-	ir, err := BuildPageLayoutIRWithContext(page, DefaultDeviceParams(), "normal", ctx)
-	if err != nil {
-		t.Fatalf("生成 IR 失败: %v", err)
-	}
-
-	if len(ir.Nodes) != 0 {
-		t.Fatalf("Repeat 数据源为空列表时，节点数应为 0，杜绝幽灵积木，实际为: %d", len(ir.Nodes))
 	}
 }
 
@@ -807,25 +608,6 @@ func TestLayoutIR_InlineInterpolation(t *testing.T) {
 	}
 }
 
-// TestCalculateAdaptiveBlockHeightTypedSlices 验证真实 Go 切片绑定能驱动资讯与会员块高度。
-func TestCalculateAdaptiveBlockHeightTypedSlices(t *testing.T) {
-	feedHeight, _ := CalculateAdaptiveBlockHeight(&models.BlockItem{Type: "article_feed"}, map[string]interface{}{
-		"items_path": []map[string]interface{}{{"id": 1}, {"id": 2}, {"id": 3}},
-		"layout":     "list",
-		"limit":      8,
-	}, 358)
-	if feedHeight != 258 {
-		t.Fatalf("文章流应按真实绑定条目计算高度，实际: %d", feedHeight)
-	}
-
-	planHeight, _ := CalculateAdaptiveBlockHeight(&models.BlockItem{Type: "membership_plan_list"}, map[string]interface{}{
-		"items_path": []models.MembershipLevel{{Level: 1}, {Level: 2}, {Level: 3}},
-	}, 358)
-	if planHeight != 276 {
-		t.Fatalf("会员套餐应按真实绑定条目计算高度，实际: %d", planHeight)
-	}
-}
-
 // TestLayoutIR_StackOverlapAlignSelfAndJustifySelf 测试 Overlap 模式下两趟扫描自适应对齐与尺寸计算
 func TestLayoutIR_StackOverlapAlignSelfAndJustifySelf(t *testing.T) {
 	page := &models.DynamicPage{
@@ -903,44 +685,3 @@ func TestLayoutIR_StackOverlapAlignSelfAndJustifySelf(t *testing.T) {
 	}
 }
 
-// TestLayoutIR_StyleUtilitiesKeepMetricsInSync 验证工具令牌与前端 rpx 工具类使用同一组逻辑像素。
-func TestLayoutIR_StyleUtilitiesKeepMetricsInSync(t *testing.T) {
-	page := &models.DynamicPage{
-		PageID: "utility_metrics",
-		Title:  "工具令牌",
-		Blocks: `[{"id":"box","type":"container","style":{"utilities":["layout/flat","space/y-6","padding/6","radius/lg","gap/4"]},"props":{"children":[{"id":"a","type":"text","props":{"text":"A"}},{"id":"b","type":"text","props":{"text":"B"}}]}}]`,
-	}
-	ir, err := BuildPageLayoutIRWithContext(page, DefaultDeviceParams(), "normal", nil)
-	if err != nil {
-		t.Fatalf("生成工具令牌 IR 失败: %v", err)
-	}
-	if len(ir.Nodes) != 1 {
-		t.Fatalf("预期一个容器节点，实际 %d", len(ir.Nodes))
-	}
-	node := ir.Nodes[0]
-	if node.MarginY != 12 || node.Padding != 12 || node.BorderRadius != 12 || node.GlassBlur {
-		t.Fatalf("工具令牌未正确映射: margin=%d padding=%d radius=%d glass=%v", node.MarginY, node.Padding, node.BorderRadius, node.GlassBlur)
-	}
-	if len(node.Children) != 2 || node.Children[1].BoundingBox.Y-node.Children[0].BoundingBox.Y < 8 {
-		t.Fatalf("容器 gap/4 未生效: %+v", node.Children)
-	}
-}
-
-// TestLayoutIR_AccentUtilities 验证父级强调色继承、局部覆盖和兄弟节点隔离。
-func TestLayoutIR_AccentUtilities(t *testing.T) {
-	page := &models.DynamicPage{PageID: "accent", Title: "强调色", Blocks: `[{"id":"parent","type":"container","style":{"utilities":["accent/blue","padding/5","radius/xl"]},"props":{"children":[{"id":"green","type":"container","style":{"utilities":["accent/green"]},"props":{"children":[{"id":"inherited","type":"text"}]}},{"id":"sibling","type":"text"}]}}]`}
-	ir, err := BuildPageLayoutIR(page, DefaultDeviceParams(), "normal")
-	if err != nil {
-		t.Fatal(err)
-	}
-	root := ir.Nodes[0]
-	if root.Padding != 10 || root.BorderRadius != 14 || root.AccentColor != "#1769e0" {
-		t.Fatalf("根样式映射异常: %+v", root)
-	}
-	if root.Children[0].AccentColor != "#30d158" || root.Children[0].Children[0].AccentColor != "#30d158" {
-		t.Fatal("强调色覆盖或继承失效")
-	}
-	if root.Children[1].AccentColor != "#1769e0" {
-		t.Fatal("局部强调色污染了兄弟节点")
-	}
-}

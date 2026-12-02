@@ -354,19 +354,16 @@ func (c *domainContext) checkPayment(r *models.DomainRecord, data map[string]int
 	if err != nil || amount != payment.AmountFen {
 		return domainError("PAYMENT_MISMATCH", "支付金额不匹配")
 	}
-	// 支付订单只允许绑定一个领域实体。这里按租户与用户读取候选订单后在 Go 内比较，
-	// 不使用 MySQL 专有的 JSON_EXTRACT，保证 MySQL 与 PostgreSQL 的行为完全一致。
-	// 支付单本身已通过 user_id 限定归属，因此只需在同一用户自己的订单中查重。
-	var boundOrders []models.DomainRecord
-	if err := c.tx.Select("id", "data").
-		Where("app_id = ? AND user_id = ? AND kind = ? AND id <> ?", c.app, r.UserID, "order", r.ID).
-		Find(&boundOrders).Error; err != nil {
+	// 支付订单只允许绑定一个领域实体：直接使用 PostgreSQL 原生 JSONB 操作符查重，避免全量加载。
+	var boundCount int64
+	if err := c.tx.Model(&models.DomainRecord{}).
+		Where("app_id = ? AND user_id = ? AND kind = ? AND id <> ? AND (data->>'out_trade_no' = ? OR data->>'payment_order_no' = ?)",
+			c.app, r.UserID, "order", r.ID, payment.OutTradeNo, payment.OutTradeNo).
+		Count(&boundCount).Error; err != nil {
 		return err
 	}
-	for index := range boundOrders {
-		if bound, _ := recordData(&boundOrders[index])["out_trade_no"].(string); bound == payment.OutTradeNo {
-			return domainError("PAYMENT_REUSED", "付款已绑定其他订单")
-		}
+	if boundCount > 0 {
+		return domainError("PAYMENT_REUSED", "付款已绑定其他订单")
 	}
 	data["out_trade_no"] = payment.OutTradeNo
 	return nil

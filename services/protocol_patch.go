@@ -171,6 +171,25 @@ func PatchDynamicPageDraftWithRevisionBy(appID, pageID string, expectedRevision 
 				}
 				draft.Blocks = string(rawJSON)
 				blocks = nextBlocks
+			case "/data_sources":
+				if strVal, ok := op.Value.(string); ok {
+					normalized := models.NormalizeJSONBArray(strVal)
+					var parsedDS []models.PageDataSource
+					if err := json.Unmarshal([]byte(normalized), &parsedDS); err != nil {
+						return nil, fmt.Errorf("补丁[%d] /data_sources 必须是合法的 PageDataSource 数组 JSON: %w", idx, err)
+					}
+					draft.DataSources = normalized
+				} else {
+					rawDS, err := json.Marshal(op.Value)
+					if err != nil {
+						return nil, fmt.Errorf("补丁[%d] /data_sources 格式无效: %w", idx, err)
+					}
+					var parsedDS []models.PageDataSource
+					if err := json.Unmarshal(rawDS, &parsedDS); err != nil {
+						return nil, fmt.Errorf("补丁[%d] /data_sources 必须是 PageDataSource 数组: %w", idx, err)
+					}
+					draft.DataSources = string(rawDS)
+				}
 			default:
 				if strings.HasPrefix(op.Path, "/blocks/") {
 					blockID := strings.TrimPrefix(op.Path, "/blocks/")
@@ -186,15 +205,7 @@ func PatchDynamicPageDraftWithRevisionBy(appID, pageID string, expectedRevision 
 						return nil, fmt.Errorf("补丁[%d] block value 必须是完整 BlockItem", idx)
 					}
 					replacement.ID = blockID
-					found := false
-					for blockIndex := range blocks {
-						if blocks[blockIndex].ID == blockID {
-							blocks[blockIndex] = replacement
-							found = true
-							break
-						}
-					}
-					if !found {
+					if !replaceBlockRecursive(blocks, blockID, replacement, 0) {
 						return nil, fmt.Errorf("补丁[%d] 未找到积木 ID: %s", idx, blockID)
 					}
 				} else {
@@ -218,19 +229,11 @@ func PatchDynamicPageDraftWithRevisionBy(appID, pageID string, expectedRevision 
 			if !ok || removeID == "" {
 				return nil, fmt.Errorf("补丁[%d] remove_block 必须指定积木 ID 字符串", idx)
 			}
-			newBlocks := make([]models.BlockItem, 0, len(blocks))
-			removed := false
-			for _, b := range blocks {
-				if b.ID != removeID {
-					newBlocks = append(newBlocks, b)
-				} else {
-					removed = true
-				}
-			}
+			var removed bool
+			blocks, removed = removeBlockRecursive(blocks, removeID, 0)
 			if !removed {
 				return nil, fmt.Errorf("补丁[%d] 未找到积木 ID: %s", idx, removeID)
 			}
-			blocks = newBlocks
 
 		default:
 			return nil, fmt.Errorf("补丁[%d] 不支持的操作类型: %s", idx, op.Op)
@@ -247,6 +250,92 @@ func PatchDynamicPageDraftWithRevisionBy(appID, pageID string, expectedRevision 
 	}
 
 	return draft, nil
+}
+
+// replaceBlockRecursive 递归遍历 SDUI 2.0 积木树（Children/Slots/Template/EmptyNode/状态分支）替换目标 ID 节点。
+func replaceBlockRecursive(blocks []models.BlockItem, targetID string, replacement models.BlockItem, depth int) bool {
+	if depth > maxNestedBlockDepth {
+		return false
+	}
+	for i := range blocks {
+		if blocks[i].ID == targetID {
+			blocks[i] = replacement
+			return true
+		}
+		if replaceBlockRecursive(blocks[i].Children, targetID, replacement, depth+1) {
+			return true
+		}
+		for slotKey, slotBlocks := range blocks[i].Slots {
+			if replaceBlockRecursive(slotBlocks, targetID, replacement, depth+1) {
+				blocks[i].Slots[slotKey] = slotBlocks
+				return true
+			}
+		}
+		for _, ptr := range []*models.BlockItem{blocks[i].Template, blocks[i].EmptyNode, blocks[i].Loading, blocks[i].Empty, blocks[i].Error, blocks[i].Fallback} {
+			if ptr == nil {
+				continue
+			}
+			if ptr.ID == targetID {
+				*ptr = replacement
+				return true
+			}
+			if replaceBlockRecursive(ptr.Children, targetID, replacement, depth+1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// removeBlockRecursive 递归遍历 SDUI 2.0 积木树（Children/Slots/Template/EmptyNode/状态分支）删除目标 ID 节点。
+func removeBlockRecursive(blocks []models.BlockItem, targetID string, depth int) ([]models.BlockItem, bool) {
+	if depth > maxNestedBlockDepth || len(blocks) == 0 {
+		return blocks, false
+	}
+	removed := false
+	result := make([]models.BlockItem, 0, len(blocks))
+	for i := range blocks {
+		if blocks[i].ID == targetID {
+			removed = true
+			continue
+		}
+		if len(blocks[i].Children) > 0 {
+			var childRemoved bool
+			blocks[i].Children, childRemoved = removeBlockRecursive(blocks[i].Children, targetID, depth+1)
+			if childRemoved {
+				removed = true
+			}
+		}
+		for slotKey, slotBlocks := range blocks[i].Slots {
+			nextSlot, slotRemoved := removeBlockRecursive(slotBlocks, targetID, depth+1)
+			if slotRemoved {
+				blocks[i].Slots[slotKey] = nextSlot
+				removed = true
+			}
+		}
+		if blocks[i].Template != nil && blocks[i].Template.ID == targetID {
+			blocks[i].Template = nil
+			removed = true
+		} else if blocks[i].Template != nil {
+			var subRemoved bool
+			blocks[i].Template.Children, subRemoved = removeBlockRecursive(blocks[i].Template.Children, targetID, depth+1)
+			if subRemoved {
+				removed = true
+			}
+		}
+		if blocks[i].EmptyNode != nil && blocks[i].EmptyNode.ID == targetID {
+			blocks[i].EmptyNode = nil
+			removed = true
+		} else if blocks[i].EmptyNode != nil {
+			var subRemoved bool
+			blocks[i].EmptyNode.Children, subRemoved = removeBlockRecursive(blocks[i].EmptyNode.Children, targetID, depth+1)
+			if subRemoved {
+				removed = true
+			}
+		}
+		result = append(result, blocks[i])
+	}
+	return result, removed
 }
 
 // PatchDynamicPage 兼容接口，内部安全打补丁至草稿
@@ -270,6 +359,7 @@ func PatchDynamicPage(appID, pageID string, ops []PatchOp) (*models.DynamicPage,
 		ShareConfig:  draft.ShareConfig,
 		LayoutConfig: draft.LayoutConfig,
 		Blocks:       draft.Blocks,
+		DataSources:  draft.DataSources,
 		Keyword:      draft.Keyword,
 		Source:       draft.Source,
 		CampaignID:   draft.CampaignID,

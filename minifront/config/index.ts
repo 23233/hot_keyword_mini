@@ -5,7 +5,8 @@ import fs from 'fs'
 
 // 智能加载 .env / .env.production 中的环境变量配置
 let resolvedApiBaseUrl = process.env.TARO_APP_API_BASE_URL || ''
-if (!resolvedApiBaseUrl) {
+let resolvedCdnBaseUrl = process.env.TARO_APP_CDN_BASE_URL || ''
+if (!resolvedApiBaseUrl || !resolvedCdnBaseUrl) {
   try {
     const envFileName = process.env.NODE_ENV === 'development' ? '.env' : '.env.production'
     const envFilePath = path.resolve(__dirname, '..', envFileName)
@@ -15,9 +16,11 @@ if (!resolvedApiBaseUrl) {
       const content = fs.readFileSync(targetPath, 'utf-8')
       for (const line of content.split('\n')) {
         const trimmed = line.trim()
-        if (trimmed.startsWith('TARO_APP_API_BASE_URL=')) {
-          resolvedApiBaseUrl = trimmed.substring('TARO_APP_API_BASE_URL='.length).trim()
-          break
+        if (!trimmed || trimmed.startsWith('#')) continue
+        if (!resolvedApiBaseUrl && trimmed.startsWith('TARO_APP_API_BASE_URL=')) {
+          resolvedApiBaseUrl = trimmed.substring('TARO_APP_API_BASE_URL='.length).trim().replace(/^["']|["']$/g, '')
+        } else if (!resolvedCdnBaseUrl && trimmed.startsWith('TARO_APP_CDN_BASE_URL=')) {
+          resolvedCdnBaseUrl = trimmed.substring('TARO_APP_CDN_BASE_URL='.length).trim().replace(/^["']|["']$/g, '')
         }
       }
     }
@@ -46,10 +49,14 @@ export default defineConfig(async (merge) => {
     plugins: ['@tarojs/plugin-framework-react'],
     defineConstants: {
       'process.env.TARO_APP_API_BASE_URL': JSON.stringify(resolvedApiBaseUrl),
+      'process.env.TARO_APP_CDN_BASE_URL': JSON.stringify(resolvedCdnBaseUrl),
       'process.env.NODE_ENV': JSON.stringify(process.env.NODE_ENV || 'production')
     },
     copy: {
-      patterns: [{ from: 'src/agent', to: 'agent' }],
+      patterns: [
+        ...(process.env.TARO_APP_INCLUDE_AGENT === 'true' ? [{ from: 'src/agent', to: 'dist/agent' }] : []),
+        ...(process.env.TARO_APP_ENABLE_SUBGAMES === 'true' ? [{ from: 'src/subgames/assets', to: 'dist/subgames/assets' }] : [])
+      ],
       options: {}
     },
     framework: 'react',
@@ -61,6 +68,9 @@ export default defineConfig(async (merge) => {
       '@': path.resolve(__dirname, '..', 'src')
     },
     mini: {
+      mediaUrlLoaderOption: {
+        limit: 0
+      },
       postcss: {
         pxtransform: {
           enable: true,

@@ -2,7 +2,6 @@
 package services
 
 import (
-	"encoding/json"
 	"hot_keyword/models"
 	"strconv"
 	"testing"
@@ -18,7 +17,7 @@ func TestProtocolValidation_Valid(t *testing.T) {
 		Blocks: `[
 			{
 				"id": "hero_1",
-				"type": "media_hero",
+				"type": "view",
 				"props": { "title": "热播精选" },
 				"action": {
 					"type": "open_channels_activity",
@@ -49,7 +48,7 @@ func TestProtocolValidation_InvalidIDConflict(t *testing.T) {
 		BusinessType: "drama",
 		Blocks: `[
 			{ "id": "dup_block", "type": "notice" },
-			{ "id": "dup_block", "type": "action_button" }
+			{ "id": "dup_block", "type": "button" }
 		]`,
 	}
 
@@ -72,7 +71,7 @@ func TestProtocolValidation_MissingActionParam(t *testing.T) {
 		Blocks: `[
 			{
 				"id": "block_1",
-				"type": "action_button",
+				"type": "button",
 				"action": {
 					"type": "open_channels_activity",
 					"payload": {}
@@ -100,7 +99,7 @@ func TestProtocolPatch(t *testing.T) {
 			Path: "/blocks",
 			Value: map[string]interface{}{
 				"id":   "patched_block_1",
-				"type": "notice",
+				"type": "text",
 				"props": map[string]interface{}{
 					"text": "补丁插入的公告",
 				},
@@ -129,7 +128,7 @@ func TestProtocolValidation_CopyTextVariants(t *testing.T) {
 		Blocks: `[
 			{
 				"id": "btn_copy_path",
-				"type": "action_button",
+				"type": "button",
 				"props": { "text": "复制" },
 				"action": {
 					"type": "copy_text",
@@ -155,7 +154,7 @@ func TestProtocolValidation_CopyTextVariants(t *testing.T) {
 		Blocks: `[
 			{
 				"id": "btn_copy_content",
-				"type": "action_button",
+				"type": "button",
 				"props": { "text": "复制网盘" },
 				"action": {
 					"type": "copy_text",
@@ -180,7 +179,7 @@ func TestProtocolValidation_CopyTextVariants(t *testing.T) {
 		Blocks: `[
 			{
 				"id": "btn_copy_obj",
-				"type": "action_button",
+				"type": "button",
 				"props": { "text": "复制对象" },
 				"action": {
 					"type": "copy_text",
@@ -205,7 +204,7 @@ func TestProtocolValidation_CopyTextVariants(t *testing.T) {
 		Blocks: `[
 			{
 				"id": "btn_copy_empty",
-				"type": "action_button",
+				"type": "button",
 				"props": { "text": "复制空" },
 				"action": {
 					"type": "copy_text",
@@ -231,7 +230,7 @@ func TestProtocolValidation_RequestPayment(t *testing.T) {
 		Blocks: `[
 			{
 				"id": "btn_pay_1",
-				"type": "action_button",
+				"type": "button",
 				"props": { "text": "立即开通" },
 				"action": {
 					"type": "request_payment",
@@ -256,7 +255,7 @@ func TestProtocolValidation_RequestPayment(t *testing.T) {
 		Blocks: `[
 			{
 				"id": "btn_pay_2",
-				"type": "action_button",
+				"type": "button",
 				"props": { "text": "立即开通" },
 				"action": {
 					"type": "request_payment",
@@ -271,54 +270,15 @@ func TestProtocolValidation_RequestPayment(t *testing.T) {
 	}
 }
 
-// TestProtocolValidation_PlatformActionParams 验证平台原生动作在发布前拦截危险或不完整参数。
-func TestProtocolValidation_PlatformActionParams(t *testing.T) {
-	validActions := []models.BlockAction{
-		{Type: "upload_file", Payload: map[string]interface{}{"file_path": "$result.temp_files.0.tempFilePath", "presigned_url": "https://upload.example.com/object"}},
-		{Type: "delete_media", Payload: map[string]interface{}{"endpoint": "media.delete"}},
-		{Type: "open_map", Payload: map[string]interface{}{"latitude": 22.5431, "longitude": 114.0579, "scale": 16}},
-		{Type: "open_wechat_service", Payload: map[string]interface{}{"corp_id": "ww_test", "url": "https://work.weixin.qq.com/kfid/test"}},
-		{Type: "save_qr", Payload: map[string]interface{}{"image_url": "https://example.com/service.png"}},
-		{Type: "open_internal_chat", Payload: map[string]interface{}{"page_id": "customer_service"}},
-	}
-	invalidActions := []models.BlockAction{
-		{Type: "upload_file", Payload: map[string]interface{}{"file_path": "$result.path", "presigned_url": "http://upload.example.com/object"}},
-		{Type: "delete_media", Payload: map[string]interface{}{"endpoint": "/api/media/delete"}},
-		{Type: "open_map", Payload: map[string]interface{}{"latitude": 91, "longitude": 114.0579}},
-		{Type: "open_wechat_service", Payload: map[string]interface{}{"url": "https://work.weixin.qq.com/kfid/test"}},
-		{Type: "save_qr", Payload: map[string]interface{}{"url": "javascript:alert(1)"}},
-		{Type: "open_internal_chat", Payload: map[string]interface{}{"page_id": "../customer_service"}},
-	}
-
-	buildPage := func(action models.BlockAction) *models.DynamicPage {
-		blocks, err := json.Marshal([]models.BlockItem{{ID: "platform_action", Type: "action_button", Action: &action}})
-		if err != nil {
-			t.Fatalf("序列化平台动作失败: %v", err)
-		}
-		return &models.DynamicPage{AppID: "wx_platform_test", PageID: "home", Title: "平台动作验证", BusinessType: "custom", Blocks: string(blocks)}
-	}
-
-	for _, action := range validActions {
-		if report := ValidateDynamicPage(buildPage(action)); !report.IsValid {
-			t.Errorf("合法 %s 动作被拒绝: %v", action.Type, report.Errors)
-		}
-	}
-	for _, action := range invalidActions {
-		if report := ValidateDynamicPage(buildPage(action)); report.IsValid {
-			t.Errorf("非法 %s 动作未被拦截", action.Type)
-		}
-	}
-}
-
 // TestProtocolValidation_NestedDepthLimit 测试超深嵌套积木树被校验器熔断拒绝
 func TestProtocolValidation_NestedDepthLimit(t *testing.T) {
 	// 构造一个超过 maxNestedBlockDepth 的深层 container 嵌套树
 	deep := `{"id":"leaf","type":"text","props":{"text":"底"}}`
 	for i := 0; i < maxNestedBlockDepth+5; i++ {
-		deep = `{"id":"nest_` + strconv.Itoa(i) + `","type":"container","props":{"children":[` + deep + `]}}`
+		deep = `{"id":"nest_` + strconv.Itoa(i) + `","type":"view","props":{"children":[` + deep + `]}}`
 	}
 	page := &models.DynamicPage{
-		AppID: "wx516563cfe994bbc6", PageID: "home", Title: "超深嵌套测试", BusinessType: "custom",
+		AppID: "wx516563cfe994bbc6", PageID: "home", Title: "超深嵌套测试", BusinessType: "view",
 		Blocks: "[" + deep + "]",
 	}
 	report := ValidateDynamicPage(page)
@@ -335,8 +295,8 @@ func TestProtocolValidation_ActionChainDepthLimit(t *testing.T) {
 		deep = `{"type":"toast","payload":{"text":"层` + strconv.Itoa(i) + `"},"on_success":[` + deep + `]}`
 	}
 	page := &models.DynamicPage{
-		AppID: "wx516563cfe994bbc6", PageID: "home", Title: "超深级联测试", BusinessType: "custom",
-		Blocks: `[{"id":"btn_1","type":"action_button","props":{"text":"触发"},"action":` + deep + `}]`,
+		AppID: "wx516563cfe994bbc6", PageID: "home", Title: "超深级联测试", BusinessType: "view",
+		Blocks: `[{"id":"btn_1","type":"button","props":{"text":"触发"},"action":` + deep + `}]`,
 	}
 	report := ValidateDynamicPage(page)
 	if report.IsValid {

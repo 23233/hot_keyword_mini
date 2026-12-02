@@ -9,7 +9,9 @@ const sourceDir = path.join(projectDir, 'src', 'agent')
 const targetDir = path.join(projectDir, 'dist', 'agent')
 
 fs.rmSync(targetDir, { recursive: true, force: true })
-fs.cpSync(sourceDir, targetDir, { recursive: true })
+if (process.env.TARO_APP_INCLUDE_AGENT === 'true') {
+  fs.cpSync(sourceDir, targetDir, { recursive: true })
+}
 
 const appId = process.env.WECHAT_AGENT_APPID || process.env.MINIPROGRAM_APPID
 if (appId) {

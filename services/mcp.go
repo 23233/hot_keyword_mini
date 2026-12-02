@@ -316,8 +316,8 @@ func (m *MCPService) GetToolDefinitions() []MCPToolDefinition {
 		},
 		{
 			Name:        "sdui.payment.sandbox",
-			Description: "创建或推进本地支付沙箱订单，覆盖成功、取消、失败、退款和会员权益发放",
-			InputSchema: map[string]interface{}{"type": "object", "required": []string{"app_id", "operation"}, "properties": map[string]interface{}{"app_id": map[string]interface{}{"type": "string"}, "operation": map[string]interface{}{"type": "string", "enum": []string{"create", "success", "cancel", "fail", "refund"}}, "user_id": map[string]interface{}{"type": "integer", "minimum": 1}, "openid": map[string]interface{}{"type": "string"}, "sku": map[string]interface{}{"type": "string"}, "out_trade_no": map[string]interface{}{"type": "string"}, "idempotency_key": map[string]interface{}{"type": "string"}}},
+			Description: "创建或推进本地支付沙箱订单，覆盖成功、取消、失败、退款和会员权益发放（生产环境禁止调用，需 release 权限与 confirmed=true）",
+			InputSchema: map[string]interface{}{"type": "object", "required": []string{"app_id", "operation", "confirmed"}, "properties": map[string]interface{}{"app_id": map[string]interface{}{"type": "string"}, "operation": map[string]interface{}{"type": "string", "enum": []string{"create", "success", "cancel", "fail", "refund"}}, "user_id": map[string]interface{}{"type": "integer", "minimum": 1}, "openid": map[string]interface{}{"type": "string"}, "sku": map[string]interface{}{"type": "string"}, "out_trade_no": map[string]interface{}{"type": "string"}, "idempotency_key": map[string]interface{}{"type": "string"}, "confirmed": map[string]interface{}{"type": "boolean", "description": "必须为 true 以确认执行支付沙箱操作"}}},
 		},
 		{
 			Name:        "sdui.production.readiness",
@@ -358,9 +358,9 @@ func mcpToolRequiredScope(name string) string {
 		return "release"
 	case "sdui.file.prepare_upload", "sdui.template.save", "sdui.template.delete", "sdui.page.create", "sdui.page.patch":
 		return "write:draft"
-	case "sdui.capability.configure", "sdui.page.publish", "sdui.page.rollback", "sdui.page.set_current", "sdui.page.share_card":
+	case "sdui.capability.configure", "sdui.page.publish", "sdui.page.rollback", "sdui.page.set_current", "sdui.page.share_card", "sdui.payment.sandbox":
 		return "release"
-	case "sdui.operation.execute", "sdui.payment.sandbox":
+	case "sdui.operation.execute":
 		return "write:draft"
 	default:
 		return ""
@@ -407,9 +407,9 @@ func (m *MCPService) HandleJSONRPCWithContext(actorID, tenantID string, scopes [
 			"protocolVersion": "2024-11-05",
 			"serverInfo": map[string]string{
 				"name":    "sdui-mcp-server",
-				"version": "1.3.0",
+				"version": "2.0.0",
 			},
-			"instructions": "先读取 resources/read 资源 sdui://rules 和 sdui://api，再调用 tools/list。先 app.list/page.list/page.get，优先复用模板；所有写入都基于最新 expected_revision。AI 默认只写草稿；发布、回滚、设置主页和生成分享图必须由人审查后 confirmed=true。任何工具失败都先按 structuredContent.recovery 修复，不得绕过权限或校验。",
+			"instructions": "先读取 resources/read 资源 sdui://rules 和 sdui://api，再调用 tools/list。本服务采用纯 SDUI 2.0 协议（18 无样式原子原语 + Mini-Tailwind JIT tw/active_tw/conditional_tw + data_sources + 26 Safe Pipes + 17 条件操作符）。先 app.list/page.list/page.get，优先复用模板；所有写入都基于最新 expected_revision。AI 默认只写草稿；发布、回滚、设置主页和生成分享图必须由人审查后 confirmed=true。任何工具失败都先按 structuredContent.recovery 修复，不得绕过权限或校验。",
 			"capabilities": map[string]interface{}{
 				"tools":     map[string]bool{"listChanged": false},
 				"resources": map[string]bool{"subscribe": false, "listChanged": false},
@@ -532,7 +532,7 @@ func containsString(values []string, target string) bool {
 	return false
 }
 
-// acceptanceCoverage 提取页面树中的 Block 与 Action 类型，供验收摘要和覆盖率证据使用。
+// acceptanceCoverage 使用 WalkBlocks 递归提取纯 SDUI 2.0 页面树中的 Block 与 Action 类型，供验收摘要和覆盖率证据使用。
 func acceptanceCoverage(blocks []models.BlockItem) ([]string, []string) {
 	blockSet := make(map[string]bool)
 	actionSet := make(map[string]bool)
@@ -550,9 +550,17 @@ func acceptanceCoverage(blocks []models.BlockItem) ([]string, []string) {
 		for index := range action.OnError {
 			scanAction(&action.OnError[index])
 		}
+		for index := range action.OnAccept {
+			scanAction(&action.OnAccept[index])
+		}
+		for index := range action.OnReject {
+			scanAction(&action.OnReject[index])
+		}
+		for index := range action.OnComplete {
+			scanAction(&action.OnComplete[index])
+		}
 	}
-	var scan func(models.BlockItem)
-	scan = func(block models.BlockItem) {
+	_ = WalkBlocks(blocks, func(block *models.BlockItem) error {
 		if block.Type != "" {
 			blockSet[block.Type] = true
 		}
@@ -562,18 +570,8 @@ func acceptanceCoverage(blocks []models.BlockItem) ([]string, []string) {
 				scanAction(&actions[index])
 			}
 		}
-		for _, state := range []*models.BlockItem{block.Loading, block.Empty, block.Error, block.Fallback} {
-			if state != nil {
-				scan(*state)
-			}
-		}
-		for _, child := range collectNestedBlocks(block.Props) {
-			scan(child)
-		}
-	}
-	for _, block := range blocks {
-		scan(block)
-	}
+		return nil
+	})
 	return sortedMapKeys(blockSet), sortedMapKeys(actionSet)
 }
 
@@ -870,8 +868,12 @@ func (m *MCPService) ExecuteToolWithContext(actorID, tenantID string, scopes []s
 		if db.DB == nil {
 			return nil, errors.New("数据库未初始化，无法查询小程序列表")
 		}
-		apps, err := m.sduiService.ListApps()
-		if err != nil {
+		var apps []models.MiniApp
+		query := db.DB.Model(&models.MiniApp{}).Order("created_at desc")
+		if strings.TrimSpace(tenantID) != "" {
+			query = query.Where("app_id = ?", strings.TrimSpace(tenantID))
+		}
+		if err := query.Find(&apps).Error; err != nil {
 			return nil, fmt.Errorf("查询小程序列表失败: %w", err)
 		}
 		allowed := mcpAllowedTenantSet()
@@ -934,13 +936,7 @@ func (m *MCPService) ExecuteToolWithContext(actorID, tenantID string, scopes []s
 			return nil, fmt.Errorf("读取验收草稿失败: %w", err)
 		}
 		for _, draft := range drafts {
-			candidates = append(candidates, acceptancePage{page: models.DynamicPage{
-				ID: draft.ID, AppID: draft.AppID, PageID: draft.PageID, Revision: draft.Revision, Status: draft.Status,
-				Hidden: draft.Hidden, Title: draft.Title, BusinessType: draft.BusinessType, Intent: draft.Intent,
-				Theme: draft.Theme, AccentColor: draft.AccentColor, RequireAuth: draft.RequireAuth,
-				ShareConfig: draft.ShareConfig, LayoutConfig: draft.LayoutConfig, Blocks: draft.Blocks, Keyword: draft.Keyword, Source: draft.Source,
-				CampaignID: draft.CampaignID, ExpiresAt: draft.ExpiresAt, CreatedAt: draft.CreatedAt, UpdatedAt: draft.UpdatedAt,
-			}, source: "draft"})
+			candidates = append(candidates, acceptancePage{page: *draftToDynamicPage(&draft), source: "draft"})
 		}
 		items := make([]map[string]interface{}, 0)
 		coverageBlocks := map[string]bool{}
@@ -964,7 +960,7 @@ func (m *MCPService) ExecuteToolWithContext(actorID, tenantID string, scopes []s
 				capabilityErr = blockDecodeErr
 				capabilityReport.Errors = append(capabilityReport.Errors, "Blocks JSON 无效: "+blockDecodeErr.Error())
 			} else {
-				capabilityReport, capabilityErr = ValidatePageCapabilities(appID, blocks)
+				capabilityReport, capabilityErr = ValidatePageCapabilities(appID, blocks, page.DataSources)
 			}
 			var webviewErr error
 			if blockDecodeErr == nil && containsString(required, "webview") {
@@ -1051,7 +1047,8 @@ func (m *MCPService) ExecuteToolWithContext(actorID, tenantID string, scopes []s
 		if !adminMCPReadOperations[operation] && !confirmed {
 			return nil, errors.New("管理写操作必须传入 confirmed=true 二次确认")
 		}
-		result, err := ExecuteAdminMCPOperation(actorID, appID, operation, payload)
+		payload["confirmed"] = confirmed
+		result, err := ExecuteAdminMCPOperationWithTenant(actorID, tenantID, appID, operation, payload)
 		if err != nil {
 			return nil, err
 		}
@@ -1172,9 +1169,11 @@ func (m *MCPService) ExecuteToolWithContext(actorID, tenantID string, scopes []s
 			readDraft = value
 		}
 		blocksJSON := ""
+		dataSourcesJSON := ""
 		if readDraft {
 			if draft, draftErr := m.sduiService.FindRawDraft(appID, pageID); draftErr == nil {
 				blocksJSON = draft.Blocks
+				dataSourcesJSON = draft.DataSources
 			}
 		}
 		if blocksJSON == "" {
@@ -1183,12 +1182,13 @@ func (m *MCPService) ExecuteToolWithContext(actorID, tenantID string, scopes []s
 				return nil, pageErr
 			}
 			blocksJSON = page.Blocks
+			dataSourcesJSON = page.DataSources
 		}
 		var blocks []models.BlockItem
 		if err := json.Unmarshal([]byte(blocksJSON), &blocks); err != nil {
 			return nil, fmt.Errorf("页面 Blocks JSON 无效: %w", err)
 		}
-		report, err := ValidatePageCapabilities(appID, blocks)
+		report, err := ValidatePageCapabilities(appID, blocks, dataSourcesJSON)
 		if err != nil {
 			return nil, err
 		}
@@ -1360,10 +1360,12 @@ func (m *MCPService) ExecuteToolWithContext(actorID, tenantID string, scopes []s
 			RequireAuth:  page.RequireAuth,
 			ShareConfig:  page.ShareConfig,
 			LayoutConfig: page.LayoutConfig,
+			DataSources:  page.DataSources,
 			Blocks:       page.Blocks,
 			Keyword:      page.Keyword,
 			Source:       page.Source,
 			CampaignID:   page.CampaignID,
+			ExpiresAt:    page.ExpiresAt,
 			UpdatedBy:    actorID,
 			CreatedAt:    time.Now(),
 			UpdatedAt:    time.Now(),
@@ -1427,22 +1429,7 @@ func (m *MCPService) ExecuteToolWithContext(actorID, tenantID string, scopes []s
 		}
 
 		// 构造临时 DynamicPage 运行校验并输出机器可读反馈
-		tempPage := &models.DynamicPage{
-			AppID:        patchedDraft.AppID,
-			PageID:       patchedDraft.PageID,
-			Revision:     patchedDraft.Revision,
-			Status:       patchedDraft.Status,
-			Hidden:       patchedDraft.Hidden,
-			Title:        patchedDraft.Title,
-			BusinessType: patchedDraft.BusinessType,
-			Intent:       patchedDraft.Intent,
-			Theme:        patchedDraft.Theme,
-			AccentColor:  patchedDraft.AccentColor,
-			RequireAuth:  patchedDraft.RequireAuth,
-			ShareConfig:  patchedDraft.ShareConfig,
-			LayoutConfig: patchedDraft.LayoutConfig,
-			Blocks:       patchedDraft.Blocks,
-		}
+		tempPage := draftToDynamicPage(patchedDraft)
 		report := ValidateDynamicPageForRelease(tempPage)
 
 		return map[string]interface{}{
@@ -1510,22 +1497,7 @@ func (m *MCPService) ExecuteToolWithContext(actorID, tenantID string, scopes []s
 		if db.DB != nil {
 			// 优先校验正在编辑的草稿
 			if draft, err := m.sduiService.FindRawDraft(appID, pageID); err == nil && draft != nil {
-				page = &models.DynamicPage{
-					AppID:        draft.AppID,
-					PageID:       draft.PageID,
-					Revision:     draft.Revision,
-					Status:       draft.Status,
-					Hidden:       draft.Hidden,
-					Title:        draft.Title,
-					BusinessType: draft.BusinessType,
-					Intent:       draft.Intent,
-					Theme:        draft.Theme,
-					AccentColor:  draft.AccentColor,
-					RequireAuth:  draft.RequireAuth,
-					ShareConfig:  draft.ShareConfig,
-					LayoutConfig: draft.LayoutConfig,
-					Blocks:       draft.Blocks,
-				}
+				page = draftToDynamicPage(draft)
 			} else if p, err := m.sduiService.GetRawPage(appID, pageID); err == nil {
 				page = p
 			} else {
@@ -1567,7 +1539,7 @@ func (m *MCPService) ExecuteToolWithContext(actorID, tenantID string, scopes []s
 
 		var previewPage *models.DynamicPage
 		if draft, draftErr := m.sduiService.FindRawDraft(appID, pageID); draftErr == nil {
-			previewPage = &models.DynamicPage{AppID: draft.AppID, PageID: draft.PageID, Revision: draft.Revision, Status: draft.Status, Hidden: draft.Hidden, Title: draft.Title, BusinessType: draft.BusinessType, Intent: draft.Intent, Theme: draft.Theme, AccentColor: draft.AccentColor, RequireAuth: draft.RequireAuth, ShareConfig: draft.ShareConfig, LayoutConfig: draft.LayoutConfig, Blocks: draft.Blocks, Keyword: draft.Keyword, Source: draft.Source, CampaignID: draft.CampaignID, ExpiresAt: draft.ExpiresAt}
+			previewPage = draftToDynamicPage(draft)
 		} else if page, pageErr := m.sduiService.GetRawPage(appID, pageID); pageErr == nil {
 			previewPage = page
 		} else {
@@ -1601,22 +1573,7 @@ func (m *MCPService) ExecuteToolWithContext(actorID, tenantID string, scopes []s
 		if db.DB != nil {
 			// 优先消费当前草稿
 			if draft, err := m.sduiService.FindRawDraft(appID, pageID); err == nil && draft != nil {
-				targetPage = &models.DynamicPage{
-					AppID:        draft.AppID,
-					PageID:       draft.PageID,
-					Revision:     draft.Revision,
-					Status:       draft.Status,
-					Hidden:       draft.Hidden,
-					Title:        draft.Title,
-					BusinessType: draft.BusinessType,
-					Intent:       draft.Intent,
-					Theme:        draft.Theme,
-					AccentColor:  draft.AccentColor,
-					RequireAuth:  draft.RequireAuth,
-					ShareConfig:  draft.ShareConfig,
-					LayoutConfig: draft.LayoutConfig,
-					Blocks:       draft.Blocks,
-				}
+				targetPage = draftToDynamicPage(draft)
 			} else if p, err := m.sduiService.GetRawPage(appID, pageID); err == nil {
 				targetPage = p
 			}
@@ -1904,15 +1861,24 @@ func (m *MCPService) ExecuteToolWithContext(actorID, tenantID string, scopes []s
 		if endpoint != "game.redeem" && endpoint != "query.score" && endpoint != "ads.load" {
 			return nil, errors.New("MCP 通用动作仅允许只读或游戏兑换端点；领域写操作必须经过对应工具和状态机")
 		}
-		result, err := NewActionEndpointService().ExecuteActionEndpoint(appID, "mcp_sandbox", endpoint, payload, fmt.Sprint(args["idempotency_key"]))
+		idempotencyKey, _ := args["idempotency_key"].(string)
+		result, err := NewActionEndpointService().ExecuteActionEndpoint(appID, "mcp_sandbox", endpoint, payload, strings.TrimSpace(idempotencyKey))
 		if err != nil {
 			return nil, err
 		}
 		return map[string]interface{}{"app_id": appID, "endpoint": endpoint, "result": result}, nil
 
 	case "sdui.payment.sandbox":
-		if !hasScope(scopes, "write:draft") {
-			return nil, errors.New("权限不足: 需要 write:draft 权限以执行支付沙箱")
+		// 生产环境强制封堵支付沙箱，防止伪造订单或发放免费权益。
+		if config.Cfg != nil && config.Cfg.IsProduction() {
+			return nil, errors.New("生产环境禁止调用支付沙箱工具 sdui.payment.sandbox")
+		}
+		if !hasScope(scopes, "release") {
+			return nil, errors.New("权限不足: 需要 release 权限以执行支付沙箱")
+		}
+		confirmed, _ := args["confirmed"].(bool)
+		if !confirmed {
+			return nil, errors.New("执行支付沙箱操作必须传入 confirmed=true 二次确认")
 		}
 		appID, err := resolveMCPAppID(args, tenantID)
 		if err != nil {
@@ -1934,7 +1900,8 @@ func (m *MCPService) ExecuteToolWithContext(actorID, tenantID string, scopes []s
 			if strings.TrimSpace(openID) == "" {
 				openID = fmt.Sprintf("mcp-user-%d", userID)
 			}
-			order, err := service.CreateSandboxOrder(appID, int64(userID), openID, sku, fmt.Sprint(args["idempotency_key"]))
+			idempotencyKey, _ := args["idempotency_key"].(string)
+			order, err := service.CreateSandboxOrder(appID, int64(userID), openID, sku, strings.TrimSpace(idempotencyKey))
 			if err != nil {
 				return nil, err
 			}
@@ -1988,7 +1955,7 @@ func decodeMCPPage(value interface{}) (*models.DynamicPage, error) {
 	if err := json.Unmarshal(raw, &object); err != nil {
 		return nil, err
 	}
-	for _, key := range []string{"blocks", "share_config", "layout_config"} {
+	for _, key := range []string{"blocks", "share_config", "layout_config", "data_sources"} {
 		if field, exists := object[key]; exists {
 			if _, alreadyString := field.(string); !alreadyString {
 				encoded, err := json.Marshal(field)
@@ -2043,7 +2010,7 @@ func mcpPageProtocol(page interface{}) map[string]interface{} {
 	raw, _ := json.Marshal(page)
 	result := map[string]interface{}{}
 	_ = json.Unmarshal(raw, &result)
-	for _, key := range []string{"blocks", "share_config", "layout_config"} {
+	for _, key := range []string{"blocks", "share_config", "layout_config", "data_sources"} {
 		if value, ok := result[key].(string); ok && strings.TrimSpace(value) != "" {
 			var decoded interface{}
 			if json.Unmarshal([]byte(value), &decoded) == nil {
@@ -2071,6 +2038,9 @@ func resolveMCPAppID(args map[string]interface{}, tenantID string) (string, erro
 	}
 	if appID == "" {
 		return "", errors.New("app_id 为必填参数")
+	}
+	if allowed := mcpAllowedTenantSet(); len(allowed) > 0 && !allowed[appID] {
+		return "", fmt.Errorf("小程序 %s 不在 MCP_ALLOWED_TENANTS 白名单中", appID)
 	}
 	return appID, nil
 }
@@ -2181,53 +2151,96 @@ func mcpAPIResource(tools []MCPToolDefinition) map[string]interface{} {
 	}
 }
 
-// mcpRulesResource 返回 SDUI 协议的机器可读规则。
+// mcpRulesResource 返回纯 SDUI 2.0 协议的机器可读规则。
 func mcpRulesResource() map[string]interface{} {
 	return map[string]interface{}{
-		"protocol_version": "1.1",
+		"protocol_version": "2.0",
 		"schema_version":   3,
 		"block_types":      sortedMapKeys(allowedBlockTypes),
 		"action_types":     sortedMapKeys(allowedActionTypes),
 		"capabilities":     ListCapabilityDefinitions(),
-		"style_utilities":  sortedMapKeys(allowedStyleUtilities),
 		"block_item_shape": map[string]interface{}{
-			"required": []string{"id", "type"},
-			"fields":   []string{"id", "type", "props", "style", "action", "events", "visible_when", "repeat", "loading", "empty", "error", "fallback"},
-			"style":    map[string]interface{}{"utilities": "string[]，只能使用 style_utilities", "glass_blur": "boolean"},
-			"events":   "对象，键为事件名（通常 tap/change/submit），值为 BlockAction[]；动作按数组顺序执行",
-			"states":   "loading/empty/error/fallback 均为完整 BlockItem，id 必须在页面树中全局唯一",
+			"required":       []string{"id", "type"},
+			"fields":         []string{"id", "type", "props", "tw", "active_tw", "conditional_tw", "children", "template", "empty_node", "slots", "action", "events", "visible_when", "loading", "empty", "error", "fallback"},
+			"tw":             "双端同构 Mini-Tailwind 原子样式类字符串，严禁 url()/expression()/@import/javascript:/;/{/}",
+			"active_tw":      "按压态/激活态 Mini-Tailwind 样式字符串",
+			"conditional_tw": "条件动态样式规则列表：[{when: Condition, tw: string}]",
+			"children":       "一等公民嵌套子原语数组（BlockItem[]）",
+			"template":       "for 循环原语的单项渲染模板（BlockItem），自动注入 $item 与 $index",
+			"empty_node":     "for 循环原语列表为空时的占位原语（BlockItem）",
+			"events":         "对象，键为事件名（如 tap/change/submit/get_phone_number），值为 BlockAction[]；动作按数组顺序执行",
+			"states":         "loading/empty/error/fallback 均为完整 BlockItem，id 必须在页面树中全局唯一",
 		},
 		"limits": map[string]interface{}{
 			"max_blocks_per_page":    maxBlocksPerPage,
 			"max_protocol_bytes":     maxPageProtocolBytes,
-			"max_repeat_items":       maxRepeatItemsPerBlock,
 			"max_request_body_bytes": 2 << 20,
 			"note":                   "超过限制的页面会在发布校验阶段被拒绝；请拆分页面或使用受控数据源分页",
 		},
 		"action_shape": map[string]interface{}{
 			"required": []string{"type"},
-			"fields":   []string{"type", "require_auth", "condition", "confirm", "on_success", "on_error", "track", "endpoint", "url", "payload"},
-			"chain":    "on_success/on_error 为 BlockAction[]，按顺序执行；禁止脚本、任意 URL、任意请求头和凭证字段；open_webview 必须使用当前 AppID 已登记的 payload.url_key",
+			"fields":   []string{"type", "require_auth", "condition", "confirm", "on_success", "on_error", "on_accept", "on_reject", "on_complete", "track", "endpoint", "url", "payload"},
+			"chain":    "on_success/on_error/on_accept/on_reject/on_complete 均为 BlockAction[]，按顺序执行；禁止脚本、任意 URL、敏感请求头和凭证字段；open_webview 必须使用当前 AppID 已登记的 payload.url_key",
 		},
-		"block_contracts":     mcpBlockContracts(),
-		"action_contracts":    mcpActionContracts(),
-		"condition_operators": []string{"eq", "neq", "in", "exists", "gt", "gte", "lt", "lte", "and", "or", "not"},
-		"condition_shape":     map[string]interface{}{"comparison": "{\"eq\": [{\"path\": \"$entity.value\"}, true]}", "logic": "{\"and\": [{...}, {...}]}", "path_prefixes": []string{"$entity", "$query", "$item", "$state", "$result", "$page", "$session", "$tenant", "$props"}},
-		"binding_scopes":      []string{"$entity", "$query", "$item", "$state", "$result", "$page", "$session", "$tenant", "$props"},
-		"block_capabilities":  []string{"visible_when", "repeat", "loading", "empty", "error", "fallback", "events"},
-		"action_capabilities": []string{"condition", "confirm", "on_success", "on_error", "track", "payload"},
-		"page_fields":         map[string]interface{}{"required": []string{"app_id", "page_id", "title", "business_type", "blocks"}, "business_type": []string{"drama", "game", "query", "download", "custom", "ai_breakthrough", "ai_article"}, "intent": []string{"watch", "redeem", "query", "download", "buy", "book", "join"}, "theme": []string{"dark_glass", "light_clean", "cyber_neon"}, "status": []string{"draft", "published", "archived", "reviewing"}, "hidden": "boolean；true 时公开路由、导航和首页目标均不可访问", "authoring_shape": "在 MCP page 参数中 blocks 使用 BlockItem 数组、share_config 使用对象；page.get 额外返回同形态 protocol。数据库 JSON 字符串属于内部存储细节。WebView 动作必须使用 payload.url_key，不能直接传 URL。", "share_access": "share_config.access.mode 可选 public/auth/membership/owner；owner 模式分享路径需带 share_from，接收者与分享者不一致时服务端清空页面并下发提示。", "layout_config": "页面布局配置对象；content_padding(top/right/bottom/left，rpx)、content_max_width(px)、navbar(bottom_gap px、subtitle、back_mode auto/show/hide)。未配置字段使用服务端默认值。"},
-		"patch_operations":    []string{"replace: path 支持 /title、/theme、/accent_color、/business_type、/intent、/require_auth、/hidden、/share_config、/layout_config、/keyword、/source、/campaign_id、/expires_at、/blocks 或 /blocks/{block_id}", "add_block: value 为完整且 ID 唯一的 BlockItem", "remove_block: value 为已有积木 ID", "所有 patch 必须提交 page.get 返回的 expected_revision"},
-		"layout_rules":        []string{"layout_config.content_padding 单位 rpx，取值 0-200，默认 24/32/24/32", "layout_config.content_max_width 单位 px，取值 0-1200，0 表示不限制", "layout_config.navbar.bottom_gap 单位 px，取值 0-40，默认 8", "layout_config.navbar.back_mode 只能是 auto/show/hide，默认 auto", "layout_config.navbar.subtitle 最多 64 个字符", "服务端 screenshot 基于 Layout IR，不包含页面级导航栏与内容内边距；布局变更需用开发者工具或真机截图验收"},
-		"request_data_rules":  []string{"优先使用已登记 endpoint", "自定义 URL 只能是同源相对路径且必须命中发布白名单", "endpoint 与 url 必须是字面量，禁止动态拼接", "禁止任意 Authorization、Cookie、内网地址和脚本", "修改/删除请求必须确认并具备幂等策略"},
-		"webview_rules":       []string{"open_webview 只能使用当前 AppID 已登记且启用的 url_key", "登记地址必须是无查询参数的 HTTPS 地址", "生产环境仍需配置微信业务域名白名单"},
-		"image_rules":         []string{"后台图片必须通过预签名 PUT 上传", "对象路径固定使用 miniapps/{app_id}/ 前缀", "页面协议只保存 CDN URL", "禁止第三方示例图片 URL"},
-		"state_rules":         []string{"AI 默认只写 draft", "page.create 不覆盖已有 page_id", "patch 和 publish 必须绑定人工实际读取/审查的 expected_revision", "校验通过后再 preview/screenshot", "publish 必须具备 release 且 confirmed=true", "不允许下发任意脚本"},
-		"quality_gate":        []string{"validate.is_valid 必须为 true", "逐项处理 screenshot.issues 中 error", "检查 normal/loading/empty/error/offline/expired/unauthenticated 状态", "检查长标题、缺图、空数组和未知块 fallback", "确认动作所需 payload、登录态、成功链和失败链", "navigate_page 目标页面必须已发布且未隐藏", "request_payment/create_order/购物车动作必须带 SKU", "发布前重新 page.get 并由人工确认相同 revision"},
+		"block_contracts":  mcpBlockContracts(),
+		"action_contracts": mcpActionContracts(),
+		"safe_pipes": []string{
+			"format_wan", "format_number", "format_date", "format_duration", "format_currency",
+			"relative_time", "mask_phone", "trim", "upper", "lower", "replace",
+			"add", "sub", "mul", "div", "sort_by", "length", "count",
+			"join", "join_field", "default", "map_label", "date_diff_days", "pick_key", "slice", "filter_eq",
+		},
+		"condition_operators": []string{
+			"eq", "neq", "in", "exists", "gt", "gte", "lt", "lte",
+			"and", "or", "not",
+			"contains", "starts_with", "ends_with", "empty", "length_gt", "length_lte",
+		},
+		"condition_shape": map[string]interface{}{
+			"comparison":    "{\"path\": \"$state.active_tab\", \"eq\": \"rankings\"} 或 {\"eq\": [{\"path\": \"$data.status\"}, \"ok\"]}",
+			"logic":         "{\"and\": [{...}, {...}]}",
+			"path_prefixes": []string{"$data", "$state", "$app", "$query", "$item", "$index", "$rank", "$env", "$storage", "$entity", "$result", "$page", "$session", "$tenant", "$props"},
+		},
+		"binding_scopes":      []string{"$data", "$state", "$app", "$query", "$item", "$index", "$rank", "$env", "$storage", "$entity", "$result", "$page", "$session", "$tenant", "$props"},
+		"block_capabilities":  []string{"tw", "active_tw", "conditional_tw", "children", "template", "empty_node", "visible_when", "loading", "empty", "error", "fallback", "events"},
+		"action_capabilities": []string{"condition", "confirm", "on_success", "on_error", "on_accept", "on_reject", "on_complete", "track", "payload"},
+		"page_fields": map[string]interface{}{
+			"required":        []string{"app_id", "page_id", "title", "business_type", "blocks"},
+			"business_type":   "任意合法小写标识符（^[a-z0-9_-]{1,64}$），如 music、game、query、custom 等",
+			"intent":          []string{"watch", "redeem", "query", "download", "buy", "book", "join"},
+			"theme":           []string{"dark_glass", "light_clean", "cyber_neon"},
+			"status":          []string{"draft", "published", "archived", "reviewing"},
+			"hidden":          "boolean；true 时公开路由、导航和首页目标均不可访问",
+			"data_sources":    "页面级声明式数据源数组（PageDataSource[]）：支持 key、upstream、path、method、query、body、trigger、target_blocks、optional、require_auth、response_path，拉取结果自动注入 $data.{key}",
+			"authoring_shape": "在 MCP page 参数中 blocks 使用 BlockItem 数组、data_sources 使用 PageDataSource 数组、share_config 使用对象；page.get 额外返回同形态 protocol。WebView 动作必须使用 payload.url_key，不能直接传 URL。",
+			"share_access":    "share_config.access.mode 可选 public/auth/membership/owner；owner 模式分享路径需带 share_from，接收者与分享者不一致时服务端清空页面并下发提示。",
+			"layout_config":   "页面布局配置对象；content_padding(top/right/bottom/left，rpx)、content_max_width(px)、navbar(bottom_gap px、subtitle、back_mode auto/show/hide)。未配置字段使用服务端默认值。",
+		},
+		"patch_operations": []string{"replace: path 支持 /title、/theme、/accent_color、/business_type、/intent、/require_auth、/hidden、/share_config、/layout_config、/data_sources、/keyword、/source、/campaign_id、/expires_at、/blocks 或 /blocks/{block_id}", "add_block: value 为完整且 ID 唯一的 BlockItem", "remove_block: value 为已有原语 ID", "所有 patch 必须提交 page.get 返回的 expected_revision"},
+		"layout_rules":     []string{"layout_config.content_padding 单位 rpx，取值 0-200，默认 24/32/24/32", "layout_config.content_max_width 单位 px，取值 0-1200，0 表示不限制", "layout_config.navbar.bottom_gap 单位 px，取值 0-40，默认 8", "layout_config.navbar.back_mode 只能是 auto/show/hide，默认 auto", "layout_config.navbar.subtitle 最多 64 个字符", "布局视觉变更需使用微信开发者工具或真机截图验收"},
+		"request_rules":    []string{"优先使用已登记 endpoint 或 page.data_sources", "自定义 URL 只能是同源相对路径且必须命中发布白名单", "endpoint 与 url 必须是字面量，禁止动态拼接", "禁止任意 Authorization、Cookie、内网地址和脚本", "修改/删除请求必须确认并具备幂等策略"},
+		"webview_rules":    []string{"open_webview 只能使用当前 AppID 已登记且启用的 url_key", "登记地址必须是无查询参数的 HTTPS 地址", "生产环境仍需配置微信业务域名白名单"},
+		"image_rules":      []string{"后台图片必须通过预签名 PUT 上传", "对象路径固定使用 miniapps/{app_id}/ 前缀", "image 原语使用 props.src 字段并只保存 CDN URL", "禁止第三方示例图片 URL"},
+		"state_rules":      []string{"AI 默认只写 draft", "page.create 不覆盖已有 page_id", "patch 和 publish 必须绑定人工实际读取/审查的 expected_revision", "校验通过后再 preview/screenshot", "publish 必须具备 release 且 confirmed=true", "不允许下发任意脚本"},
+		"quality_gate":     []string{"validate.is_valid 必须为 true", "逐项处理 screenshot.issues 中 error", "检查 normal/loading/empty/error/offline/expired/unauthenticated 状态", "检查长标题、缺图、空数组和未知块 fallback", "确认动作所需 payload、登录态、成功链和失败链", "navigate 目标页面必须已发布且未隐藏", "request_payment 必须带 SKU", "发布前重新 page.get 并由人工确认相同 revision"},
 		"examples": map[string]interface{}{
-			"page":      map[string]interface{}{"app_id": "wxexample", "page_id": "home", "protocol_version": "1.1", "schema_version": 3, "blocks": []map[string]interface{}{{"id": "hero", "type": "text", "props": map[string]interface{}{"text": "标题"}}}},
+			"page": map[string]interface{}{
+				"app_id":           "wxexample",
+				"page_id":          "home",
+				"protocol_version": "2.0",
+				"schema_version":   3,
+				"blocks": []map[string]interface{}{
+					{
+						"id":   "hero_card",
+						"type": "view",
+						"tw":   "flex flex-col gap-[12rpx] p-[24rpx] bg-white rounded-[24rpx]",
+						"children": []map[string]interface{}{
+							{"id": "hero_title", "type": "text", "tw": "text-[32rpx] font-bold text-[#1d1d1f]", "props": map[string]interface{}{"content": "{{$data.title | default:欢迎使用 SDUI 2.0}}"}},
+						},
+					},
+				},
+			},
 			"action":    map[string]interface{}{"type": "copy_text", "payload": map[string]interface{}{"text": "复制内容"}},
-			"condition": map[string]interface{}{"and": []interface{}{map[string]interface{}{"eq": []interface{}{map[string]interface{}{"path": "$state.logged_in"}, true}}}},
+			"condition": map[string]interface{}{"and": []interface{}{map[string]interface{}{"path": "$state.logged_in", "eq": true}}},
 		},
 	}
 }
@@ -2260,4 +2273,35 @@ func sanitizeMCPArgs(args map[string]interface{}) map[string]interface{} {
 		}
 	}
 	return sanitized
+}
+
+// draftToDynamicPage 将页面草稿完整转换为动态页面实体，确保 DataSources 等字段在全链路不丢失。
+func draftToDynamicPage(draft *models.DynamicPageDraft) *models.DynamicPage {
+	if draft == nil {
+		return nil
+	}
+	return &models.DynamicPage{
+		ID:           draft.ID,
+		AppID:        draft.AppID,
+		PageID:       draft.PageID,
+		Revision:     draft.Revision,
+		Status:       draft.Status,
+		Hidden:       draft.Hidden,
+		Title:        draft.Title,
+		BusinessType: draft.BusinessType,
+		Intent:       draft.Intent,
+		Theme:        draft.Theme,
+		AccentColor:  draft.AccentColor,
+		RequireAuth:  draft.RequireAuth,
+		ShareConfig:  draft.ShareConfig,
+		LayoutConfig: draft.LayoutConfig,
+		DataSources:  draft.DataSources,
+		Blocks:       draft.Blocks,
+		Keyword:      draft.Keyword,
+		Source:       draft.Source,
+		CampaignID:   draft.CampaignID,
+		ExpiresAt:    draft.ExpiresAt,
+		CreatedAt:    draft.CreatedAt,
+		UpdatedAt:    draft.UpdatedAt,
+	}
 }

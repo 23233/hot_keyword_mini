@@ -7,13 +7,12 @@ import (
 	"testing"
 )
 
-// TestCapabilityRegistryCoverage 验证通用能力注册表覆盖两个小程序所需能力包。
+// TestCapabilityRegistryCoverage 验证纯 SDUI 2.0 通用能力注册表覆盖全部核心能力包。
 func TestCapabilityRegistryCoverage(t *testing.T) {
 	required := map[string]bool{
-		"payment": false, "media_upload": false, "location": false, "wechat_customer_service": false,
-		"internal_chat": false, "realtime_chat": false, "orders": false, "logistics": false,
-		"after_sale": false, "service_orders": false, "webview": false, "membership": false,
-		"ads": false, "wallet": false,
+		"video": false, "clipboard": false, "payment": false, "media_upload": false,
+		"location": false, "wechat_customer_service": false, "webview": false,
+		"subscribe_message": false, "upstream": false, "charts": false, "audio": false, "bind_phone": false,
 	}
 	for _, definition := range ListCapabilityDefinitions() {
 		if _, ok := required[definition.Key]; ok {
@@ -30,13 +29,13 @@ func TestCapabilityRegistryCoverage(t *testing.T) {
 	}
 }
 
-// TestRequiredCapabilitiesForBlocks 验证嵌套 Block 和动作链提取统一能力键。
+// TestRequiredCapabilitiesForBlocks 验证 SDUI 2.0 嵌套 Children 和动作链提取统一能力键。
 func TestRequiredCapabilitiesForBlocks(t *testing.T) {
 	blocks := []models.BlockItem{{
-		ID: "root", Type: "container", Props: map[string]interface{}{"children": []models.BlockItem{
-			{ID: "product", Type: "product_card", Action: &models.BlockAction{Type: "request_payment"}},
-			{ID: "web", Type: "action_button", Action: &models.BlockAction{Type: "open_webview"}},
-		}},
+		ID: "root", Type: "view", Children: []models.BlockItem{
+			{ID: "product", Type: "button", Action: &models.BlockAction{Type: "request_payment"}},
+			{ID: "web", Type: "button", Action: &models.BlockAction{Type: "open_webview"}},
+		},
 	}}
 	got := strings.Join(RequiredCapabilitiesForBlocks(blocks), ",")
 	for _, expected := range []string{"payment", "webview"} {
@@ -46,14 +45,14 @@ func TestRequiredCapabilitiesForBlocks(t *testing.T) {
 	}
 }
 
-// TestClientAndTenantCapabilitiesAreSeparated 验证客户端原生能力与租户能力键不会混用。
-func TestClientAndTenantCapabilitiesAreSeparated(t *testing.T) {
-	blocks := []models.BlockItem{{ID: "pay", Type: "action_button", Action: &models.BlockAction{Type: "request_payment"}}}
+// TestClientAndTenantCapabilitiesAreUnified 验证 extractRequiredCapabilities 与 RequiredCapabilitiesForBlocks 口径一致。
+func TestClientAndTenantCapabilitiesAreUnified(t *testing.T) {
+	blocks := []models.BlockItem{{ID: "pay", Type: "button", Action: &models.BlockAction{Type: "request_payment"}}}
 	if got := strings.Join(RequiredCapabilitiesForBlocks(blocks), ","); got != "payment" {
 		t.Fatalf("租户能力应使用 payment，实际为 %q", got)
 	}
-	if got := strings.Join(extractRequiredCapabilities(blocks), ","); got != "request_payment" {
-		t.Fatalf("客户端能力应使用 request_payment，实际为 %q", got)
+	if got := strings.Join(extractRequiredCapabilities(blocks), ","); got != "payment" {
+		t.Fatalf("extractRequiredCapabilities 应与 RequiredCapabilitiesForBlocks 统一返回 payment，实际为 %q", got)
 	}
 }
 
@@ -85,7 +84,7 @@ func TestDisabledCapabilityCannotPublish(t *testing.T) {
 // TestBuildCapabilityMatrix 验证本地租户矩阵包含全部公共能力且状态合法。
 func TestBuildCapabilityMatrix(t *testing.T) {
 	raw, err := BuildCapabilityMatrix(map[string]string{"clipboard": "enabled", "webview": "configured"})
-	if err != nil || !strings.Contains(raw, `"clipboard"`) || !strings.Contains(raw, `"wallet"`) {
+	if err != nil || !strings.Contains(raw, `"clipboard"`) || !strings.Contains(raw, `"audio"`) {
 		t.Fatalf("构造完整能力矩阵失败: %s err=%v", raw, err)
 	}
 }

@@ -42,6 +42,9 @@ func CheckProductionReadiness(appID string, cfg *config.Config) (ProductionReadi
 		}
 	}
 	require("app_secret", app.AppSecret)
+	if strings.TrimSpace(app.AppSecret) != "" && strings.Contains(strings.ToLower(app.AppSecret), "placeholder") {
+		report.Invalid = append(report.Invalid, "app_secret")
+	}
 	if cfg == nil {
 		report.Missing = append(report.Missing, "public_base_url")
 	} else if _, err := cfg.PaymentNotifyURL(app.AppID); err != nil {
@@ -83,6 +86,29 @@ func CheckProductionReadiness(appID string, cfg *config.Config) (ProductionReadi
 	if capabilityEnabled(matrix, "ads") {
 		require("ad_unit_ids", app.AdUnitIDs)
 	}
+	if capabilityEnabled(matrix, "upstream") {
+		upstreams, upErr := loadTenantUpstreams(app.AppID)
+		if upErr != nil {
+			report.Invalid = append(report.Invalid, "api_upstreams")
+		} else {
+			enabledCount := 0
+			hasPlaceholder := false
+			for _, cfgItem := range upstreams {
+				if !cfgItem.Enabled {
+					continue
+				}
+				enabledCount++
+				if isPlaceholderUpstreamURL(cfgItem.BaseURL) {
+					hasPlaceholder = true
+				}
+			}
+			if enabledCount == 0 {
+				report.Missing = append(report.Missing, "api_upstreams")
+			} else if hasPlaceholder {
+				report.Invalid = append(report.Invalid, "api_upstreams")
+			}
+		}
+	}
 	sort.Strings(report.Missing)
 	sort.Strings(report.Invalid)
 	report.Ready = len(report.Missing) == 0 && len(report.Invalid) == 0
@@ -96,6 +122,26 @@ func capabilityEnabled(matrix map[string]models.CapabilityMatrixEntry, key strin
 func validHTTPSRoot(value string) bool {
 	parsed, err := url.Parse(strings.TrimSpace(value))
 	return err == nil && parsed.Scheme == "https" && parsed.Host != "" && parsed.RawQuery == "" && parsed.Fragment == ""
+}
+
+// isPlaceholderUpstreamURL 判断上游基础地址是否为空或占位域名（如 example.com）。
+func isPlaceholderUpstreamURL(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return true
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Host == "" {
+		return true
+	}
+	host := strings.ToLower(strings.TrimSpace(parsed.Hostname()))
+	if host == "" {
+		return true
+	}
+	return host == "example.com" || strings.HasSuffix(host, ".example.com") ||
+		host == "example.org" || strings.HasSuffix(host, ".example.org") ||
+		host == "example.net" || strings.HasSuffix(host, ".example.net") ||
+		strings.Contains(host, "placeholder")
 }
 
 func validRSAPrivateKey(value string) bool {

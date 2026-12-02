@@ -11,11 +11,62 @@ import (
 	"hot_keyword/db"
 	"hot_keyword/models"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 )
 
 const webViewTicketTTL = 2 * time.Minute
+
+var webViewQueryKeyPattern = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_-]{0,31}$`)
+
+// webViewForbiddenQuerySubstrings 禁止透传到 WebView URL 的敏感参数关键字。
+var webViewForbiddenQuerySubstrings = []string{
+	"token", "secret", "authorization", "cookie", "password", "passwd", "pwd",
+	"session", "ticket", "credential", "apikey", "api_key", "private", "signature",
+}
+
+// IsSafeWebViewQueryKey 校验 WebView 透传查询参数键名是否合法且非敏感。
+func IsSafeWebViewQueryKey(key string) bool {
+	trimmed := strings.TrimSpace(key)
+	if !webViewQueryKeyPattern.MatchString(trimmed) {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+	if lower == "url_key" || lower == "app_id" || lower == "url" || lower == "sign" || lower == "key" {
+		return false
+	}
+	for _, forbidden := range webViewForbiddenQuerySubstrings {
+		if strings.Contains(lower, forbidden) {
+			return false
+		}
+	}
+	return true
+}
+
+// AppendSafeWebViewQuery 在已登记的 WebView 基础地址上安全附加经白名单过滤的非敏感透传参数。
+func AppendSafeWebViewQuery(baseURL string, params map[string]string) (string, error) {
+	parsed, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return "", errors.New("WebView 地址必须是有效的 HTTP(S) 地址")
+	}
+	if len(params) == 0 {
+		return parsed.String(), nil
+	}
+	q := parsed.Query()
+	for rawKey, rawVal := range params {
+		if !IsSafeWebViewQueryKey(rawKey) {
+			continue
+		}
+		val := strings.TrimSpace(rawVal)
+		if val == "" || len(val) > 256 || strings.ContainsAny(val, "\r\n\x00") {
+			continue
+		}
+		q.Set(strings.TrimSpace(rawKey), val)
+	}
+	parsed.RawQuery = q.Encode()
+	return parsed.String(), nil
+}
 
 // WebViewTicketService 为登录用户创建和消费一次性 WebView 票据。
 type WebViewTicketService struct{}

@@ -1,0 +1,403 @@
+/* minifront/src/subgames/beatEcho/index.scss */
+.game-page {
+  min-height: 100vh;
+  padding: 20px 20px 54px;
+  background: #f5f5f7;
+  box-sizing: border-box;
+  color: #111111;
+}
+
+.game-header {
+  padding: 6px 8px 20px;
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+}
+
+.title-group,
+.best-score,
+.challenge-copy,
+.round-main,
+.score-main {
+  display: flex;
+  flex-direction: column;
+}
+
+.title-group {
+  gap: 3px;
+}
+
+.game-eyebrow {
+  color: #ff2d55;
+  font-size: 21px;
+  font-weight: 700;
+}
+
+.game-title {
+  color: #111111;
+  font-size: 40px;
+  font-weight: 800;
+}
+
+.best-score {
+  min-width: 100px;
+  align-items: flex-end;
+  gap: 2px;
+}
+
+.stat-label,
+.round-label {
+  color: #8e8e93;
+  font-size: 20px;
+}
+
+.stat-value {
+  color: #111111;
+  font-size: 32px;
+  font-weight: 800;
+}
+
+.challenge-banner {
+  min-height: 92px;
+  margin-bottom: 16px;
+  padding: 17px 20px;
+  border-left: 6px solid #ff2d55;
+  border-radius: 6px;
+  background: #ffffff;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.challenge-copy {
+  gap: 3px;
+}
+
+.challenge-label {
+  color: #8e8e93;
+  font-size: 19px;
+}
+
+.challenge-title {
+  color: #111111;
+  font-size: 26px;
+  font-weight: 700;
+}
+
+.challenge-state {
+  color: #ff2d55;
+  font-size: 21px;
+  font-weight: 700;
+}
+
+.challenge-state.beaten {
+  color: #168a58;
+}
+
+.difficulty-section {
+  margin-bottom: 16px;
+}
+
+.section-label {
+  display: block;
+  margin: 0 4px 10px;
+  color: #6e6e73;
+  font-size: 21px;
+  font-weight: 600;
+}
+
+.difficulty-picker {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+}
+
+.difficulty-option {
+  position: relative;
+  height: 92px;
+  padding: 14px 15px;
+  border: 2px solid transparent;
+  border-radius: 7px;
+  background: #ffffff;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+}
+
+.difficulty-option.selected {
+  border-color: #111111;
+  background: #111111;
+}
+
+.difficulty-name {
+  color: #111111;
+  font-size: 24px;
+  font-weight: 700;
+}
+
+.difficulty-hint {
+  color: #8e8e93;
+  font-size: 18px;
+}
+
+.difficulty-option.selected .difficulty-name {
+  color: #ffffff;
+}
+
+.difficulty-option.selected .difficulty-hint {
+  color: rgba(255, 255, 255, 0.6);
+}
+
+.difficulty-multiplier {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  color: #ff2d55;
+  font-size: 18px;
+  font-weight: 800;
+}
+
+.game-stage {
+  height: 264px;
+  padding: 24px 26px;
+  border-radius: 8px;
+  background: #111111;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  box-shadow: 0 14px 30px rgba(17, 17, 17, 0.16);
+}
+
+.round-display {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+}
+
+.round-main,
+.score-main {
+  gap: 3px;
+}
+
+.round-value {
+  color: #ffffff;
+  font-size: 46px;
+  font-weight: 800;
+  line-height: 1;
+}
+
+.stage-meta {
+  display: flex;
+  align-items: center;
+  gap: 22px;
+}
+
+.streak-label {
+  padding: 7px 11px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.1);
+  color: rgba(255, 255, 255, 0.68);
+  font-size: 19px;
+}
+
+.score-main {
+  align-items: flex-end;
+}
+
+.score-value {
+  color: #ff375f;
+  font-size: 34px;
+  font-weight: 800;
+  line-height: 1;
+}
+
+.beat-indicator {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+}
+
+.beat-line {
+  width: 68px;
+  height: 4px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.2);
+}
+
+.beat-core {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: #ff375f;
+  box-shadow: 0 0 0 11px rgba(255, 55, 95, 0.14);
+  transition: transform 120ms ease;
+}
+
+.beat-indicator.listening .beat-core {
+  transform: scale(1.2);
+}
+
+.message-row {
+  min-height: 34px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+}
+
+.game-message {
+  color: rgba(255, 255, 255, 0.72);
+  font-size: 24px;
+}
+
+.input-progress {
+  color: #ffffff;
+  font-size: 21px;
+  font-weight: 700;
+}
+
+.pad-grid {
+  margin-top: 14px;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.game-pad {
+  height: 142px;
+  padding: 16px;
+  border-radius: 7px;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  transition: transform 120ms ease, opacity 120ms ease;
+}
+
+.game-pad.locked {
+  opacity: 0.76;
+}
+
+.game-pad.active {
+  transform: scale(0.96);
+  opacity: 1;
+  box-shadow: inset 0 0 0 5px rgba(255, 255, 255, 0.74);
+}
+
+.pad-0 {
+  background: #ff5a5f;
+}
+
+.pad-1 {
+  background: #20a66a;
+}
+
+.pad-2 {
+  background: #f2c84b;
+}
+
+.pad-3 {
+  background: #4f78e8;
+}
+
+.pad-topline {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.pad-light {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.42);
+}
+
+.game-pad.active .pad-light {
+  background: #ffffff;
+  box-shadow: 0 0 0 9px rgba(255, 255, 255, 0.2);
+}
+
+.pad-number {
+  color: rgba(255, 255, 255, 0.52);
+  font-size: 18px;
+  font-weight: 700;
+}
+
+.pad-label {
+  color: #ffffff;
+  font-size: 26px;
+  font-weight: 800;
+}
+
+.pad-2 .pad-label,
+.pad-2 .pad-number {
+  color: #3b3310;
+}
+
+.start-button,
+.restart-button,
+.invite-button {
+  height: 82px;
+  line-height: 82px;
+  margin: 18px 0 0;
+  border-radius: 7px;
+  font-size: 27px;
+  font-weight: 800;
+}
+
+.start-button {
+  background: #111111;
+  color: #ffffff;
+}
+
+.start-button::after,
+.restart-button::after,
+.invite-button::after {
+  border: none;
+}
+
+.result-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.restart-button {
+  background: #ffffff;
+  color: #111111;
+}
+
+.invite-button {
+  background: #111111;
+  color: #ffffff;
+}
+
+.playing-status {
+  height: 82px;
+  margin-top: 18px;
+  border-radius: 7px;
+  background: #ffffff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  color: #55555b;
+  font-size: 24px;
+}
+
+.status-dot {
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: #ff375f;
+}
+
+.status-dot.pulse {
+  box-shadow: 0 0 0 8px rgba(255, 55, 95, 0.12);
+}

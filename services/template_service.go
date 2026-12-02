@@ -227,6 +227,7 @@ func validateTemplateProtocol(template *SDUITemplate) error {
 		Intent:       template.Intent,
 		Theme:        template.DefaultTheme,
 		AccentColor:  template.DefaultAccentColor,
+		DataSources:  template.DataSources,
 		Blocks:       string(blocks),
 	}
 	if report := ValidateDynamicPage(page); !report.IsValid {
@@ -256,6 +257,7 @@ func templateFromRecord(record *models.DynamicPageTemplate) (*SDUITemplate, erro
 		DefaultTheme:       record.Theme,
 		DefaultAccentColor: record.AccentColor,
 		DefaultBlocks:      []models.BlockItem{},
+		DataSources:        record.DataSources,
 	}
 	if strings.TrimSpace(record.Blocks) != "" {
 		if err := json.Unmarshal([]byte(record.Blocks), &template.DefaultBlocks); err != nil {
@@ -288,6 +290,8 @@ func templateToRecord(template *SDUITemplate, operator string) models.DynamicPag
 		AccentColor:  template.DefaultAccentColor,
 		Blocks:       string(blocks),
 		ShareConfig:  string(share),
+		LayoutConfig: "{}",
+		DataSources:  template.DataSources,
 		UpdatedBy:    operator,
 		CreatedAt:    now,
 		UpdatedAt:    now,

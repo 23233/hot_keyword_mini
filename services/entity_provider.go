@@ -10,10 +10,24 @@ type PageEntityAssembler func(appID, keyword string, query map[string]string, en
 type PageEnvelopeEnricher func(envelope *models.PageResponseEnvelope, appID string, authenticated bool, userID int64) error
 
 var (
-	pageEntityAssemblers  = map[string]PageEntityAssembler{}
-	pageEnvelopeEnrichers = map[string]PageEnvelopeEnricher{}
-	pageShareModeDefaults = map[string]string{}
+	pageEntityAssemblers      = map[string]PageEntityAssembler{}
+	pageEnvelopeEnrichers     = map[string]PageEnvelopeEnricher{}
+	pageShareModeDefaults     = map[string]string{}
+	personalizedBusinessTypes = map[string]bool{}
 )
+
+// RegisterPersonalizedBusinessType 注册包含用户个性化数据的业务类型；路由层据此自动切换为私有缓存，不硬编码业务类型。
+func RegisterPersonalizedBusinessType(businessType string) {
+	if businessType == "" {
+		return
+	}
+	personalizedBusinessTypes[businessType] = true
+}
+
+// IsPersonalizedBusinessType 判断指定业务类型是否包含用户个性化数据。
+func IsPersonalizedBusinessType(businessType string) bool {
+	return personalizedBusinessTypes[businessType]
+}
 
 // RegisterPageEntityAssembler 注册业务领域实体装配器；内核只按 business_type 调度。
 func RegisterPageEntityAssembler(businessType string, assembler PageEntityAssembler) {

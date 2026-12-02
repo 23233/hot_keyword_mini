@@ -14,9 +14,7 @@ import (
 
 // 数据库驱动类型取值
 const (
-	// DBDriverMySQL MySQL 数据库驱动
-	DBDriverMySQL = "mysql"
-	// DBDriverPostgres PostgreSQL 数据库驱动
+	// DBDriverPostgres PostgreSQL 数据库驱动（系统已全面收口至 PostgreSQL）
 	DBDriverPostgres = "pg"
 )
 
@@ -32,7 +30,7 @@ type Config struct {
 	DBPassword string `yaml:"db_password" mapstructure:"db_password"`
 	// 数据库名称
 	DBName string `yaml:"db_name" mapstructure:"db_name"`
-	// 数据库驱动类型 (mysql / pg，默认 mysql，支持 DB_DRIVER 环境变量覆盖)
+	// 数据库驱动类型 (仅支持 pg，默认 pg，支持 DB_DRIVER 环境变量覆盖)
 	DBDriver string `yaml:"db_driver" mapstructure:"db_driver"`
 
 	// Redis 主机地址
@@ -220,13 +218,16 @@ func LoadConfig() error {
 	if envDBDriver := os.Getenv("DB_DRIVER"); envDBDriver != "" {
 		Cfg.DBDriver = envDBDriver
 	}
-	// 数据库驱动归一化：默认 mysql，仅允许 mysql / pg 两种取值
+	// 数据库驱动归一化：默认且仅允许 pg，已全面迁移至 PostgreSQL
 	Cfg.DBDriver = strings.ToLower(strings.TrimSpace(Cfg.DBDriver))
 	if Cfg.DBDriver == "" {
-		Cfg.DBDriver = DBDriverMySQL
+		Cfg.DBDriver = DBDriverPostgres
 	}
-	if Cfg.DBDriver != DBDriverMySQL && Cfg.DBDriver != DBDriverPostgres {
-		return fmt.Errorf("数据库驱动 db_driver 仅支持 %s 或 %s，当前值: %s", DBDriverMySQL, DBDriverPostgres, Cfg.DBDriver)
+	if Cfg.DBDriver == "mysql" {
+		return errors.New("系统已全面迁移至 PostgreSQL，不再支持 mysql 驱动，请将 db_driver / DB_DRIVER 配置为 pg 并配置 PostgreSQL 连接参数")
+	}
+	if Cfg.DBDriver != DBDriverPostgres {
+		return fmt.Errorf("数据库驱动 db_driver 仅支持 %s（PostgreSQL），当前值: %s", DBDriverPostgres, Cfg.DBDriver)
 	}
 	if envPublicBaseURL := os.Getenv("PUBLIC_BASE_URL"); envPublicBaseURL != "" {
 		Cfg.PublicBaseURL = envPublicBaseURL

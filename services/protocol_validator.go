@@ -9,7 +9,7 @@ import (
 	"hot_keyword/models"
 	"math"
 	"net/url"
-	"os"
+	"path"
 	"regexp"
 	"strings"
 )
@@ -47,7 +47,7 @@ func validateDynamicPageForRelease(page *models.DynamicPage, checkNavigationTarg
 		report.Errors = append(report.Errors, "页面能力依赖解析失败: "+err.Error())
 		return report
 	}
-	capabilityReport, err := ValidatePageCapabilities(page.AppID, blocks)
+	capabilityReport, err := ValidatePageCapabilities(page.AppID, blocks, page.DataSources)
 	if err != nil {
 		report.IsValid = false
 		report.Errors = append(report.Errors, err.Error())
@@ -62,11 +62,44 @@ func validateDynamicPageForRelease(page *models.DynamicPage, checkNavigationTarg
 		report.IsValid = false
 		report.Errors = append(report.Errors, err.Error())
 	}
+	if err := validateDataSourcesForRelease(page); err != nil {
+		report.IsValid = false
+		report.Errors = append(report.Errors, err.Error())
+	}
 	if err := validateActionTargetsForRelease(page, blocks, checkNavigationTargets); err != nil {
 		report.IsValid = false
 		report.Errors = append(report.Errors, err.Error())
 	}
 	return report
+}
+
+// validateDataSourcesForRelease 发布门禁：校验页面声明的所有 data_sources 是否命中租户已配置的上游白名单。
+func validateDataSourcesForRelease(page *models.DynamicPage) error {
+	if page == nil || db.DB == nil {
+		return nil
+	}
+	raw := strings.TrimSpace(page.DataSources)
+	if raw == "" || raw == "[]" {
+		return nil
+	}
+	var dataSources []models.PageDataSource
+	if err := json.Unmarshal([]byte(raw), &dataSources); err != nil {
+		return fmt.Errorf("data_sources 解析失败: %w", err)
+	}
+	var problems []string
+	for idx, ds := range dataSources {
+		method := strings.ToUpper(strings.TrimSpace(ds.Method))
+		if method == "" {
+			method = "GET"
+		}
+		if err := ValidateUpstreamTarget(page.AppID, ds.Upstream, method, ds.Path); err != nil {
+			problems = append(problems, fmt.Sprintf("data_sources[%d](key:%s) 上游校验失败: %v", idx, ds.Key, err))
+		}
+	}
+	if len(problems) > 0 {
+		return errors.New(strings.Join(problems, "; "))
+	}
+	return nil
 }
 
 // validateWebViewKeysForRelease 校验发布页面引用的 WebView 入口属于当前租户且处于启用状态。
@@ -88,8 +121,25 @@ func validateWebViewKeysForRelease(appID string, blocks []models.BlockItem) erro
 		loaded = true
 		return nil
 	}
-	var walkAction func(*models.BlockAction) error
-	walkAction = func(action *models.BlockAction) error {
+	if err := WalkBlocks(blocks, func(block *models.BlockItem) error {
+		if block == nil || block.Type != "webview" {
+			return nil
+		}
+		urlKey, _ := block.Props["url_key"].(string)
+		if strings.TrimSpace(urlKey) == "" {
+			return fmt.Errorf("webview 原语 %q 缺少 props.url_key", block.ID)
+		}
+		if err := loadEntries(); err != nil {
+			return err
+		}
+		if _, err := findWebViewEntry(entries, urlKey); err != nil {
+			return fmt.Errorf("webview 原语 url_key %q 不可用: %w", urlKey, err)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	return WalkActions(blocks, func(action *models.BlockAction) error {
 		if action == nil {
 			return nil
 		}
@@ -105,66 +155,16 @@ func validateWebViewKeysForRelease(appID string, blocks []models.BlockItem) erro
 				}
 			}
 		}
-		for index := range action.OnSuccess {
-			if err := walkAction(&action.OnSuccess[index]); err != nil {
-				return err
-			}
-		}
-		for index := range action.OnError {
-			if err := walkAction(&action.OnError[index]); err != nil {
-				return err
-			}
-		}
 		return nil
-	}
-	var walkBlock func(models.BlockItem) error
-	walkBlock = func(block models.BlockItem) error {
-		if err := walkAction(block.Action); err != nil {
-			return err
-		}
-		for _, actions := range block.Events {
-			for index := range actions {
-				if err := walkAction(&actions[index]); err != nil {
-					return err
-				}
-			}
-		}
-		for _, state := range []*models.BlockItem{block.Loading, block.Empty, block.Error, block.Fallback} {
-			if state != nil {
-				if err := walkBlock(*state); err != nil {
-					return err
-				}
-			}
-		}
-		if block.Props != nil {
-			for _, key := range []string{"children", "blocks", "items"} {
-				if raw, ok := block.Props[key]; ok {
-					encoded, _ := json.Marshal(raw)
-					var nested []models.BlockItem
-					if json.Unmarshal(encoded, &nested) == nil {
-						for _, child := range nested {
-							if err := walkBlock(child); err != nil {
-								return err
-							}
-						}
-					}
-				}
-			}
-		}
-		return nil
-	}
-	for _, block := range blocks {
-		if err := walkBlock(block); err != nil {
-			return err
-		}
-	}
-	return nil
+	})
 }
 
 // 发布门禁使用的同源相对路径白名单，必须与 minifront/src/utils/action.ts 保持一致。
 var releaseAllowedRelativePrefixes = []string{
 	"/api/v1/page/",
 	"/api/v1/action/execute",
+	"/api/v1/data/query",
+	"/api/v1/auth/bind-phone",
 	"/api/v1/drama/",
 	"/api/v1/share/card",
 	"/api/v1/articles",
@@ -193,9 +193,35 @@ func validateActionTargetsForRelease(page *models.DynamicPage, blocks []models.B
 		return nil
 	}
 	var problems []string
-	var walkAction func(*models.BlockAction, string)
-	walkAction = func(action *models.BlockAction, path string) {
+	checkNavPageID := func(pageID, path string) {
+		pageID = strings.TrimSpace(pageID)
+		if pageID == "" {
+			problems = append(problems, fmt.Sprintf("%s 缺少目标 page_id", path))
+			return
+		}
+		if strings.Contains(pageID, "$") || strings.Contains(pageID, "{{") {
+			problems = append(problems, fmt.Sprintf("%s 的导航目标必须是字面量 page_id", path))
+			return
+		}
+		// 系统初始化页面族允许互链尚未发布的页面；对外发布必须校验目标状态。
+		if !checkNavigationTargets || db.DB == nil || pageID == page.PageID {
+			return
+		}
+		var target models.DynamicPage
+		if err := db.DB.Where("app_id = ? AND page_id = ?", page.AppID, pageID).First(&target).Error; err != nil {
+			problems = append(problems, fmt.Sprintf("%s 的导航目标页面 %q 不存在", path, pageID))
+		} else if target.Status != "published" || target.Hidden {
+			problems = append(problems, fmt.Sprintf("%s 的导航目标页面 %q 未发布或已隐藏", path, pageID))
+		}
+	}
+
+	var walkAction func(*models.BlockAction, string, int)
+	walkAction = func(action *models.BlockAction, path string, depth int) {
 		if action == nil {
+			return
+		}
+		if depth > maxActionChainDepth {
+			problems = append(problems, fmt.Sprintf("%s 动作级联链嵌套超过上限 %d", path, maxActionChainDepth))
 			return
 		}
 		payload := action.Payload
@@ -203,134 +229,164 @@ func validateActionTargetsForRelease(page *models.DynamicPage, blocks []models.B
 			payload = map[string]interface{}{}
 		}
 		switch action.Type {
-		case "request_data", "request":
+		case "request":
 			endpoint, _ := payload["endpoint"].(string)
 			endpoint = strings.TrimSpace(endpoint)
+			if endpoint == "" {
+				endpoint = strings.TrimSpace(action.Endpoint)
+			}
 			rawURL, _ := payload["url"].(string)
 			rawURL = strings.TrimSpace(rawURL)
+			if rawURL == "" {
+				rawURL = strings.TrimSpace(action.Url)
+			}
 			if endpoint != "" {
 				if strings.Contains(endpoint, "$") || strings.Contains(endpoint, "{{") {
 					problems = append(problems, fmt.Sprintf("%s 的 endpoint 必须是字面量，禁止动态拼接", path))
 				} else if !IsRegisteredActionEndpoint(endpoint) {
 					problems = append(problems, fmt.Sprintf("%s 使用了未登记的受控端点 %q", path, endpoint))
+				} else if endpoint == "upstream.call" {
+					upstreamName, _ := payload["upstream"].(string)
+					upstreamMethod, _ := payload["method"].(string)
+					if strings.TrimSpace(upstreamMethod) == "" {
+						upstreamMethod = "GET"
+					}
+					upstreamPath, _ := payload["path"].(string)
+					if hasPathTraversal(upstreamPath) {
+						problems = append(problems, fmt.Sprintf("%s 的 upstream.call 路径包含非法穿越字符", path))
+					} else if db.DB != nil {
+						if err := ValidateUpstreamTarget(page.AppID, upstreamName, upstreamMethod, upstreamPath); err != nil {
+							problems = append(problems, fmt.Sprintf("%s 的 upstream.call 目标不合法: %v", path, err))
+						}
+					}
 				}
 			} else if rawURL != "" {
 				if strings.Contains(rawURL, "$") || strings.Contains(rawURL, "{{") {
 					problems = append(problems, fmt.Sprintf("%s 的同源 url 必须是字面量，禁止动态拼接", path))
 				} else if !isAllowedReleaseRelativeURL(rawURL) {
 					problems = append(problems, fmt.Sprintf("%s 的同源 url %q 不在发布白名单内", path, rawURL))
+				} else if rawURL == "/api/v1/data/query" {
+					upstreamName, _ := payload["upstream"].(string)
+					upstreamMethod, _ := payload["method"].(string)
+					if strings.TrimSpace(upstreamMethod) == "" {
+						upstreamMethod = "GET"
+					}
+					upstreamPath, _ := payload["path"].(string)
+					if hasPathTraversal(upstreamPath) {
+						problems = append(problems, fmt.Sprintf("%s 的 /api/v1/data/query 路径包含非法穿越字符", path))
+					} else if db.DB != nil {
+						if err := ValidateUpstreamTarget(page.AppID, upstreamName, upstreamMethod, upstreamPath); err != nil {
+							problems = append(problems, fmt.Sprintf("%s 的 /api/v1/data/query 目标不合法: %v", path, err))
+						}
+					}
 				}
 			} else {
 				problems = append(problems, fmt.Sprintf("%s 必须声明受控 endpoint 或同源相对 url", path))
 			}
-		case "navigate_page":
+		case "navigate", "redirect", "relaunch":
+			if routeMap, ok := payload["route_map"].(map[string]interface{}); ok && len(routeMap) > 0 {
+				for routeKey, targetRaw := range routeMap {
+					if targetPageID, ok := targetRaw.(string); ok {
+						checkNavPageID(targetPageID, fmt.Sprintf("%s.route_map.%s", path, routeKey))
+					}
+				}
+			}
 			pageID, _ := payload["page_id"].(string)
 			if strings.TrimSpace(pageID) == "" {
 				pageID, _ = payload["id"].(string)
 			}
-			pageID = strings.TrimSpace(pageID)
-			if pageID == "" {
-				problems = append(problems, fmt.Sprintf("%s 缺少目标 page_id", path))
-				break
-			}
-			if strings.Contains(pageID, "$") || strings.Contains(pageID, "{{") {
-				problems = append(problems, fmt.Sprintf("%s 的导航目标必须是字面量 page_id", path))
-				break
-			}
-			// 系统初始化页面族允许互链尚未发布的页面；对外发布必须校验目标状态。
-			if !checkNavigationTargets || db.DB == nil || pageID == page.PageID {
-				break
-			}
-			var target models.DynamicPage
-			if err := db.DB.Where("app_id = ? AND page_id = ?", page.AppID, pageID).First(&target).Error; err != nil {
-				problems = append(problems, fmt.Sprintf("%s 的导航目标页面 %q 不存在", path, pageID))
-			} else if target.Status != "published" || target.Hidden {
-				problems = append(problems, fmt.Sprintf("%s 的导航目标页面 %q 未发布或已隐藏", path, pageID))
+			if strings.TrimSpace(pageID) != "" || payload["route_map"] == nil {
+				checkNavPageID(pageID, path)
 			}
 		case "request_payment":
 			if !isValidRequestPaymentPayload(payload) {
 				problems = append(problems, fmt.Sprintf("%s 的支付动作缺少 SKU 或购物车明细", path))
 			}
-		case "create_order":
-			sku, _ := payload["sku"].(string)
-			if strings.TrimSpace(sku) == "" {
-				problems = append(problems, fmt.Sprintf("%s 的订单动作缺少 SKU", path))
-			}
-		case "add_to_cart", "update_cart_quantity", "remove_from_cart":
-			sku, _ := payload["sku"].(string)
-			if strings.TrimSpace(sku) == "" {
-				sku, _ = payload["product_sku"].(string)
-			}
-			if strings.TrimSpace(sku) == "" {
-				problems = append(problems, fmt.Sprintf("%s 的购物车动作缺少 SKU", path))
-			}
+		}
+		if action.FallbackAction != nil {
+			walkAction(action.FallbackAction, path+".fallback_action", depth+1)
 		}
 		for index := range action.OnSuccess {
-			walkAction(&action.OnSuccess[index], fmt.Sprintf("%s.on_success[%d]", path, index))
+			walkAction(&action.OnSuccess[index], fmt.Sprintf("%s.on_success[%d]", path, index), depth+1)
 		}
 		for index := range action.OnError {
-			walkAction(&action.OnError[index], fmt.Sprintf("%s.on_error[%d]", path, index))
+			walkAction(&action.OnError[index], fmt.Sprintf("%s.on_error[%d]", path, index), depth+1)
+		}
+		for index := range action.OnAccept {
+			walkAction(&action.OnAccept[index], fmt.Sprintf("%s.on_accept[%d]", path, index), depth+1)
+		}
+		for index := range action.OnReject {
+			walkAction(&action.OnReject[index], fmt.Sprintf("%s.on_reject[%d]", path, index), depth+1)
+		}
+		for index := range action.OnComplete {
+			walkAction(&action.OnComplete[index], fmt.Sprintf("%s.on_complete[%d]", path, index), depth+1)
 		}
 	}
 
-	var walkAny func(interface{}, string)
-	var walkBlock func(models.BlockItem, string)
-	walkBlock = func(block models.BlockItem, path string) {
-		walkAction(block.Action, path+".action")
+	var walkAny func(interface{}, string, int)
+	var walkBlock func(models.BlockItem, string, int)
+	walkBlock = func(block models.BlockItem, path string, depth int) {
+		if depth > maxNestedBlockDepth {
+			problems = append(problems, fmt.Sprintf("%s 积木嵌套层级超过上限 %d", path, maxNestedBlockDepth))
+			return
+		}
+		walkAction(block.Action, path+".action", 0)
 		for eventName, actions := range block.Events {
 			for index := range actions {
-				walkAction(&actions[index], fmt.Sprintf("%s.events.%s[%d]", path, eventName, index))
+				walkAction(&actions[index], fmt.Sprintf("%s.events.%s[%d]", path, eventName, index), 0)
+			}
+		}
+		for index := range block.Children {
+			walkBlock(block.Children[index], fmt.Sprintf("%s.children[%d]", path, index), depth+1)
+		}
+		for slotName, slotBlocks := range block.Slots {
+			for index := range slotBlocks {
+				walkBlock(slotBlocks[index], fmt.Sprintf("%s.slots.%s[%d]", path, slotName, index), depth+1)
 			}
 		}
 		for name, state := range map[string]*models.BlockItem{
 			"loading": block.Loading, "empty": block.Empty, "error": block.Error, "fallback": block.Fallback,
+			"template": block.Template, "empty_node": block.EmptyNode,
 		} {
 			if state != nil {
-				walkBlock(*state, path+"."+name)
+				walkBlock(*state, path+"."+name, depth+1)
 			}
 		}
 		if block.Props != nil {
-			walkAny(block.Props, path+".props")
+			walkAny(block.Props, path+".props", 0)
 		}
 	}
-	walkAny = func(value interface{}, path string) {
+	walkAny = func(value interface{}, path string, depth int) {
+		if depth > maxRawJSONDepth {
+			problems = append(problems, fmt.Sprintf("%s 属性嵌套深度超过上限 %d", path, maxRawJSONDepth))
+			return
+		}
 		switch node := value.(type) {
 		case []interface{}:
 			for index, item := range node {
-				walkAny(item, fmt.Sprintf("%s[%d]", path, index))
+				walkAny(item, fmt.Sprintf("%s[%d]", path, index), depth+1)
 			}
 		case map[string]interface{}:
-			// props 中嵌入的动作（purchase_action / locked_action / change_action 等）也要纳入发布门禁。
+			// props 中嵌入的动作（action / confirm_action / change_action / on_success / on_fail 等）全部纳入发布门禁。
 			if actionType, ok := node["type"].(string); ok && actionType != "" {
-				if _, hasPayload := node["payload"]; hasPayload {
-					if _, hasID := node["id"]; !hasID {
+				if _, hasID := node["id"]; !hasID {
+					if _, hasPayload := node["payload"]; hasPayload || IsAllowedActionType(actionType) {
 						encoded, _ := json.Marshal(node)
 						var embedded models.BlockAction
-						if json.Unmarshal(encoded, &embedded) == nil {
-							walkAction(&embedded, path)
+						if json.Unmarshal(encoded, &embedded) == nil && embedded.Type != "" {
+							walkAction(&embedded, path, 0)
 							return
 						}
 					}
 				}
 			}
-			// 只有同时具备 id 与 type 的对象才视为嵌套 BlockItem，避免把表单 props.type 误判为积木。
-			if _, hasID := node["id"]; hasID {
-				if blockType, ok := node["type"].(string); ok && blockType != "" {
-					encoded, _ := json.Marshal(node)
-					var child models.BlockItem
-					if json.Unmarshal(encoded, &child) == nil {
-						walkBlock(child, path)
-						return
-					}
-				}
-			}
 			for key, item := range node {
-				walkAny(item, path+"."+key)
+				walkAny(item, path+"."+key, depth+1)
 			}
 		}
 	}
 	for index := range blocks {
-		walkBlock(blocks[index], fmt.Sprintf("blocks[%d]", index))
+		walkBlock(blocks[index], fmt.Sprintf("blocks[%d]", index), 0)
 	}
 	if len(problems) > 0 {
 		return errors.New(strings.Join(problems, "; "))
@@ -338,23 +394,39 @@ func validateActionTargetsForRelease(page *models.DynamicPage, blocks []models.B
 	return nil
 }
 
-// isAllowedReleaseRelativeURL 判断动作 URL 是否命中发布同源白名单。
+// isAllowedReleaseRelativeURL 判断动作 URL 是否命中发布同源白名单，并阻断路径穿越与编码绕过。
 func isAllowedReleaseRelativeURL(value string) bool {
 	value = strings.TrimSpace(value)
 	if !strings.HasPrefix(value, "/") || strings.HasPrefix(value, "//") {
 		return false
 	}
-	path := value
-	if index := strings.IndexAny(path, "?#"); index >= 0 {
-		path = path[:index]
+	rawPath := value
+	if index := strings.IndexAny(rawPath, "?#"); index >= 0 {
+		rawPath = rawPath[:index]
+	}
+	lowerRaw := strings.ToLower(rawPath)
+	if strings.Contains(lowerRaw, "..") || strings.Contains(lowerRaw, "\\") ||
+		strings.Contains(lowerRaw, "%2e") || strings.Contains(lowerRaw, "%2f") || strings.Contains(lowerRaw, "%5c") {
+		return false
+	}
+	unescaped, err := url.PathUnescape(rawPath)
+	if err != nil {
+		return false
+	}
+	if strings.Contains(unescaped, "..") || strings.Contains(unescaped, "\\") {
+		return false
+	}
+	cleanPath := path.Clean(unescaped)
+	if !strings.HasPrefix(cleanPath, "/") || strings.HasPrefix(cleanPath, "//") {
+		return false
 	}
 	for _, prefix := range releaseDeniedRelativePrefixes {
-		if matchesPathPrefix(path, prefix) {
+		if matchesPathPrefix(rawPath, prefix) || matchesPathPrefix(cleanPath, prefix) {
 			return false
 		}
 	}
 	for _, prefix := range releaseAllowedRelativePrefixes {
-		if matchesPathPrefix(path, prefix) {
+		if matchesPathPrefix(cleanPath, prefix) {
 			return true
 		}
 	}
@@ -367,195 +439,38 @@ func matchesPathPrefix(path, prefix string) bool {
 	return path == prefix || strings.HasPrefix(path, prefix+"/")
 }
 
-// 合法原子积木类型白名单 (严格与 doc/sdui_dynamic_engine_architecture.md 和 schema 对齐)
-var allowedBlockTypes = map[string]bool{
-	// 1. 基础布局块
-	"stack":     true,
-	"container": true,
-	"grid":      true,
-	"tabs":      true,
-	"carousel":  true,
-	"list":      true,
-	"spacer":    true,
-
-	// 2. 基础内容块
-	"text":      true,
-	"rich_text": true,
-	"image":     true,
-	"video":     true,
-	"notice":    true,
-	"timeline":  true,
-	"empty":     true,
-	"skeleton":  true,
-
-	// 3. 业务功能块
-	"media_hero":           true,
-	"resource_card":        true,
-	"action_button":        true,
-	"game_card":            true,
-	"form":                 true,
-	"episode_list":         true,
-	"item_grid":            true,
-	"score_panel":          true,
-	"coupon_card":          true,
-	"countdown":            true,
-	"result_table":         true,
-	"contact_card":         true,
-	"map_card":             true,
-	"game_header":          true,
-	"redeem_code_card":     true,
-	"server_status":        true,
-	"product_card":         true,
-	"download_card":        true,
-	"payment_result":       true,
-	"price_breakdown":      true,
-	"event_card":           true,
-	"poll":                 true,
-	"feed_list":            true,
-	"category_nav":         true,
-	"article_feed":         true,
-	"article_detail":       true,
-	"membership_plan_list": true,
-	"comment_thread":       true,
-	"collection_nav":       true,
-	"content_feed":         true,
-	"content_detail":       true,
-	"offer_list":           true,
-	"discussion_thread":    true,
-	"bottom_nav":           true,
-	"floating_action":      true,
-	"media_picker":         true,
-	"upload_progress":      true,
-	"media_gallery":        true,
-	"location_picker":      true,
-	"address_card":         true,
-	"service_entry":        true,
-	"qr_code":              true,
-	"webview_entry":        true,
-	"webview_state":        true,
-	"feature_gate":         true,
-	"compliance_panel":     true,
-	"chat_thread":          true,
-	"message_list":         true,
-	"message_composer":     true,
-	"unread_badge":         true,
-	"order_card":           true,
-	"order_summary":        true,
-	"order_timeline":       true,
-	"logistics_track":      true,
-	"after_sale_form":      true,
-	"evidence_list":        true,
-	"service_card":         true,
-	"task_card":            true,
-	"quote_card":           true,
-	"schedule_picker":      true,
-	"membership_card":      true,
-	"ad_slot":              true,
-	"wallet_card":          true,
-	"withdraw_form":        true,
-
-	// 5. 通用交互与交易编排块
-	"dialog":           true,
-	"action_sheet":     true,
-	"bottom_sheet":     true,
-	"sku_selector":     true,
-	"quantity_stepper": true,
-	"cart_item_list":   true,
-	"cart_summary":     true,
-	"address_book":     true,
-	"address_form":     true,
-	"coupon_list":      true,
-	"invoice_form":     true,
-	"filter_bar":       true,
-	"filter_sheet":     true,
-	"rating":           true,
-	"review_summary":   true,
-	"profile_card":     true,
-	"user_header":      true,
-
-	// 6. 通用自由编排/自定义卡片积木
-	"custom":       true,
-	"custom_block": true,
+// hasPathTraversal 判断上游路径是否包含路径穿越字符。
+func hasPathTraversal(raw string) bool {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	return strings.Contains(lower, "..") || strings.Contains(lower, "\\") ||
+		strings.Contains(lower, "%2e") || strings.Contains(lower, "%5c")
 }
 
-// 合法原子样式令牌白名单。客户端只将这些标记翻译为固定工具类，不接受任意 CSS。
-var allowedStyleUtilities = map[string]bool{
-	"layout/flat": true, "layout/card": true,
-	"surface/canvas": true, "surface/base": true, "surface/raised": true, "surface/ink": true,
-	"border/none": true, "border/subtle": true, "border/strong": true,
-	"radius/none": true, "radius/sm": true, "radius/md": true, "radius/lg": true, "radius/xl": true, "radius/full": true,
-	"space/y-0": true, "space/y-2": true, "space/y-4": true, "space/y-6": true, "space/y-8": true, "space/y-10": true, "space/y-12": true,
-	"padding/none": true, "padding/0": true, "padding/2": true, "padding/4": true, "padding/5": true, "padding/6": true, "padding/8": true,
-	"padding/x-4": true, "padding/x-5": true, "padding/x-6": true, "padding/y-4": true, "padding/y-6": true,
-	"gap/2": true, "gap/4": true, "gap/6": true, "gap/8": true,
-	"text/display": true, "text/section": true, "text/muted": true, "text/inverse": true,
-	"accent/blue": true, "accent/ink": true, "accent/amber": true, "accent/green": true,
-	"elevation/none": true, "elevation/sm": true, "elevation/md": true,
-	"media/rounded": true,
+// 以下白名单镜像表由 sdui_registry.go 中的 SSOT 自动派生，禁止在此手工维护副本。
+var (
+	allowedBlockTypes  = buildAllowedBlockTypesFromRegistry()
+	allowedActionTypes = buildAllowedActionTypesFromRegistry()
+)
+
+func buildAllowedBlockTypesFromRegistry() map[string]bool {
+	result := make(map[string]bool, len(registryBlocks))
+	for _, meta := range registryBlocks {
+		result[meta.Type] = true
+	}
+	return result
 }
 
-// 合法原子动作类型白名单 (严格与 doc/sdui_dynamic_engine_architecture.md 和 schema 对齐)
-var allowedActionTypes = map[string]bool{
-	"copy_text":              true,
-	"navigate_page":          true,
-	"open_channels_activity": true,
-	"open_mini_program":      true,
-	"request_data":           true,
-	"request":                true, // 兼容架构设计文档 3.2.2 与 request_data 等价
-	"request_payment":        true,
-	"open_webview":           true,
-	"preview_image":          true,
-	"toast":                  true,
-	"refresh":                true,
-	"require_auth":           true,
-	"share":                  true,
-	"subscribe_message":      true,
-	"set_state":              true,
-	"toggle_state":           true,
-	"reset_state":            true,
-	"show_error_state":       true,
-	"show_empty_state":       true,
-	"show_loading_state":     true,
-	"reset_block_state":      true,
-	"choose_media":           true,
-	"upload_file":            true,
-	"delete_media":           true,
-	"request_location":       true,
-	"choose_location":        true,
-	"open_map":               true,
-	"open_wechat_service":    true,
-	"save_qr":                true,
-	"open_internal_chat":     true,
-	"send_message":           true,
-	"mark_read":              true,
-	"poll_messages":          true,
-	"connect_message":        true,
-	"upload_chat_media":      true,
-	"create_order":           true,
-	"confirm_order":          true,
-	"cancel_order":           true,
-	"confirm_receipt":        true,
-	"refresh_logistics":      true,
-	"apply_after_sale":       true,
-	"upload_evidence":        true,
-	"accept_task":            true,
-	"reject_task":            true,
-	"submit_quote":           true,
-	"update_service_status":  true,
-	"open_membership":        true,
-	"load_ad":                true,
-	"refresh_wallet":         true,
-	"request_withdraw":       true,
-	"check_capability":       true,
-	"open_policy":            true,
-	"add_to_cart":            true,
-	"update_cart_quantity":   true,
-	"remove_from_cart":       true,
-	"clear_cart":             true,
+func buildAllowedActionTypesFromRegistry() map[string]bool {
+	result := make(map[string]bool, len(registryActions))
+	for _, meta := range registryActions {
+		result[meta.Type] = true
+	}
+	return result
 }
 
 var actionEndpointPattern = regexp.MustCompile(`^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$`)
 var dynamicPageIDPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
+var businessTypePattern = regexp.MustCompile(`^[a-z0-9_-]{1,64}$`)
 
 // 嵌套 Block 最大递归深度，防止超深结构拖垮后端校验与前端渲染
 const maxNestedBlockDepth = 24
@@ -632,6 +547,9 @@ func ValidateDynamicPage(page *models.DynamicPage) ValidationReport {
 		report.Suggestions = append(report.Suggestions, "布局配置支持 content_padding、content_max_width 与 navbar 三组字段")
 	}
 
+	// 页面级数据源：校验 key 唯一、path 安全与 method 仅限 GET/POST。
+	validatePageDataSources(page.DataSources, &report)
+
 	// 2. 校验 Blocks 积木树
 	if strings.TrimSpace(page.Blocks) == "" || page.Blocks == "[]" {
 		report.Warnings = append(report.Warnings, "页面当前积木组件列表为空")
@@ -680,19 +598,10 @@ func ValidateDynamicPage(page *models.DynamicPage) ValidationReport {
 			}
 		}
 
-		// 检查积木类型是否在受控白名单
-		if !allowedBlockTypes[block.Type] {
-			report.Warnings = append(report.Warnings, fmt.Sprintf("%s 使用了未知积木类型 '%s'，客户端将执行降级占位", pathPrefix, block.Type))
-		}
-		validateStyleUtilities(block.Style, pathPrefix+".style", &report)
-
-		// repeat.items 直接决定客户端展开数量，超限会拖垮渲染。
-		if block.Repeat != nil {
-			if items, ok := block.Repeat["items"].([]interface{}); ok && len(items) > maxRepeatItemsPerBlock {
-				report.IsValid = false
-				report.Errors = append(report.Errors, fmt.Sprintf("%s 的 repeat.items 数量 %d 超过上限 %d", pathPrefix, len(items), maxRepeatItemsPerBlock))
-				report.Suggestions = append(report.Suggestions, "请分页或改用受控数据源，不要一次性展开过多项")
-			}
+		// 检查积木类型是否在受控白名单：未知原语无 fallback 直接阻断
+		if !allowedBlockTypes[block.Type] && block.Fallback == nil {
+			report.IsValid = false
+			report.Errors = append(report.Errors, fmt.Sprintf("%s 使用了未知原语类型 '%s' 且未配置 fallback", pathPrefix, block.Type))
 		}
 
 		// 检查积木绑定的交互动作合法性
@@ -701,7 +610,7 @@ func ValidateDynamicPage(page *models.DynamicPage) ValidationReport {
 			if !allowedActionTypes[actType] {
 				report.IsValid = false
 				report.Errors = append(report.Errors, fmt.Sprintf("%s 绑定了未知的交互动作类型 '%s'", pathPrefix, actType))
-				report.Suggestions = append(report.Suggestions, fmt.Sprintf("请将动作类型修正为合法动作，如 copy_text, open_channels_activity, request_data"))
+				report.Suggestions = append(report.Suggestions, fmt.Sprintf("请将动作类型修正为合法动作，如 copy_text, open_channels_activity, request"))
 			}
 
 			payload := block.Action.Payload
@@ -719,7 +628,7 @@ func ValidateDynamicPage(page *models.DynamicPage) ValidationReport {
 					report.Errors = append(report.Errors, fmt.Sprintf("%s 视频号跳转缺少必填参数 feed_id 或 finder_user_name", pathPrefix))
 					report.Suggestions = append(report.Suggestions, "请在动作 payload 中补充有效的视频号动态 feed_id 与 finder_user_name")
 				}
-			case "open_mini_program":
+			case "open_mini_program", "open_miniprogram":
 				targetAppID, _ := payload["target_app_id"].(string)
 				if targetAppID == "" {
 					targetAppID, _ = payload["app_id"].(string)
@@ -729,6 +638,8 @@ func ValidateDynamicPage(page *models.DynamicPage) ValidationReport {
 					report.Errors = append(report.Errors, fmt.Sprintf("%s 跨小程序跳转缺少目标 target_app_id 或 app_id", pathPrefix))
 					report.Suggestions = append(report.Suggestions, "请配置跳转目标小程序的 AppID")
 				}
+			case "open_location", "save_image", "open_customer_service":
+				validateNativeActionPayload(actType, payload, pathPrefix, &report)
 			case "open_webview":
 				urlKey, _ := payload["url_key"].(string)
 				if strings.TrimSpace(urlKey) == "" {
@@ -743,6 +654,9 @@ func ValidateDynamicPage(page *models.DynamicPage) ValidationReport {
 				if customURL, _ := payload["web_url"].(string); strings.TrimSpace(customURL) != "" {
 					report.IsValid = false
 					report.Errors = append(report.Errors, fmt.Sprintf("%s WebView 动作不得直接配置 payload.web_url", pathPrefix))
+				}
+				if rawQuery, exists := payload["query"]; exists && rawQuery != nil {
+					validateWebViewQuery(rawQuery, pathPrefix, &report)
 				}
 			case "open_policy":
 				// 未配置 url_key 时打开微信原生隐私协议；配置时必须引用已登记入口。
@@ -764,6 +678,9 @@ func ValidateDynamicPage(page *models.DynamicPage) ValidationReport {
 			case "request_data", "request":
 				endpoint, _ := payload["endpoint"].(string)
 				customURL, _ := payload["url"].(string)
+				if strings.TrimSpace(customURL) == "" {
+					customURL = block.Action.Url
+				}
 				if endpoint == "" && customURL == "" {
 					report.Warnings = append(report.Warnings, fmt.Sprintf("%s request_data 未声明已登记的 endpoint，将尝试默认端点", pathPrefix))
 				}
@@ -773,6 +690,9 @@ func ValidateDynamicPage(page *models.DynamicPage) ValidationReport {
 					report.Errors = append(report.Errors, fmt.Sprintf("%s request_data 包含非同源绝对 URL '%s'，违反安全白名单要求", pathPrefix, customURL))
 					report.Suggestions = append(report.Suggestions, "请改用已登记的受控 endpoint (如 game.redeem) 或使用同源相对路径 (以 / 开头)")
 				}
+				validateDataQueryActionPayload(customURL, payload, pathPrefix, &report)
+			case "download_file":
+				validateDownloadFileActionPayload(payload, pathPrefix, &report)
 			}
 		}
 
@@ -792,12 +712,6 @@ func ValidateDynamicPage(page *models.DynamicPage) ValidationReport {
 	// 4. 递归审计所有嵌套 block、状态分支、fallback 与事件链，避免子树绕过发布校验。
 	for idx := range blocks {
 		validateNestedBlockContracts(&blocks[idx], fmt.Sprintf("blocks[%d]", idx), idMap, &report, 0)
-	}
-
-	// 5. 执行机器可读 JSON Schema 基础契约核验
-	if schemaReport := ValidatePageAgainstSchema(page); !schemaReport.IsValid {
-		report.IsValid = false
-		report.Errors = append(report.Errors, schemaReport.Errors...)
 	}
 
 	if len(report.Errors) > 0 {
@@ -854,7 +768,25 @@ func validateNestedBlockContracts(block *models.BlockItem, path string, idMap ma
 		report.Errors = append(report.Errors, fmt.Sprintf("%s 嵌套层级超过上限 %d", path, maxNestedBlockDepth))
 		return
 	}
-	validateStyleUtilities(block.Style, path+".style", report)
+	// SDUI 2.0 校验常态、按下态与条件叠加 Mini-Tailwind 样式安全性
+	if err := ValidateTWString(block.TW); err != nil {
+		report.IsValid = false
+		report.Errors = append(report.Errors, fmt.Sprintf("%s.tw %v", path, err))
+	}
+	if err := ValidateTWString(block.ActiveTW); err != nil {
+		report.IsValid = false
+		report.Errors = append(report.Errors, fmt.Sprintf("%s.active_tw %v", path, err))
+	}
+	for cIdx, condTW := range block.ConditionalTW {
+		condPath := fmt.Sprintf("%s.conditional_tw[%d]", path, cIdx)
+		if err := ValidateTWString(condTW.TW); err != nil {
+			report.IsValid = false
+			report.Errors = append(report.Errors, fmt.Sprintf("%s.tw %v", condPath, err))
+		}
+		if condTW.When != nil {
+			validateConditionRule(condTW.When, condPath+".when", report)
+		}
+	}
 	validateVisibleWhen(block.VisibleWhen, path, report)
 	// 校验当前 block 自身绑定的单一动作
 	validateNestedActionContracts(block.Action, path+".action", report, 0, map[*models.BlockAction]bool{})
@@ -884,8 +816,39 @@ func validateNestedBlockContracts(block *models.BlockItem, path string, idMap ma
 		}
 		validateNestedBlockContracts(state, statePath, idMap, report, depth+1)
 	}
-	for _, child := range collectNestedBlocks(block.Props) {
-		childPath := fmt.Sprintf("%s.props.child(id:%s)", path, child.ID)
+	// SDUI 2.0 for 原语模板节点与空态占位节点递归校验
+	for _, namedChild := range []struct {
+		name string
+		node *models.BlockItem
+	}{
+		{name: "template", node: block.Template},
+		{name: "empty_node", node: block.EmptyNode},
+	} {
+		if namedChild.node == nil {
+			continue
+		}
+		subPath := path + "." + namedChild.name
+		if strings.TrimSpace(namedChild.node.ID) != "" {
+			if _, exists := idMap[namedChild.node.ID]; exists {
+				report.IsValid = false
+				report.Errors = append(report.Errors, fmt.Sprintf("积木 ID 冲突重复: '%s'（嵌套路径 %s）", namedChild.node.ID, subPath))
+			} else {
+				idMap[namedChild.node.ID] = len(idMap)
+			}
+		}
+		if strings.TrimSpace(namedChild.node.Type) == "" {
+			report.IsValid = false
+			report.Errors = append(report.Errors, fmt.Sprintf("%s.type 必填且不能为空", subPath))
+		} else if !IsAllowedBlockType(namedChild.node.Type) && namedChild.node.Fallback == nil {
+			report.IsValid = false
+			report.Errors = append(report.Errors, fmt.Sprintf("%s 使用了未知原语类型 '%s' 且未配置 fallback", subPath, namedChild.node.Type))
+		}
+		validateNestedBlockContracts(namedChild.node, subPath, idMap, report, depth+1)
+	}
+	// 一等公民 Children 递归校验
+	for idx := range block.Children {
+		child := &block.Children[idx]
+		childPath := fmt.Sprintf("%s.children[%d](id:%s)", path, idx, child.ID)
 		if strings.TrimSpace(child.ID) == "" {
 			report.IsValid = false
 			report.Errors = append(report.Errors, fmt.Sprintf("%s.id 必填且不能为空", childPath))
@@ -898,11 +861,35 @@ func validateNestedBlockContracts(block *models.BlockItem, path string, idMap ma
 		if strings.TrimSpace(child.Type) == "" {
 			report.IsValid = false
 			report.Errors = append(report.Errors, fmt.Sprintf("%s.type 必填且不能为空", childPath))
-		} else if !allowedBlockTypes[child.Type] && child.Fallback == nil {
-			report.Warnings = append(report.Warnings, fmt.Sprintf("%s 使用未知积木类型 '%s'，客户端将执行优雅降级", childPath, child.Type))
+		} else if !IsAllowedBlockType(child.Type) && child.Fallback == nil {
+			report.IsValid = false
+			report.Errors = append(report.Errors, fmt.Sprintf("%s 使用了未知原语类型 '%s' 且未配置 fallback", childPath, child.Type))
 		}
-		childCopy := child
-		validateNestedBlockContracts(&childCopy, childPath, idMap, report, depth+1)
+		validateNestedBlockContracts(child, childPath, idMap, report, depth+1)
+	}
+	// 一等公民 Slots 递归校验
+	for slotName, slotBlocks := range block.Slots {
+		for idx := range slotBlocks {
+			child := &slotBlocks[idx]
+			childPath := fmt.Sprintf("%s.slots.%s[%d](id:%s)", path, slotName, idx, child.ID)
+			if strings.TrimSpace(child.ID) == "" {
+				report.IsValid = false
+				report.Errors = append(report.Errors, fmt.Sprintf("%s.id 必填且不能为空", childPath))
+			} else if _, exists := idMap[child.ID]; exists {
+				report.IsValid = false
+				report.Errors = append(report.Errors, fmt.Sprintf("积木 ID 冲突重复: '%s'（嵌套路径 %s）", child.ID, childPath))
+			} else {
+				idMap[child.ID] = len(idMap)
+			}
+			if strings.TrimSpace(child.Type) == "" {
+				report.IsValid = false
+				report.Errors = append(report.Errors, fmt.Sprintf("%s.type 必填且不能为空", childPath))
+			} else if !IsAllowedBlockType(child.Type) && child.Fallback == nil {
+				report.IsValid = false
+				report.Errors = append(report.Errors, fmt.Sprintf("%s 使用了未知原语类型 '%s' 且未配置 fallback", childPath, child.Type))
+			}
+			validateNestedBlockContracts(child, childPath, idMap, report, depth+1)
+		}
 	}
 }
 
@@ -929,23 +916,101 @@ func validateVisibleWhen(condition map[string]interface{}, path string, report *
 	}
 	trimmed := strings.TrimPrefix(strings.TrimSpace(value), "$")
 	root := strings.Split(trimmed, ".")[0]
-	allowed := map[string]bool{"entity": true, "query": true, "item": true, "state": true, "result": true, "page": true, "session": true, "tenant": true, "props": true}
+	allowed := map[string]bool{
+		"entity": true, "query": true, "item": true, "index": true,
+		"state": true, "data": true, "app": true,
+		"result": true, "page": true, "session": true, "tenant": true, "props": true,
+		"env": true, "storage": true,
+	}
 	if !allowed[root] {
 		report.IsValid = false
 		report.Errors = append(report.Errors, fmt.Sprintf("%s.visible_when.path '%s' 不属于受控作用域", path, value))
 	}
 }
 
-// validateStyleUtilities 校验样式令牌，拒绝未知令牌以保证 MCP 和 HTTP 一致的受控渲染边界。
-func validateStyleUtilities(style *models.BlockStyle, path string, report *ValidationReport) {
-	if style == nil {
+// twTokenSafePattern 匹配合法的 Mini-Tailwind 原子类名与安全任意值 [...] 令牌。
+var twTokenSafePattern = regexp.MustCompile(`^[a-zA-Z0-9_\-\[\]#%.,()/:\+]+$`)
+
+// twExprPlaceholderPattern 匹配合法的 Mustache 表达式 {{...}}，允许在 tw 字符串中动态插值。
+var twExprPlaceholderPattern = regexp.MustCompile(`\{\{[^{};<>\\]+\}\}`)
+
+// ValidateTWString 执行 SDUI 2.0 双端同构 Mini-Tailwind 样式字符串安全校验。
+// 允许合法 {{...}} 表达式与安全 [...] 任意值，严格拦截 url(、image-set(、expression(、@import、javascript:、\、; 等注入向量。
+func ValidateTWString(tw string) error {
+	trimmed := strings.TrimSpace(tw)
+	if trimmed == "" {
+		return nil
+	}
+	if len(trimmed) > 2048 {
+		return fmt.Errorf("样式字符串长度超过上限 2048 字符")
+	}
+	if strings.ContainsAny(trimmed, ";\\<>\n\r") {
+		return fmt.Errorf("包含非法危险字符（禁止 ; \\ < > 或换行符）")
+	}
+	lower := strings.ToLower(trimmed)
+	for _, forbidden := range []string{"url(", "image-set(", "expression(", "@import", "javascript:"} {
+		if strings.Contains(lower, forbidden) {
+			return fmt.Errorf("包含禁止的危险表达式 '%s'", forbidden)
+		}
+	}
+	// 先将合法的 {{...}} 表达式替换为占位符，若仍残留 { 或 } 则判定为非法
+	stripped := twExprPlaceholderPattern.ReplaceAllString(trimmed, "expr")
+	if strings.ContainsAny(stripped, "{}") {
+		return fmt.Errorf("包含非法花括号（仅允许成对合法的 {{...}} 表达式）")
+	}
+	for _, token := range strings.Fields(stripped) {
+		if !twTokenSafePattern.MatchString(token) {
+			return fmt.Errorf("包含非法样式令牌 '%s'", token)
+		}
+		// 校验方括号 [...] 必须成对闭合且不嵌套
+		depth := 0
+		for _, ch := range token {
+			if ch == '[' {
+				depth++
+				if depth > 1 {
+					return fmt.Errorf("样式令牌 '%s' 包含非法嵌套方括号", token)
+				}
+			} else if ch == ']' {
+				depth--
+				if depth < 0 {
+					return fmt.Errorf("样式令牌 '%s' 包含未配对的右方括号", token)
+				}
+			}
+		}
+		if depth != 0 {
+			return fmt.Errorf("样式令牌 '%s' 包含未闭合的左方括号", token)
+		}
+	}
+	return nil
+}
+
+// validateConditionRule 递归校验 SDUI 2.0 ConditionRule 中的受控数据作用域。
+func validateConditionRule(rule *models.ConditionRule, path string, report *ValidationReport) {
+	if rule == nil {
 		return
 	}
-	for _, utility := range style.Utilities {
-		if !allowedStyleUtilities[utility] {
-			report.IsValid = false
-			report.Errors = append(report.Errors, fmt.Sprintf("%s.utilities 包含未注册样式令牌 '%s'", path, utility))
+	if strings.TrimSpace(rule.Path) != "" {
+		trimmed := strings.TrimPrefix(strings.TrimSpace(rule.Path), "$")
+		root := strings.Split(trimmed, ".")[0]
+		allowed := map[string]bool{
+			"entity": true, "query": true, "item": true, "index": true, "rank": true,
+			"state": true, "data": true, "app": true,
+			"result": true, "page": true, "session": true, "tenant": true, "props": true,
+			"env": true, "storage": true,
 		}
+		if !allowed[root] {
+			report.IsValid = false
+			report.Errors = append(report.Errors, fmt.Sprintf("%s.path '%s' 不属于受控作用域", path, rule.Path))
+		}
+	}
+	for idx := range rule.And {
+		validateConditionRule(&rule.And[idx], fmt.Sprintf("%s.and[%d]", path, idx), report)
+	}
+	for idx := range rule.Or {
+		validateConditionRule(&rule.Or[idx], fmt.Sprintf("%s.or[%d]", path, idx), report)
+	}
+	if rule.Not != nil {
+		validateConditionRule(rule.Not, path+".not", report)
 	}
 }
 
@@ -982,7 +1047,7 @@ func validateNestedActionContracts(action *models.BlockAction, path string, repo
 			report.Errors = append(report.Errors, fmt.Sprintf("%s 缺少 feed_id 或 finder_user_name", path))
 		}
 	}
-	if action.Type == "open_mini_program" {
+	if action.Type == "open_mini_program" || action.Type == "open_miniprogram" {
 		target, _ := action.Payload["target_app_id"].(string)
 		if target == "" {
 			target, _ = action.Payload["app_id"].(string)
@@ -990,6 +1055,16 @@ func validateNestedActionContracts(action *models.BlockAction, path string, repo
 		if strings.TrimSpace(target) == "" {
 			report.IsValid = false
 			report.Errors = append(report.Errors, fmt.Sprintf("%s 缺少 target_app_id 或 app_id", path))
+		}
+	}
+	if action.Type == "open_policy" {
+		if customURL, _ := action.Payload["url"].(string); strings.TrimSpace(customURL) != "" {
+			report.IsValid = false
+			report.Errors = append(report.Errors, fmt.Sprintf("%s 隐私政策动作不得直接配置 payload.url", path))
+		}
+		if customURL, _ := action.Payload["web_url"].(string); strings.TrimSpace(customURL) != "" {
+			report.IsValid = false
+			report.Errors = append(report.Errors, fmt.Sprintf("%s 隐私政策动作不得直接配置 payload.web_url", path))
 		}
 	}
 	if action.Type == "open_webview" {
@@ -1005,6 +1080,9 @@ func validateNestedActionContracts(action *models.BlockAction, path string, repo
 		if customURL, _ := action.Payload["web_url"].(string); strings.TrimSpace(customURL) != "" {
 			report.IsValid = false
 			report.Errors = append(report.Errors, fmt.Sprintf("%s 不得直接配置 payload.web_url", path))
+		}
+		if rawQuery, exists := action.Payload["query"]; exists && rawQuery != nil {
+			validateWebViewQuery(rawQuery, path, report)
 		}
 	}
 	if action.Type == "copy_text" {
@@ -1024,10 +1102,17 @@ func validateNestedActionContracts(action *models.BlockAction, path string, repo
 		if filePath == nil {
 			filePath = action.Payload["temp_file_path"]
 		}
-		if !isNonEmptyActionValue(filePath) || !isHTTPSActionValue(action.Payload["presigned_url"]) {
+		uploadURLStr, _ := action.Payload["url"].(string)
+		hasValidUploadTarget := isHTTPSActionValue(action.Payload["presigned_url"]) ||
+			isBindingActionValue(action.Payload["url"]) ||
+			isSafeSameOriginRelativeURL(uploadURLStr)
+		if !isNonEmptyActionValue(filePath) || !hasValidUploadTarget {
 			report.IsValid = false
-			report.Errors = append(report.Errors, fmt.Sprintf("%s upload_file 缺少有效文件路径或 HTTPS 预签名地址", path))
+			report.Errors = append(report.Errors, fmt.Sprintf("%s upload_file 缺少有效文件路径、HTTPS 预签名地址或合法同源相对 url", path))
 		}
+	}
+	if action.Type == "open_location" || action.Type == "save_image" || action.Type == "open_customer_service" {
+		validateNativeActionPayload(action.Type, action.Payload, path, report)
 	}
 	if action.Type == "delete_media" {
 		endpoint, _ := action.Payload["endpoint"].(string)
@@ -1079,17 +1164,27 @@ func validateNestedActionContracts(action *models.BlockAction, path string, repo
 		_, hasTemplate := action.Payload["template_id"]
 		_, hasTmplID := action.Payload["tmpl_id"]
 		_, hasTemplates := action.Payload["tmpl_ids"]
+		_, hasTmplIDsCamel := action.Payload["tmplIds"]
 		_, hasTemplateIDs := action.Payload["template_ids"]
-		if !hasTemplate && !hasTmplID && !hasTemplates && !hasTemplateIDs {
+		if !hasTemplate && !hasTmplID && !hasTemplates && !hasTmplIDsCamel && !hasTemplateIDs {
 			report.IsValid = false
 			report.Errors = append(report.Errors, fmt.Sprintf("%s 缺少 template_id 或 tmpl_ids", path))
 		}
 	}
 	if action.Type == "request_data" || action.Type == "request" {
-		if customURL, _ := action.Payload["url"].(string); strings.HasPrefix(customURL, "http://") || strings.HasPrefix(customURL, "https://") || strings.HasPrefix(customURL, "//") {
+		customURL, _ := action.Payload["url"].(string)
+		if strings.TrimSpace(customURL) == "" {
+			customURL = action.Url
+		}
+		lowerURL := strings.ToLower(strings.TrimSpace(customURL))
+		if strings.HasPrefix(lowerURL, "http://") || strings.HasPrefix(lowerURL, "https://") || strings.HasPrefix(lowerURL, "//") {
 			report.IsValid = false
 			report.Errors = append(report.Errors, fmt.Sprintf("%s 包含非同源绝对 URL", path))
 		}
+		validateDataQueryActionPayload(customURL, action.Payload, path, report)
+	}
+	if action.Type == "download_file" {
+		validateDownloadFileActionPayload(action.Payload, path, report)
 	}
 	if action.Type == "set_state" || action.Type == "toggle_state" {
 		if !hasActionTarget(action.Payload, "key", "name", "target") {
@@ -1103,46 +1198,47 @@ func validateNestedActionContracts(action *models.BlockAction, path string, repo
 			report.Errors = append(report.Errors, fmt.Sprintf("%s %s 动作缺少 payload.target", path, action.Type))
 		}
 	}
+	if action.FallbackAction != nil {
+		validateNestedActionContracts(action.FallbackAction, path+".fallback_action", report, depth+1, visited)
+	}
 	for idx := range action.OnSuccess {
 		validateNestedActionContracts(&action.OnSuccess[idx], fmt.Sprintf("%s.on_success[%d]", path, idx), report, depth+1, visited)
 	}
 	for idx := range action.OnError {
 		validateNestedActionContracts(&action.OnError[idx], fmt.Sprintf("%s.on_error[%d]", path, idx), report, depth+1, visited)
 	}
-	// 兼容校验 payload 中的级联成功/失败动作链 (支持 []interface{} 与 []map[string]interface{} 双向兼容)
+	for idx := range action.OnAccept {
+		validateNestedActionContracts(&action.OnAccept[idx], fmt.Sprintf("%s.on_accept[%d]", path, idx), report, depth+1, visited)
+	}
+	for idx := range action.OnReject {
+		validateNestedActionContracts(&action.OnReject[idx], fmt.Sprintf("%s.on_reject[%d]", path, idx), report, depth+1, visited)
+	}
+	for idx := range action.OnComplete {
+		validateNestedActionContracts(&action.OnComplete[idx], fmt.Sprintf("%s.on_complete[%d]", path, idx), report, depth+1, visited)
+	}
+	// 兼容校验 payload 中的级联动作链 (支持 []interface{} 与 []map[string]interface{} 双向兼容)
 	if action.Payload != nil {
-		if rawSucc, ok := action.Payload["on_success"]; ok {
-			var succList []interface{}
-			if s, ok := rawSucc.([]interface{}); ok {
-				succList = s
-			} else if s, ok := rawSucc.([]map[string]interface{}); ok {
-				for _, m := range s {
-					succList = append(succList, m)
-				}
+		for _, chainKey := range []string{"on_success", "on_fail", "on_error", "on_accept", "on_reject", "on_complete", "fallback_action"} {
+			rawChain, ok := action.Payload[chainKey]
+			if !ok {
+				continue
 			}
-			for idx, succItem := range succList {
-				if subActBytes, err := json.Marshal(succItem); err == nil {
+			var chainList []interface{}
+			switch typed := rawChain.(type) {
+			case []interface{}:
+				chainList = typed
+			case []map[string]interface{}:
+				for _, m := range typed {
+					chainList = append(chainList, m)
+				}
+			case map[string]interface{}:
+				chainList = append(chainList, typed)
+			}
+			for idx, item := range chainList {
+				if subActBytes, err := json.Marshal(item); err == nil {
 					var subAct models.BlockAction
 					if json.Unmarshal(subActBytes, &subAct) == nil {
-						validateNestedActionContracts(&subAct, fmt.Sprintf("%s.payload.on_success[%d]", path, idx), report, depth+1, visited)
-					}
-				}
-			}
-		}
-		if rawErr, ok := action.Payload["on_error"]; ok {
-			var errList []interface{}
-			if s, ok := rawErr.([]interface{}); ok {
-				errList = s
-			} else if s, ok := rawErr.([]map[string]interface{}); ok {
-				for _, m := range s {
-					errList = append(errList, m)
-				}
-			}
-			for idx, errItem := range errList {
-				if subActBytes, err := json.Marshal(errItem); err == nil {
-					var subAct models.BlockAction
-					if json.Unmarshal(subActBytes, &subAct) == nil {
-						validateNestedActionContracts(&subAct, fmt.Sprintf("%s.payload.on_error[%d]", path, idx), report, depth+1, visited)
+						validateNestedActionContracts(&subAct, fmt.Sprintf("%s.payload.%s[%d]", path, chainKey, idx), report, depth+1, visited)
 					}
 				}
 			}
@@ -1196,236 +1292,58 @@ func collectNestedBlocks(value interface{}) []models.BlockItem {
 	return result
 }
 
-// ValidatePageAgainstSchema 加载并基于 schema/sdui.schema.json 执行动态页面与信封契约合规深度递归核验
+// ValidatePageAgainstSchema 委托给 ValidateDynamicPage 执行纯 SDUI 2.0 内存契约校验（不再重复读取磁盘 schema 文件）。
 func ValidatePageAgainstSchema(page *models.DynamicPage) ValidationReport {
-	report := ValidationReport{
-		IsValid:     true,
-		Errors:      make([]string, 0),
-		Warnings:    make([]string, 0),
-		Suggestions: make([]string, 0),
-	}
-
-	if page == nil {
-		report.IsValid = false
-		report.Errors = append(report.Errors, "动态页面协议实体不能为空")
-		return report
-	}
-
-	// 1. 尝试加载并解析模式定义文件 schema/sdui.schema.json
-	schemaPath := "schema/sdui.schema.json"
-	if _, err := os.Stat(schemaPath); err == nil {
-		content, err := os.ReadFile(schemaPath)
-		if err != nil {
-			report.Warnings = append(report.Warnings, fmt.Sprintf("读取 Schema 模式定义文件失败: %v", err))
-		} else {
-			var schemaDef map[string]interface{}
-			if err := json.Unmarshal(content, &schemaDef); err != nil {
-				report.Warnings = append(report.Warnings, fmt.Sprintf("解析 Schema 模式定义文件失败: %v", err))
-			}
-		}
-	}
-
-	// 2. 深度契约核验: 页面顶层 required 必填字段
-	if strings.TrimSpace(page.PageID) == "" {
-		report.IsValid = false
-		report.Errors = append(report.Errors, "Schema 契约校验失败: page.page_id 必须为非空字符串")
-	}
-	if strings.TrimSpace(page.Title) == "" {
-		report.IsValid = false
-		report.Errors = append(report.Errors, "Schema 契约校验失败: page.title 必须为非空字符串")
-	}
-	if strings.TrimSpace(page.BusinessType) == "" {
-		report.IsValid = false
-		report.Errors = append(report.Errors, "Schema 契约校验失败: page.business_type 必须声明有效业务类型")
-	}
-
-	// 3. 枚举有效性强校验 (严格对齐 sdui.schema.json definitions)
-	validBusinessTypes := map[string]bool{"drama": true, "game": true, "query": true, "download": true, "custom": true, "ai_breakthrough": true, "ai_article": true}
-	if page.BusinessType != "" && !validBusinessTypes[page.BusinessType] {
-		report.IsValid = false
-		report.Errors = append(report.Errors, fmt.Sprintf("Schema 契约校验失败: page.business_type '%s' 超出合法枚举定义", page.BusinessType))
-	}
-
-	validIntents := map[string]bool{
-		"watch":    true,
-		"redeem":   true,
-		"query":    true,
-		"download": true,
-		"buy":      true,
-		"book":     true,
-		"join":     true,
-	}
-	if page.Intent != "" && !validIntents[page.Intent] {
-		report.IsValid = false
-		report.Errors = append(report.Errors, fmt.Sprintf("Schema 契约校验失败: page.intent '%s' 超出合法意图枚举定义", page.Intent))
-	}
-
-	validStatuses := map[string]bool{
-		"draft":     true,
-		"published": true,
-		"archived":  true,
-		"reviewing": true,
-	}
-	if page.Status != "" && !validStatuses[page.Status] {
-		report.IsValid = false
-		report.Errors = append(report.Errors, fmt.Sprintf("Schema 契约校验失败: page.status '%s' 超出状态枚举定义", page.Status))
-	}
-
-	validThemes := map[string]bool{"dark_glass": true, "light_clean": true, "cyber_neon": true}
-	if page.Theme != "" && !validThemes[page.Theme] {
-		report.IsValid = false
-		report.Errors = append(report.Errors, fmt.Sprintf("Schema 契约校验失败: page.theme '%s' 超出主题风格枚举定义", page.Theme))
-	}
-
-	// 4. 嵌套积木树 Blocks 深度 Schema 契约校验
-	if strings.TrimSpace(page.Blocks) == "" {
-		report.IsValid = false
-		report.Errors = append(report.Errors, "Schema 契约校验失败: page.blocks 字段不能为空")
-		return report
-	}
-	validateRawStyleFields(page.Blocks, &report)
-	validateRawNestedBlocks(page.Blocks, "page.blocks", &report)
-
-	var blocks []models.BlockItem
-	if err := json.Unmarshal([]byte(page.Blocks), &blocks); err != nil {
-		report.IsValid = false
-		report.Errors = append(report.Errors, fmt.Sprintf("Schema 契约校验失败: page.blocks 数组反序列化异常: %v", err))
-		return report
-	}
-
-	for idx, b := range blocks {
-		bPath := fmt.Sprintf("page.blocks[%d]", idx)
-		if strings.TrimSpace(b.ID) == "" {
-			report.IsValid = false
-			report.Errors = append(report.Errors, fmt.Sprintf("Schema 契约校验失败: %s.id 必填且不能为空", bPath))
-		}
-		if strings.TrimSpace(b.Type) == "" {
-			report.IsValid = false
-			report.Errors = append(report.Errors, fmt.Sprintf("Schema 契约校验失败: %s.type 必填且不能为空", bPath))
-		} else if !allowedBlockTypes[b.Type] {
-			if b.Fallback != nil {
-				// 未知积木但已提供有效 fallback 降级块，符合规范允许降级
-				report.Warnings = append(report.Warnings, fmt.Sprintf("Schema 提示: %s.type '%s' 为扩展/自定义类型，已提供 fallback 降级保护", bPath, b.Type))
-			} else {
-				// 未知积木且无 fallback，记录警告降级为占位符
-				report.Warnings = append(report.Warnings, fmt.Sprintf("Schema 提示: %s.type '%s' 未在标准积木库定义中，将使用优雅降级占位", bPath, b.Type))
-			}
-		}
-
-		// 检查 action 契约规范
-		if b.Action != nil {
-			if strings.TrimSpace(b.Action.Type) == "" {
-				report.IsValid = false
-				report.Errors = append(report.Errors, fmt.Sprintf("Schema 契约校验失败: %s.action.type 必填且不能为空", bPath))
-			} else if !allowedActionTypes[b.Action.Type] {
-				report.IsValid = false
-				report.Errors = append(report.Errors, fmt.Sprintf("Schema 契约校验失败: %s.action.type '%s' 不在动作枚举定义中", bPath, b.Action.Type))
-			}
-
-			// 特殊动作类型必填 payload 属性深度校验
-			if b.Action.Type == "copy_text" {
-				if !isValidCopyTextPayload(b.Action.Payload) {
-					report.IsValid = false
-					report.Errors = append(report.Errors, fmt.Sprintf("Schema 契约校验失败: %s copy_text 动作 payload 必须包含有效的 text、content 或 path 载荷", bPath))
-				}
-			} else if b.Action.Type == "request_payment" {
-				if !isValidRequestPaymentPayload(b.Action.Payload) {
-					report.IsValid = false
-					report.Errors = append(report.Errors, fmt.Sprintf("Schema 契约校验失败: %s request_payment 动作 payload 必须包含有效商品 sku", bPath))
-				}
-			} else if b.Action.Type == "subscribe_message" {
-				if b.Action.Payload == nil {
-					report.IsValid = false
-					report.Errors = append(report.Errors, fmt.Sprintf("Schema 契约校验失败: %s subscribe_message 动作 payload 必须包含 template_id 或 tmpl_ids", bPath))
-				} else {
-					_, hasTmpl := b.Action.Payload["template_id"]
-					_, hasTmplId := b.Action.Payload["tmpl_id"]
-					_, hasTmplIds := b.Action.Payload["tmplIds"]
-					_, hasTmplIdsSnake := b.Action.Payload["tmpl_ids"]
-					_, hasTmplIdsPlural := b.Action.Payload["template_ids"]
-					if !hasTmpl && !hasTmplId && !hasTmplIds && !hasTmplIdsSnake && !hasTmplIdsPlural {
-						report.IsValid = false
-						report.Errors = append(report.Errors, fmt.Sprintf("Schema 契约校验失败: %s subscribe_message 动作 payload 必须包含 template_id 或 tmpl_ids", bPath))
-					}
-				}
-			} else if b.Action.Type == "open_mini_program" {
-				if b.Action.Payload == nil {
-					report.IsValid = false
-					report.Errors = append(report.Errors, fmt.Sprintf("Schema 契约校验失败: %s open_mini_program 动作 payload 必须包含 target_app_id 或 app_id", bPath))
-				} else {
-					targetAppID, _ := b.Action.Payload["target_app_id"].(string)
-					appIDVal, _ := b.Action.Payload["app_id"].(string)
-					if strings.TrimSpace(targetAppID) == "" && strings.TrimSpace(appIDVal) == "" {
-						report.IsValid = false
-						report.Errors = append(report.Errors, fmt.Sprintf("Schema 契约校验失败: %s open_mini_program 动作 payload.target_app_id 或 app_id 不能为空", bPath))
-					}
-				}
-			} else if b.Action.Type == "open_webview" {
-				urlKey, _ := b.Action.Payload["url_key"].(string)
-				if strings.TrimSpace(urlKey) == "" {
-					report.IsValid = false
-					report.Errors = append(report.Errors, fmt.Sprintf("Schema 契约校验失败: %s open_webview 动作 payload 必须包含 url_key", bPath))
-				}
-				if customURL, _ := b.Action.Payload["url"].(string); strings.TrimSpace(customURL) != "" {
-					report.IsValid = false
-					report.Errors = append(report.Errors, fmt.Sprintf("Schema 契约校验失败: %s open_webview 动作不得直接配置 url", bPath))
-				}
-				if customURL, _ := b.Action.Payload["web_url"].(string); strings.TrimSpace(customURL) != "" {
-					report.IsValid = false
-					report.Errors = append(report.Errors, fmt.Sprintf("Schema 契约校验失败: %s open_webview 动作不得直接配置 web_url", bPath))
-				}
-			}
-		}
-
-		validateVisibleWhen(b.VisibleWhen, bPath, &report)
-	}
-
-	if len(report.Errors) > 0 {
-		report.IsValid = false
-	}
-
-	return report
+	return ValidateDynamicPage(page)
 }
 
-// ValidateSDUIStyleJSON 在请求入口校验原始样式，避免模板解码丢弃非法字段。
+// ValidateSDUIStyleJSON 在请求入口校验原始样式，阻断已废弃的 1.1 style 对象并校验 2.0 tw 字段。
 func ValidateSDUIStyleJSON(raw []byte) error {
-	report := ValidationReport{IsValid: true}
-	validateRawStyleFields(string(raw), &report)
-	if !report.IsValid {
-		return fmt.Errorf("样式不合规: %s", strings.Join(report.Errors, "; "))
-	}
-	return nil
-}
-
-// validateRawStyleFields 在反序列化前检查原始样式对象，避免未知字段被模型静默丢弃。
-func validateRawStyleFields(raw string, report *ValidationReport) {
 	var value interface{}
-	if json.Unmarshal([]byte(raw), &value) != nil {
-		return
+	if json.Unmarshal(raw, &value) != nil {
+		return nil
 	}
-	var walk func(interface{}, string)
-	walk = func(current interface{}, path string) {
+	report := ValidationReport{IsValid: true}
+	var walk func(interface{}, string, int)
+	walk = func(current interface{}, path string, depth int) {
+		if depth > maxRawJSONDepth {
+			return
+		}
 		switch node := current.(type) {
 		case []interface{}:
 			for index, item := range node {
-				walk(item, fmt.Sprintf("%s[%d]", path, index))
+				walk(item, fmt.Sprintf("%s[%d]", path, index), depth+1)
 			}
 		case map[string]interface{}:
 			_, isBlock := node["type"].(string)
-			if style, ok := node["style"].(map[string]interface{}); ok && isBlock && node["id"] != nil {
-				for key := range style {
-					if key != "utilities" && key != "glass_blur" {
+			if isBlock && node["id"] != nil {
+				if _, hasStyle := node["style"].(map[string]interface{}); hasStyle {
+					report.IsValid = false
+					report.Errors = append(report.Errors, fmt.Sprintf("%s.style 已在 SDUI 2.0 废弃，请改用 tw/active_tw/conditional_tw", path))
+				}
+				if tw, ok := node["tw"].(string); ok {
+					if err := ValidateTWString(tw); err != nil {
 						report.IsValid = false
-						report.Errors = append(report.Errors, fmt.Sprintf("Schema 契约校验失败: %s.style.%s 已废弃，请改用 utilities", path, key))
+						report.Errors = append(report.Errors, fmt.Sprintf("%s.tw %v", path, err))
+					}
+				}
+				if activeTW, ok := node["active_tw"].(string); ok {
+					if err := ValidateTWString(activeTW); err != nil {
+						report.IsValid = false
+						report.Errors = append(report.Errors, fmt.Sprintf("%s.active_tw %v", path, err))
 					}
 				}
 			}
 			for key, item := range node {
-				walk(item, path+"."+key)
+				walk(item, path+"."+key, depth+1)
 			}
 		}
 	}
-	walk(value, "page.blocks")
+	walk(value, "page.blocks", 0)
+	if !report.IsValid {
+		return fmt.Errorf("样式不合规: %s", strings.Join(report.Errors, "; "))
+	}
+	return nil
 }
 
 // isValidCopyTextPayload 检查 copy_text 动作的载荷是否满足合规要求
@@ -1544,6 +1462,59 @@ func isNonEmptyActionValue(value interface{}) bool {
 	return ok && strings.TrimSpace(text) != ""
 }
 
+// validateNativeActionPayload 统一校验 open_location / save_image / open_customer_service 原生动作载荷（覆盖顶层与嵌套块）。
+func validateNativeActionPayload(actionType string, payload map[string]interface{}, pathPrefix string, report *ValidationReport) {
+	if report == nil {
+		return
+	}
+	if payload == nil {
+		payload = map[string]interface{}{}
+	}
+	switch actionType {
+	case "open_location":
+		if _, hasLat := payload["latitude"]; !hasLat {
+			report.IsValid = false
+			report.Errors = append(report.Errors, fmt.Sprintf("%s open_location 缺少 payload.latitude", pathPrefix))
+		}
+		if _, hasLng := payload["longitude"]; !hasLng {
+			report.IsValid = false
+			report.Errors = append(report.Errors, fmt.Sprintf("%s open_location 缺少 payload.longitude", pathPrefix))
+		}
+	case "save_image":
+		imgURL, _ := payload["url"].(string)
+		if strings.TrimSpace(imgURL) == "" {
+			imgURL, _ = payload["image_url"].(string)
+		}
+		if strings.TrimSpace(imgURL) == "" {
+			report.IsValid = false
+			report.Errors = append(report.Errors, fmt.Sprintf("%s save_image 缺少 payload.url 或 payload.image_url", pathPrefix))
+		}
+	case "open_customer_service":
+		if csURL, _ := payload["url"].(string); strings.TrimSpace(csURL) != "" && !strings.HasPrefix(strings.TrimSpace(csURL), "https://") {
+			report.IsValid = false
+			report.Errors = append(report.Errors, fmt.Sprintf("%s open_customer_service 的 payload.url 必须为 https://", pathPrefix))
+		}
+	}
+}
+
+// isSafeSameOriginRelativeURL 判断路径是否为合法同源相对 URL（以 / 开头、非 //、无路径穿越且未命中禁用管理前缀）。
+func isSafeSameOriginRelativeURL(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || !strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, "//") {
+		return false
+	}
+	if strings.Contains(trimmed, "..") || strings.ContainsAny(trimmed, "\\\r\n") {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+	for _, denied := range releaseDeniedRelativePrefixes {
+		if strings.HasPrefix(lower, denied) {
+			return false
+		}
+	}
+	return true
+}
+
 // isHTTPSActionValue 校验静态 HTTPS URL 或受控绑定。
 func isHTTPSActionValue(value interface{}) bool {
 	if isBindingActionValue(value) {
@@ -1566,7 +1537,7 @@ func isCoordinateActionValue(value interface{}, min, max float64) bool {
 	return ok && !math.IsNaN(number) && !math.IsInf(number, 0) && number >= min && number <= max
 }
 
-// validateEmbeddedActions 递归审计非 BlockItem 属性结构中嵌入的动作对象 (如 timeline 节点、item_grid 单元格)；带递归深度熔断。
+// validateEmbeddedActions 递归审计 Props 中嵌入的所有动作对象（含 *_action / on_success / on_fail 等）；带递归深度熔断。
 func validateEmbeddedActions(value interface{}, path string, report *ValidationReport, depth int) {
 	if value == nil {
 		return
@@ -1579,23 +1550,31 @@ func validateEmbeddedActions(value interface{}, path string, report *ValidationR
 	}
 	switch v := value.(type) {
 	case map[string]interface{}:
-		// 若自身是一个 BlockItem，由 validateNestedBlockContracts 处理，避免重复校验
-		if _, hasBlockType := v["type"].(string); hasBlockType {
-			if _, hasID := v["id"]; hasID {
-				return
-			}
-		}
-		// 若自身是 action 字段对象
-		if actMap, ok := v["action"].(map[string]interface{}); ok {
-			if raw, err := json.Marshal(actMap); err == nil {
-				var act models.BlockAction
-				if json.Unmarshal(raw, &act) == nil && act.Type != "" {
-					validateNestedActionContracts(&act, path+".action", report, 0, map[*models.BlockAction]bool{})
-				}
-			}
-		}
 		for k, sub := range v {
-			if k == "children" || k == "blocks" {
+			if sub == nil {
+				continue
+			}
+			if embeddedActionPropKeys[k] || strings.HasSuffix(k, "_action") {
+				switch typed := sub.(type) {
+				case map[string]interface{}:
+					if raw, err := json.Marshal(typed); err == nil {
+						var act models.BlockAction
+						if json.Unmarshal(raw, &act) == nil && act.Type != "" {
+							validateNestedActionContracts(&act, fmt.Sprintf("%s.%s", path, k), report, 0, map[*models.BlockAction]bool{})
+						}
+					}
+				case []interface{}:
+					for idx, item := range typed {
+						if actMap, ok := item.(map[string]interface{}); ok {
+							if raw, err := json.Marshal(actMap); err == nil {
+								var act models.BlockAction
+								if json.Unmarshal(raw, &act) == nil && act.Type != "" {
+									validateNestedActionContracts(&act, fmt.Sprintf("%s.%s[%d]", path, k, idx), report, 0, map[*models.BlockAction]bool{})
+								}
+							}
+						}
+					}
+				}
 				continue
 			}
 			validateEmbeddedActions(sub, fmt.Sprintf("%s.%s", path, k), report, depth+1)
@@ -1605,4 +1584,146 @@ func validateEmbeddedActions(value interface{}, path string, report *ValidationR
 			validateEmbeddedActions(sub, fmt.Sprintf("%s[%d]", path, idx), report, depth+1)
 		}
 	}
+}
+
+// validatePageDataSources 校验页面声明的 data_sources（key 唯一、path 安全、method 仅限 GET/POST）。
+func validatePageDataSources(raw string, report *ValidationReport) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "[]" {
+		return
+	}
+	var dataSources []models.PageDataSource
+	if err := json.Unmarshal([]byte(trimmed), &dataSources); err != nil {
+		report.IsValid = false
+		report.Errors = append(report.Errors, "data_sources JSON 解析失败: "+err.Error())
+		return
+	}
+	seenKeys := make(map[string]int, len(dataSources))
+	for idx, ds := range dataSources {
+		dsPath := fmt.Sprintf("data_sources[%d]", idx)
+		key := strings.TrimSpace(ds.Key)
+		if key == "" {
+			report.IsValid = false
+			report.Errors = append(report.Errors, fmt.Sprintf("%s.key 不能为空", dsPath))
+		} else if prevIdx, exists := seenKeys[key]; exists {
+			report.IsValid = false
+			report.Errors = append(report.Errors, fmt.Sprintf("data_sources key 重复: '%s'（索引 %d 与 %d）", key, prevIdx, idx))
+		} else {
+			seenKeys[key] = idx
+		}
+
+		p := strings.TrimSpace(ds.Path)
+		lowerP := strings.ToLower(p)
+		if p == "" {
+			report.IsValid = false
+			report.Errors = append(report.Errors, fmt.Sprintf("%s.path 不能为空", dsPath))
+		} else if strings.HasPrefix(lowerP, "http://") || strings.HasPrefix(lowerP, "https://") || strings.HasPrefix(p, "//") {
+			report.IsValid = false
+			report.Errors = append(report.Errors, fmt.Sprintf("%s.path 不允许绝对 URL: %q", dsPath, p))
+		} else if strings.Contains(p, "..") {
+			report.IsValid = false
+			report.Errors = append(report.Errors, fmt.Sprintf("%s.path 禁止包含路径穿越 '..': %q", dsPath, p))
+		}
+
+		method := strings.ToUpper(strings.TrimSpace(ds.Method))
+		if method != "" && method != "GET" && method != "POST" {
+			report.IsValid = false
+			report.Errors = append(report.Errors, fmt.Sprintf("%s.method 仅允许 GET 或 POST，当前为 %q", dsPath, ds.Method))
+		}
+	}
+}
+
+// webViewDeniedQueryKeys 禁止在 open_webview.payload.query 中透传的敏感键名（小写匹配）。
+var webViewDeniedQueryKeys = map[string]bool{
+	"token": true, "access_token": true, "refresh_token": true, "id_token": true,
+	"secret": true, "app_secret": true, "api_key": true, "apikey": true,
+	"authorization": true, "auth": true, "cookie": true, "password": true, "passwd": true, "session": true,
+}
+
+// validateWebViewQuery 校验 open_webview 可选 query 对象：仅允许非敏感浅层键值。
+func validateWebViewQuery(rawQuery interface{}, pathPrefix string, report *ValidationReport) {
+	queryMap, ok := rawQuery.(map[string]interface{})
+	if !ok {
+		report.IsValid = false
+		report.Errors = append(report.Errors, fmt.Sprintf("%s WebView 动作 payload.query 必须为浅层键值对象", pathPrefix))
+		return
+	}
+	for k, v := range queryMap {
+		lowerKey := strings.ToLower(strings.TrimSpace(k))
+		if lowerKey == "" {
+			report.IsValid = false
+			report.Errors = append(report.Errors, fmt.Sprintf("%s WebView 动作 payload.query 包含空键名", pathPrefix))
+			continue
+		}
+		if webViewDeniedQueryKeys[lowerKey] || strings.Contains(lowerKey, "token") || strings.Contains(lowerKey, "secret") || strings.Contains(lowerKey, "password") {
+			report.IsValid = false
+			report.Errors = append(report.Errors, fmt.Sprintf("%s WebView 动作 payload.query 禁止传递敏感参数 %q", pathPrefix, k))
+			continue
+		}
+		switch v.(type) {
+		case string, float64, int, int64, bool, nil:
+			// 允许浅层标量值
+		default:
+			report.IsValid = false
+			report.Errors = append(report.Errors, fmt.Sprintf("%s WebView 动作 payload.query.%s 仅允许浅层标量值，禁止嵌套对象或数组", pathPrefix, k))
+		}
+	}
+}
+
+// validateDataQueryActionPayload 校验 request_data(url="/api/v1/data/query") 的上游路由入参。
+func validateDataQueryActionPayload(customURL string, payload map[string]interface{}, pathPrefix string, report *ValidationReport) {
+	if strings.TrimSpace(customURL) != "/api/v1/data/query" {
+		return
+	}
+	var body map[string]interface{}
+	if payload != nil {
+		if b, ok := payload["body"].(map[string]interface{}); ok {
+			body = b
+		} else if d, ok := payload["data"].(map[string]interface{}); ok {
+			body = d
+		}
+	}
+	if body == nil {
+		report.IsValid = false
+		report.Errors = append(report.Errors, fmt.Sprintf("%s request_data(/api/v1/data/query) 缺少有效的 payload.body 对象", pathPrefix))
+		return
+	}
+	upstream, _ := body["upstream"].(string)
+	if strings.TrimSpace(upstream) == "" {
+		report.IsValid = false
+		report.Errors = append(report.Errors, fmt.Sprintf("%s request_data(/api/v1/data/query) 缺少必填参数 body.upstream", pathPrefix))
+	}
+	reqPath, _ := body["path"].(string)
+	trimmedPath := strings.TrimSpace(reqPath)
+	if trimmedPath == "" || !strings.HasPrefix(trimmedPath, "/") || strings.HasPrefix(trimmedPath, "//") {
+		report.IsValid = false
+		report.Errors = append(report.Errors, fmt.Sprintf("%s request_data(/api/v1/data/query) 的 body.path 必须为以单斜杠 / 开头的相对路径", pathPrefix))
+	}
+}
+
+// validateDownloadFileActionPayload 校验 download_file 动作的 payload.url，仅放行受控下载代理与受控 HTTPS 地址。
+func validateDownloadFileActionPayload(payload map[string]interface{}, pathPrefix string, report *ValidationReport) {
+	rawURL := ""
+	if payload != nil {
+		rawURL, _ = payload["url"].(string)
+	}
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		report.Warnings = append(report.Warnings, fmt.Sprintf("%s download_file 动作未配置 payload.url", pathPrefix))
+		return
+	}
+	// 允许运行时模板绑定表达式
+	if isBindingActionValue(trimmed) {
+		return
+	}
+	// 放行受控下载代理路径 /api/v1/data/download（可带查询参数）
+	if trimmed == "/api/v1/data/download" || strings.HasPrefix(trimmed, "/api/v1/data/download?") {
+		return
+	}
+	// 放行受控 HTTPS 地址
+	if isHTTPSActionValue(trimmed) {
+		return
+	}
+	report.IsValid = false
+	report.Errors = append(report.Errors, fmt.Sprintf("%s download_file 动作 payload.url '%s' 必须为 /api/v1/data/download 或受控 https:// 地址", pathPrefix, trimmed))
 }

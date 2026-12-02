@@ -5,6 +5,7 @@ import (
 	"hot_keyword/jwtToken"
 	"hot_keyword/routers/middleware"
 	"hot_keyword/services"
+	"strings"
 
 	"github.com/23233/ggg/ut"
 	"github.com/kataras/iris/v12"
@@ -32,6 +33,20 @@ type LogoutReq struct {
 	SessionID string `json:"session_id"`
 }
 
+// BindPhoneReq 微信小程序手机号绑定入参
+type BindPhoneReq struct {
+	// 微信手机号授权凭证 code (必填)
+	Code string `json:"code"`
+	// 兼容字段 phone_code
+	PhoneCode string `json:"phone_code"`
+	// 可选：转发的目标上游别名
+	Upstream string `json:"upstream,omitempty"`
+	// 可选：转发的目标上游路径
+	Path string `json:"path,omitempty"`
+	// 可选：客户端幂等键
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
+}
+
 // RegisterAuthRoutes 注册双 Token 微信登录与会话生命周期路由
 func RegisterAuthRoutes(party iris.Party) {
 	authParty := party.Party("/auth")
@@ -44,6 +59,8 @@ func RegisterAuthRoutes(party iris.Party) {
 		authParty.Get("/session", jwtToken.CustomJwt.Serve, jwtToken.TokenToUserUidMiddleware, GetSessionInfoHandler)
 		// 主动登出并撤销当前会话
 		authParty.Post("/logout", jwtToken.CustomJwt.Serve, jwtToken.TokenToUserUidMiddleware, LogoutHandler)
+		// 绑定微信手机号并同步老 VIP 映射
+		authParty.Post("/bind-phone", jwtToken.CustomJwt.Serve, jwtToken.TokenToUserUidMiddleware, BindPhoneHandler)
 	}
 }
 
@@ -149,7 +166,7 @@ func GetSessionInfoHandler(ctx iris.Context) {
 	})
 }
 
-// LogoutHandler 登出接口控制器 (撤销会话)
+// LogoutHandler 登出接口控制器 (撤销会话，强校验 user_id 与 app_id 防止 IDOR)
 func LogoutHandler(ctx iris.Context) {
 	var req LogoutReq
 	_ = ctx.ReadJSON(&req)
@@ -158,14 +175,88 @@ func LogoutHandler(ctx iris.Context) {
 	if sessionID == "" {
 		sessionID = ctx.Values().GetString(jwtToken.JwtSessionId)
 	}
+	appID := ctx.Values().GetString(jwtToken.JwtAppId)
+	if appID == "" {
+		appID = middleware.GetTenantAppID(ctx)
+	}
+	userID, _ := ctx.Values().GetInt64(jwtToken.JwtUserId)
 
 	if sessionID != "" {
 		srv := services.NewAuthService()
-		_ = srv.RevokeSession(sessionID, "user_logout")
+		if err := srv.RevokeSession(sessionID, appID, userID, "user_logout"); err != nil {
+			ctx.StatusCode(iris.StatusForbidden)
+			_ = ctx.JSON(iris.Map{
+				"code": 403,
+				"msg":  err.Error(),
+			})
+			return
+		}
 	}
 
 	_ = ctx.JSON(iris.Map{
 		"code": 0,
 		"msg":  "已成功退出登录",
+	})
+}
+
+// BindPhoneHandler 微信手机号授权绑定接口控制器（POST /api/v1/auth/bind-phone）
+func BindPhoneHandler(ctx iris.Context) {
+	var req BindPhoneReq
+	if err := ctx.ReadJSON(&req); err != nil {
+		ctx.StatusCode(iris.StatusBadRequest)
+		_ = ctx.JSON(iris.Map{"code": 400, "msg": "手机号绑定参数解析失败"})
+		return
+	}
+
+	appID := ctx.Values().GetString(jwtToken.JwtAppId)
+	if appID == "" {
+		appID = middleware.GetTenantAppID(ctx)
+	}
+	userID, _ := ctx.Values().GetInt64(jwtToken.JwtUserId)
+	openID := ctx.Values().GetString(jwtToken.JwtUserOpenId)
+	if appID == "" || userID <= 0 || openID == "" || strings.HasPrefix(openID, "guest_") {
+		ctx.StatusCode(iris.StatusUnauthorized)
+		_ = ctx.JSON(iris.Map{"code": 401, "msg": "未登录或缺少租户身份"})
+		return
+	}
+	if strings.TrimSpace(req.Upstream) != "" || strings.TrimSpace(req.Path) != "" {
+		ctx.StatusCode(iris.StatusForbidden)
+		_ = ctx.JSON(iris.Map{"code": 403, "error_code": "FORBIDDEN", "msg": "禁止客户端自由指定手机号绑定上游地址"})
+		return
+	}
+
+	// 校验租户能力门禁（确保当前租户已启用且允许手机号绑定能力）
+	if err := services.EnsureTenantCapabilityEnabled(appID, "bind_phone"); err != nil {
+		status, errorCode := actionErrorStatus(err)
+		ctx.StatusCode(status)
+		_ = ctx.JSON(iris.Map{"code": status, "error_code": errorCode, "msg": err.Error()})
+		return
+	}
+
+	payload := map[string]interface{}{
+		"code":       req.Code,
+		"phone_code": req.PhoneCode,
+	}
+	actionService := services.NewActionEndpointService()
+	res, err := actionService.ExecuteActionEndpointWithContext(
+		ctx.Request().Context(),
+		appID,
+		openID,
+		ctx.GetHeader("Authorization"),
+		"user.bind_phone",
+		payload,
+		req.IdempotencyKey,
+	)
+	if err != nil {
+		status, errorCode := actionErrorStatus(err)
+		ctx.StatusCode(status)
+		_ = ctx.JSON(iris.Map{"code": status, "error_code": errorCode, "msg": err.Error()})
+		return
+	}
+
+	_ = ctx.JSON(iris.Map{
+		"code": 0,
+		"msg":  "绑定成功",
+		"data": res,
 	})
 }

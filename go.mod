@@ -7,7 +7,6 @@ require (
 	github.com/23233/ggg/sv v0.0.0-20251109062455-7bfebd03c6a3
 	github.com/23233/ggg/ut v0.0.0-20251109062455-7bfebd03c6a3
 	github.com/go-pay/wechat-sdk v1.1.7
-	github.com/go-sql-driver/mysql v1.9.3
 	github.com/golang-jwt/jwt/v4 v4.5.2
 	github.com/google/uuid v1.6.0
 	github.com/iris-contrib/middleware/csrf v0.0.0-20250207234507-372f6828ef8c
@@ -19,13 +18,11 @@ require (
 	github.com/tencentyun/cos-go-sdk-v5 v0.7.73
 	github.com/wechatpay-apiv3/wechatpay-go v0.2.21
 	golang.org/x/crypto v0.46.0
-	gorm.io/driver/mysql v1.6.0
 	gorm.io/driver/postgres v1.6.0
 	gorm.io/gorm v1.31.1
 )
 
 require (
-	filippo.io/edwards25519 v1.1.0 // indirect
 	github.com/BurntSushi/toml v1.6.0 // indirect
 	github.com/CloudyKit/fastprinter v0.0.0-20251202014920-1725d2651bd4 // indirect
 	github.com/CloudyKit/jet/v6 v6.3.1 // indirect

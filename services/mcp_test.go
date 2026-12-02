@@ -254,8 +254,11 @@ func TestMCPRulesMirrorValidator(t *testing.T) {
 	if !ok || len(actions) != len(allowedActionTypes) {
 		t.Fatalf("规则资源中的动作枚举不完整")
 	}
-	if len(rules["condition_operators"].([]string)) != 11 {
-		t.Fatalf("规则资源中的条件操作符不完整")
+	if len(rules["condition_operators"].([]string)) != 17 {
+		t.Fatalf("规则资源中的条件操作符不完整: got=%d want=17", len(rules["condition_operators"].([]string)))
+	}
+	if len(rules["safe_pipes"].([]string)) != 26 {
+		t.Fatalf("规则资源中的 Safe Pipes 不完整: got=%d want=26", len(rules["safe_pipes"].([]string)))
 	}
 }
 
@@ -390,9 +393,31 @@ func TestMCPToolCall_TemplateList(t *testing.T) {
 // TestMCPToolCall_TemplateGet 验证 MCP 与 HTTP 共用的模板服务可读取内置完整协议。
 func TestMCPToolCall_TemplateGet(t *testing.T) {
 	service := NewMCPService()
-	result, err := service.ExecuteTool("sdui.template.get", map[string]interface{}{"template_id": "tpl_sdui_component_lab"})
+	listResult, err := service.ExecuteTool("sdui.template.list", map[string]interface{}{})
 	if err != nil {
-		t.Fatalf("读取组件实验室模板失败: %v", err)
+		t.Fatalf("查询内置模板列表失败: %v", err)
+	}
+	listMap, ok := listResult.(map[string]interface{})
+	if !ok {
+		t.Fatalf("内置模板列表返回格式异常: %+v", listResult)
+	}
+	templates, ok := listMap["templates"].([]*SDUITemplate)
+	if !ok || len(templates) == 0 {
+		t.Fatalf("内置模板列表为空: %+v", listResult)
+	}
+	targetID := ""
+	for _, tpl := range templates {
+		if len(tpl.DefaultBlocks) > 0 {
+			targetID = tpl.TemplateID
+			break
+		}
+	}
+	if targetID == "" {
+		t.Fatalf("未找到包含默认原语的内置模板")
+	}
+	result, err := service.ExecuteTool("sdui.template.get", map[string]interface{}{"template_id": targetID})
+	if err != nil {
+		t.Fatalf("读取内置模板失败: %v", err)
 	}
 	template, ok := result.(*SDUITemplate)
 	if !ok || !template.Builtin || len(template.DefaultBlocks) == 0 {
@@ -463,8 +488,9 @@ func TestMCPToolCall_PageValidateDirect(t *testing.T) {
 		"blocks": `[
 			{
 				"id": "hero_1",
-				"type": "media_hero",
-				"props": { "title": "短剧标题" }
+				"type": "text",
+				"tw": "text-[32rpx] font-bold",
+				"props": { "content": "测试标题" }
 			}
 		]`,
 	}
@@ -492,8 +518,9 @@ func TestMCPToolCall_PageValidateDirect(t *testing.T) {
 		"blocks": `[
 			{
 				"id": "game_1",
-				"type": "game_card",
-				"props": { "title": "游戏标题" }
+				"type": "text",
+				"tw": "text-[28rpx]",
+				"props": { "content": "游戏标题" }
 			}
 		]`,
 	}

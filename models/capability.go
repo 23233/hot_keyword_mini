@@ -1,7 +1,11 @@
 // Package models capability.go
 package models
 
-import "time"
+import (
+	"time"
+
+	"gorm.io/gorm"
+)
 
 // CapabilityMatrixEntry 表示单个小程序租户的能力开关与验收状态。
 type CapabilityMatrixEntry struct {
@@ -31,8 +35,8 @@ type CapabilityChangeLog struct {
 	PreviousState string `gorm:"column:previous_state;size:32" json:"previous_state"`
 	// 变更后状态。
 	NewState string `gorm:"column:new_state;size:32;not null" json:"new_state"`
-	// 本次能力配置快照 JSON。
-	ConfigSnapshot string `gorm:"column:config_snapshot;type:text;not null" json:"config_snapshot"`
+	// 本次能力配置快照 JSON（PostgreSQL 原生 JSONB）。
+	ConfigSnapshot string `gorm:"column:config_snapshot;type:jsonb;default:'{}';not null" json:"config_snapshot"`
 	// 操作人。
 	CreatedBy string `gorm:"column:created_by;size:128;not null" json:"created_by"`
 	// 创建时间。
@@ -41,3 +45,9 @@ type CapabilityChangeLog struct {
 
 // TableName 返回能力变更审计表名。
 func (c *CapabilityChangeLog) TableName() string { return "capability_change_logs" }
+
+// BeforeSave 在保存 CapabilityChangeLog 前归一化 ConfigSnapshot 为合法 JSONB 对象。
+func (c *CapabilityChangeLog) BeforeSave(_ *gorm.DB) error {
+	c.ConfigSnapshot = NormalizeJSONBObject(c.ConfigSnapshot)
+	return nil
+}

@@ -5,31 +5,24 @@ import (
 	"errors"
 	"fmt"
 	"hot_keyword/config"
-	"net"
 	"os"
 	"strings"
 	"time"
 
-	mysqlDriver "github.com/go-sql-driver/mysql"
 	"github.com/spf13/viper"
-	gormmysql "gorm.io/driver/mysql"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
 
-// AcceptanceDialect 返回集成验收测试要求的目标数据库方言 (mysql / pg)；未要求执行验收时返回空串。
-// 兼容旧的 ACCEPTANCE_MYSQL=1 写法，等价于 ACCEPTANCE_DB=mysql。
+// AcceptanceDialect 返回集成验收测试要求的目标数据库方言（仅支持 pg）；未要求执行验收时返回空串。
 func AcceptanceDialect() (string, error) {
 	dialect := strings.ToLower(strings.TrimSpace(os.Getenv("ACCEPTANCE_DB")))
 	if dialect == "" {
-		if os.Getenv("ACCEPTANCE_MYSQL") == "1" {
-			return config.DBDriverMySQL, nil
-		}
 		return "", nil
 	}
-	if dialect != config.DBDriverMySQL && dialect != config.DBDriverPostgres {
-		return "", fmt.Errorf("验收环境变量 ACCEPTANCE_DB 仅支持 %s 或 %s，当前值: %s", config.DBDriverMySQL, config.DBDriverPostgres, dialect)
+	if dialect != config.DBDriverPostgres {
+		return "", fmt.Errorf("验收环境变量 ACCEPTANCE_DB 仅支持 %s（PostgreSQL），当前值: %s", config.DBDriverPostgres, dialect)
 	}
 	return dialect, nil
 }
@@ -77,33 +70,13 @@ func OpenAcceptanceTestDB(cfg *config.Config, dialect string) (*gorm.DB, func(),
 	}
 	name := fmt.Sprintf("hk_acceptance_%d", time.Now().UnixNano())
 	switch dialect {
-	case config.DBDriverMySQL:
-		c := mysqlDriver.NewConfig()
-		c.User, c.Passwd = cfg.DBUser, cfg.DBPassword
-		c.Net, c.Addr = "tcp", net.JoinHostPort(cfg.DBHost, cfg.DBPort)
-		c.ParseTime = true
-		c.Timeout = 10 * time.Second
-		admin, err := gorm.Open(gormmysql.Open(c.FormatDSN()), silentConfig())
-		if err != nil {
-			return nil, nil, fmt.Errorf("连接验收 MySQL 实例失败: %w", err)
-		}
-		if err := admin.Exec("CREATE DATABASE `" + name + "` CHARACTER SET utf8mb4").Error; err != nil {
-			return nil, nil, fmt.Errorf("创建 MySQL 临时验收库失败: %w", err)
-		}
-		c.DBName = name
-		testDB, err := gorm.Open(gormmysql.Open(c.FormatDSN()), silentConfig())
-		if err != nil {
-			_ = admin.Exec("DROP DATABASE `" + name + "`")
-			return nil, nil, fmt.Errorf("连接 MySQL 临时验收库失败: %w", err)
-		}
-		return testDB, func() { _ = admin.Exec("DROP DATABASE `" + name + "`") }, nil
 	case config.DBDriverPostgres:
 		credentials := fmt.Sprintf("host=%s port=%s user=%s password=%s", quotePGParam(cfg.DBHost), quotePGParam(cfg.DBPort), quotePGParam(cfg.DBUser), quotePGParam(cfg.DBPassword))
 		admin, err := gorm.Open(postgres.Open(credentials+" dbname=postgres sslmode=disable TimeZone=UTC"), silentConfig())
 		if err != nil {
 			return nil, nil, fmt.Errorf("连接验收 PostgreSQL 实例失败: %w", err)
 		}
-		// 临时库名为小写字母数字下划线，无需引号即可保证双方言合法
+		// 临时库名为小写字母数字下划线，无需引号即可合法建库
 		if err := admin.Exec("CREATE DATABASE " + name).Error; err != nil {
 			return nil, nil, fmt.Errorf("创建 PostgreSQL 临时验收库失败: %w", err)
 		}
@@ -114,6 +87,6 @@ func OpenAcceptanceTestDB(cfg *config.Config, dialect string) (*gorm.DB, func(),
 		}
 		return testDB, func() { _ = admin.Exec("DROP DATABASE " + name) }, nil
 	default:
-		return nil, nil, fmt.Errorf("不支持的验收数据库方言: %s", dialect)
+		return nil, nil, fmt.Errorf("不支持的验收数据库方言: %s（仅支持 %s）", dialect, config.DBDriverPostgres)
 	}
 }

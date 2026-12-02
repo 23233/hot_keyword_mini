@@ -16,6 +16,8 @@ import (
 	"github.com/23233/ggg/ut"
 	"github.com/golang-jwt/jwt/v4"
 	"golang.org/x/crypto/bcrypt"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const (
@@ -104,18 +106,24 @@ func (s *AdminAuthService) GenerateAdminToken(user *models.AdminUser) (string, e
 	return token.SignedString(AdminSecretKey)
 }
 
-// ParseAdminToken 解析并验证管理员凭证 (同时强制复验数据库账户启用状态与最新角色)
+// ParseAdminToken 解析并验证管理员凭证 (强制 HS256 与 exp 必填，并实时复验数据库账户启用状态与最新角色)
 func (s *AdminAuthService) ParseAdminToken(tokenString string) (jwt.MapClaims, error) {
 	token, err := jwt.Parse(tokenString, func(t *jwt.Token) (interface{}, error) {
+		if t.Method == nil || t.Method.Alg() != jwt.SigningMethodHS256.Alg() {
+			return nil, fmt.Errorf("不支持的管理员凭证签名算法: %v", t.Header["alg"])
+		}
 		return AdminSecretKey, nil
 	})
-	if err != nil || !token.Valid {
+	if err != nil || token == nil || !token.Valid {
 		return nil, errors.New("无效或已过期的管理员凭证")
 	}
 
 	claims, ok := token.Claims.(jwt.MapClaims)
 	if !ok {
 		return nil, errors.New("凭证 Claims 解析失败")
+	}
+	if !claims.VerifyExpiresAt(time.Now().Unix(), true) {
+		return nil, errors.New("管理员凭证缺少有效过期时间或已过期")
 	}
 
 	// 实时强校验数据库账户活跃状态与最新角色权限 (杜绝封禁账号继续使用或降权延迟)
@@ -148,25 +156,12 @@ func (s *AdminAuthService) AdminLogin(username, password string) (*models.AdminU
 		return nil, "", errors.New("用户名与密码不能为空")
 	}
 
+	if db.DB == nil {
+		return nil, "", errors.New("数据库未初始化，拒绝管理员登录")
+	}
+
 	var user models.AdminUser
-	if db.DB != nil {
-		if err := db.DB.Where("username = ?", username).First(&user).Error; err != nil {
-			return nil, "", errors.New("管理员账户不存在或密码错误")
-		}
-	} else {
-		// 内存自举兜底模式
-		if username == "admin" && password == "admin123456" {
-			user = models.AdminUser{
-				ID:        1,
-				Username:  "admin",
-				RealName:  "系统超级管理员",
-				Role:      "super_admin",
-				Status:    "active",
-				CreatedAt: time.Now(),
-			}
-			token, _ := s.GenerateAdminToken(&user)
-			return &user, token, nil
-		}
+	if err := db.DB.Where("username = ?", username).First(&user).Error; err != nil {
 		return nil, "", errors.New("管理员账户不存在或密码错误")
 	}
 
@@ -227,6 +222,21 @@ func (s *AdminAuthService) ListAdminUsers() ([]models.AdminUser, error) {
 	return list, nil
 }
 
+// isValidAdminRole 校验管理员角色是否为合法枚举值。
+func isValidAdminRole(role string) bool {
+	switch role {
+	case "super_admin", "admin", "editor", "viewer":
+		return true
+	default:
+		return false
+	}
+}
+
+// isValidAdminStatus 校验管理员状态是否为合法枚举值。
+func isValidAdminStatus(status string) bool {
+	return status == "active" || status == "disabled"
+}
+
 // CreateAdminUser 创建新管理员账户
 func (s *AdminAuthService) CreateAdminUser(username, password, realName, role string) (*models.AdminUser, error) {
 	username = strings.TrimSpace(username)
@@ -244,8 +254,12 @@ func (s *AdminAuthService) CreateAdminUser(username, password, realName, role st
 		return nil, fmt.Errorf("密码长度不能低于%d位", adminPasswordMinLength)
 	}
 
+	role = strings.TrimSpace(role)
 	if role == "" {
 		role = "editor"
+	}
+	if !isValidAdminRole(role) {
+		return nil, fmt.Errorf("无效的管理员角色: %s", role)
 	}
 
 	if db.DB != nil {
@@ -293,46 +307,87 @@ func (s *AdminAuthService) UpdateAdminUser(id int64, realName, role, status, new
 		return nil, errors.New("无数据库环境")
 	}
 
-	var user models.AdminUser
-	if err := db.DB.First(&user, id).Error; err != nil {
-		return nil, fmt.Errorf("未找到指定管理员 ID: %d", id)
-	}
+	realName = strings.TrimSpace(realName)
+	role = strings.TrimSpace(role)
+	status = strings.TrimSpace(status)
+	newPassword = strings.TrimSpace(newPassword)
 
-	updates := make(map[string]interface{})
-	if realName != "" {
-		updates["real_name"] = realName
-		user.RealName = realName
+	if role != "" && !isValidAdminRole(role) {
+		return nil, fmt.Errorf("无效的管理员角色: %s", role)
 	}
-	if role != "" {
-		updates["role"] = role
-		user.Role = role
+	if status != "" && !isValidAdminStatus(status) {
+		return nil, fmt.Errorf("无效的管理员状态: %s", status)
 	}
-	if status != "" {
-		updates["status"] = status
-		user.Status = status
-	}
+	var pwdHash string
 	if newPassword != "" {
 		if len(newPassword) < adminPasswordMinLength {
 			return nil, fmt.Errorf("新密码长度不能少于%d位", adminPasswordMinLength)
 		}
-		pwdHash, err := s.HashPasswordSecure(newPassword)
+		var err error
+		pwdHash, err = s.HashPasswordSecure(newPassword)
 		if err != nil {
 			return nil, err
 		}
-		updates["salt"] = adminPasswordSaltMarker
-		updates["password_hash"] = pwdHash
 	}
 
-	updates["updated_at"] = time.Now()
+	var user models.AdminUser
+	err := db.DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&user, id).Error; err != nil {
+			return fmt.Errorf("未找到指定管理员 ID: %d", id)
+		}
 
-	if err := db.DB.Model(&user).Updates(updates).Error; err != nil {
-		return nil, fmt.Errorf("更新管理员信息失败: %w", err)
+		updates := make(map[string]interface{})
+		if realName != "" {
+			updates["real_name"] = realName
+			user.RealName = realName
+		}
+		nextRole := user.Role
+		if role != "" {
+			nextRole = role
+		}
+		nextStatus := user.Status
+		if status != "" {
+			nextStatus = status
+		}
+		// 事务内行锁保护：禁止禁用或降级最后一名活跃 super_admin
+		if user.Role == "super_admin" && user.Status == "active" && (nextRole != "super_admin" || nextStatus != "active") {
+			var activeSupers []models.AdminUser
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+				Where("role = ? AND status = 'active'", "super_admin").
+				Find(&activeSupers).Error; err != nil {
+				return fmt.Errorf("校验活跃超级管理员数量失败: %w", err)
+			}
+			if len(activeSupers) <= 1 {
+				return errors.New("安全保护拦截: 禁止禁用或降级最后一名活跃的超级管理员")
+			}
+		}
+		if role != "" {
+			updates["role"] = nextRole
+			user.Role = nextRole
+		}
+		if status != "" {
+			updates["status"] = nextStatus
+			user.Status = nextStatus
+		}
+		if newPassword != "" {
+			updates["salt"] = adminPasswordSaltMarker
+			updates["password_hash"] = pwdHash
+		}
+		updates["updated_at"] = time.Now()
+
+		if err := tx.Model(&user).Updates(updates).Error; err != nil {
+			return fmt.Errorf("更新管理员信息失败: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	return &user, nil
 }
 
-// DeleteAdminUser 删除管理员 (具备防自杀与防最后超管删除双重保护)
+// DeleteAdminUser 删除管理员 (具备防自杀与事务内防最后超管删除双重保护)
 func (s *AdminAuthService) DeleteAdminUser(id int64, operatorAdminID int64) error {
 	if id == operatorAdminID {
 		return errors.New("安全保护拦截: 禁止删除当前正在登录的自身账户")
@@ -342,19 +397,25 @@ func (s *AdminAuthService) DeleteAdminUser(id int64, operatorAdminID int64) erro
 		return nil
 	}
 
-	var user models.AdminUser
-	if err := db.DB.First(&user, id).Error; err != nil {
-		return errors.New("管理员不存在")
-	}
-
-	// 若为超级管理员，检查是否是最后一位超级管理员
-	if user.Role == "super_admin" {
-		var superCount int64
-		db.DB.Model(&models.AdminUser{}).Where("role = ? AND status = 'active'", "super_admin").Count(&superCount)
-		if superCount <= 1 {
-			return errors.New("安全保护拦截: 系统必须至少保留一位启用的超级管理员，无法删除")
+	return db.DB.Transaction(func(tx *gorm.DB) error {
+		var user models.AdminUser
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&user, id).Error; err != nil {
+			return errors.New("管理员不存在")
 		}
-	}
 
-	return db.DB.Delete(&user).Error
+		// 若为活跃超级管理员，事务内行锁检查是否是最后一位超级管理员
+		if user.Role == "super_admin" && user.Status == "active" {
+			var activeSupers []models.AdminUser
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+				Where("role = ? AND status = 'active'", "super_admin").
+				Find(&activeSupers).Error; err != nil {
+				return fmt.Errorf("校验活跃超级管理员数量失败: %w", err)
+			}
+			if len(activeSupers) <= 1 {
+				return errors.New("安全保护拦截: 系统必须至少保留一位启用的超级管理员，无法删除")
+			}
+		}
+
+		return tx.Delete(&user).Error
+	})
 }

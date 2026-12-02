@@ -59,17 +59,6 @@ func main() {
 	if err = system.EnsureInitialAdmin(); err != nil {
 		panic(err)
 	}
-	if err = system.EnsureAIBreakthroughData(); err != nil {
-		panic(err)
-	}
-	if shouldEnsureSDUIAcceptanceData(config.Pro, config.Cfg) {
-		if err = system.EnsureLocalSDUITenants(); err != nil {
-			panic(err)
-		}
-		if err = system.EnsureSDUIAcceptanceData(); err != nil {
-			panic(err)
-		}
-	}
 	// 优惠券锁定定时回收：清理超过 TTL 的支付中断残留，避免优惠券长期不可用。
 	go func() {
 		cleanup := func() {
@@ -160,7 +149,7 @@ func main() {
 	app.ConfigureHost(func(su *iris.Supervisor) {
 		su.Server.ReadHeaderTimeout = 10 * time.Second
 		su.Server.ReadTimeout = 30 * time.Second
-		su.Server.WriteTimeout = 60 * time.Second
+		su.Server.WriteTimeout = 120 * time.Second
 		su.Server.IdleTimeout = 120 * time.Second
 	})
 

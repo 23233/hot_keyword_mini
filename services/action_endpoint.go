@@ -2,10 +2,16 @@
 package services
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hot_keyword/db"
 	"hot_keyword/models"
+	"io"
+	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -75,6 +81,22 @@ func NewActionEndpointService() *ActionEndpointService {
 		Description: "按服务端商品配置重算购物车价格与合计",
 		RequireAuth: false,
 		Handler:     s.handleCartQuote,
+	})
+
+	// 注册官方内置受控端点: 受控内网 BFF 上游连接器调用
+	s.RegisterEndpoint(ActionEndpointMeta{
+		Name:        "upstream.call",
+		Description: "通过租户受控上游白名单代理调用内网业务服务",
+		RequireAuth: false,
+		Handler:     s.handleUpstreamCall,
+	})
+
+	// 注册官方内置受控端点: 微信手机号绑定（支持转发上游或本地受控占位）
+	s.RegisterEndpoint(ActionEndpointMeta{
+		Name:        "user.bind_phone",
+		Description: "处理微信小程序手机号授权绑定与上游同步",
+		RequireAuth: true,
+		Handler:     s.handleUserBindPhone,
 	})
 
 	// 通用领域沙箱端点：用于本地协议、Block、MCP 和微信运行时验收。
@@ -147,8 +169,31 @@ func IsRegisteredActionEndpoint(name string) bool {
 	return actionEndpointRegistry.HasEndpoint(name)
 }
 
-// ExecuteActionEndpoint 执行受控业务端点
+// sanitizeClientPayload 剥离客户端传入 payload 中所有以 _ 开头的内部保留键，防止伪造服务端内部上下文。
+func sanitizeClientPayload(payload map[string]interface{}) map[string]interface{} {
+	if payload == nil {
+		return map[string]interface{}{}
+	}
+	clean := make(map[string]interface{}, len(payload))
+	for k, v := range payload {
+		if strings.HasPrefix(strings.TrimSpace(k), "_") {
+			continue
+		}
+		clean[k] = v
+	}
+	return clean
+}
+
+// ExecuteActionEndpoint 执行受控业务端点（兼容旧签名，委托至 ExecuteActionEndpointWithContext）。
 func (s *ActionEndpointService) ExecuteActionEndpoint(appID, openID, endpoint string, payload map[string]interface{}, idempotencyKey string) (interface{}, error) {
+	return s.ExecuteActionEndpointWithContext(context.Background(), appID, openID, "", endpoint, payload, idempotencyKey)
+}
+
+// ExecuteActionEndpointWithContext 执行受控业务端点，显式接收请求上下文与经校验的 Authorization 头。
+func (s *ActionEndpointService) ExecuteActionEndpointWithContext(ctx context.Context, appID, openID, authHeader, endpoint string, payload map[string]interface{}, idempotencyKey string) (interface{}, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if appID == "" {
 		return nil, errors.New("app_id 不能为空")
 	}
@@ -178,16 +223,22 @@ func (s *ActionEndpointService) ExecuteActionEndpoint(appID, openID, endpoint st
 		idempotencyKey = fmt.Sprintf("idem_%s_%d", ut.RandomStr(12), time.Now().UnixNano())
 	}
 
+	// 统一剥离客户端 payload 中所有 _ 前缀内部键
+	safePayload := sanitizeClientPayload(payload)
+
+	// 上游代理与手机号绑定端点显式传递服务端 ctx 与经校验的 authHeader，杜绝通过 payload 注入内部键
+	switch endpoint {
+	case "upstream.call":
+		return s.handleUpstreamCallWithContext(ctx, appID, openID, authHeader, safePayload, idempotencyKey)
+	case "user.bind_phone":
+		return s.handleUserBindPhoneWithContext(ctx, appID, openID, authHeader, safePayload, idempotencyKey)
+	}
+
 	// 将端点名以内部字段传给通用沙箱处理器，复制 Map 避免污染调用方状态。
 	if strings.HasPrefix(endpoint, "chat.") || strings.HasPrefix(endpoint, "media.") || strings.HasPrefix(endpoint, "order.") || strings.HasPrefix(endpoint, "logistics.") || strings.HasPrefix(endpoint, "after_sale.") || strings.HasPrefix(endpoint, "service.") || strings.HasPrefix(endpoint, "membership.") || strings.HasPrefix(endpoint, "ads.") || strings.HasPrefix(endpoint, "wallet.") {
-		cloned := make(map[string]interface{}, len(payload)+1)
-		for key, value := range payload {
-			cloned[key] = value
-		}
-		cloned["_endpoint"] = endpoint
-		payload = cloned
+		safePayload["_endpoint"] = endpoint
 	}
-	return meta.Handler(appID, openID, payload, idempotencyKey)
+	return meta.Handler(appID, openID, safePayload, idempotencyKey)
 }
 
 // handleGameRedeem 游戏礼包领取事务实现 (行级悲观锁、库存扣减、幂等防刷)
@@ -527,4 +578,279 @@ func (s *ActionEndpointService) handleCartQuote(appID, openID string, payload ma
 		items = append(items, item)
 	}
 	return QuoteCart(appID, items)
+}
+
+// handleUpstreamCall 受控上游连接器动作端点（兼容注册表签名）。
+func (s *ActionEndpointService) handleUpstreamCall(appID, openID string, payload map[string]interface{}, idempotencyKey string) (interface{}, error) {
+	return s.handleUpstreamCallWithContext(context.Background(), appID, openID, "", payload, idempotencyKey)
+}
+
+// handleUpstreamCallWithContext 受控上游连接器动作端点，按租户白名单代理调用内网服务。
+func (s *ActionEndpointService) handleUpstreamCallWithContext(ctx context.Context, appID, openID, authHeader string, payload map[string]interface{}, idempotencyKey string) (interface{}, error) {
+	if payload == nil {
+		return nil, domainError("INVALID_ARGUMENT", "upstream.call 缺少参数载荷")
+	}
+	upstream := strings.TrimSpace(domainText(payload, "upstream"))
+	path := strings.TrimSpace(domainText(payload, "path"))
+	method := strings.TrimSpace(domainText(payload, "method"))
+	if upstream == "" || path == "" {
+		return nil, domainError("INVALID_ARGUMENT", "upstream 与 path 不能为空")
+	}
+
+	var queryMap map[string]interface{}
+	if q, ok := payload["query"].(map[string]interface{}); ok {
+		queryMap = q
+	}
+	var bodyMap map[string]interface{}
+	if b, ok := payload["body"].(map[string]interface{}); ok {
+		bodyMap = b
+	}
+
+	var userID int64
+	if db.DB != nil && openID != "" && !strings.HasPrefix(openID, "guest_") {
+		var user models.User
+		if err := db.DB.Where("app_id = ? AND wechat_openid = ?", appID, openID).First(&user).Error; err == nil {
+			userID = user.ID
+		}
+	}
+
+	res, err := ExecuteUpstreamCall(ctx, appID, userID, openID, authHeader, UpstreamCallRequest{
+		Upstream: upstream,
+		Path:     path,
+		Method:   method,
+		Query:    queryMap,
+		Body:     bodyMap,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return map[string]interface{}{
+		"status_code": res.StatusCode,
+		"latency_ms":  res.LatencyMS,
+		"data":        res.Data,
+	}, nil
+}
+
+// extractBoundPhoneFromUpstreamData 从上游绑定响应中递归提取手机号字段。
+func extractBoundPhoneFromUpstreamData(data interface{}) string {
+	obj, ok := data.(map[string]interface{})
+	if !ok {
+		return ""
+	}
+	for _, key := range []string{"phone", "phone_number", "tel_phone", "mobile"} {
+		if raw, exists := obj[key].(string); exists && strings.TrimSpace(raw) != "" {
+			return strings.TrimSpace(raw)
+		}
+	}
+	if nested, ok := obj["data"].(map[string]interface{}); ok {
+		return extractBoundPhoneFromUpstreamData(nested)
+	}
+	return ""
+}
+
+// handleUserBindPhone 处理手机号绑定动作（兼容注册表签名）。
+func (s *ActionEndpointService) handleUserBindPhone(appID, openID string, payload map[string]interface{}, idempotencyKey string) (interface{}, error) {
+	return s.handleUserBindPhoneWithContext(context.Background(), appID, openID, "", payload, idempotencyKey)
+}
+
+// fetchWechatPhoneNumberByCode 使用租户 AppID/AppSecret 调用微信官方接口解密真实手机号。
+func fetchWechatPhoneNumberByCode(ctx context.Context, appID, appSecret, code string) (string, error) {
+	if strings.TrimSpace(appID) == "" || strings.TrimSpace(appSecret) == "" || strings.Contains(strings.ToLower(appSecret), "placeholder") {
+		return "", errors.New("租户未配置有效的微信 AppSecret")
+	}
+
+	accessToken, err := GetWechatAccessToken(ctx, appID, appSecret)
+	if err != nil {
+		return "", err
+	}
+
+	phoneURL := "https://api.weixin.qq.com/wxa/business/getuserphonenumber?access_token=" + url.QueryEscape(accessToken)
+	bodyBytes, _ := json.Marshal(map[string]string{"code": code})
+	phoneReq, err := http.NewRequestWithContext(ctx, http.MethodPost, phoneURL, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return "", fmt.Errorf("构造微信手机号解密请求失败: %s", SanitizeWechatError(err))
+	}
+	phoneReq.Header.Set("Content-Type", "application/json")
+	phoneResp, err := sharedWechatHTTPClient.Do(phoneReq)
+	if err != nil {
+		return "", fmt.Errorf("请求微信手机号解密接口失败: %s", SanitizeWechatError(err))
+	}
+	defer phoneResp.Body.Close()
+
+	if phoneResp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("微信手机号解密接口返回异常状态码: %d", phoneResp.StatusCode)
+	}
+
+	rawBody, err := io.ReadAll(io.LimitReader(phoneResp.Body, maxWechatAPIResponseBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("读取微信手机号解密响应失败: %s", SanitizeWechatError(err))
+	}
+	if len(rawBody) > maxWechatAPIResponseBytes {
+		return "", errors.New("微信手机号解密响应体超过安全大小限制")
+	}
+
+	var phoneResult struct {
+		ErrCode   int    `json:"errcode"`
+		ErrMsg    string `json:"errmsg"`
+		PhoneInfo struct {
+			PhoneNumber     string `json:"phoneNumber"`
+			PurePhoneNumber string `json:"purePhoneNumber"`
+		} `json:"phone_info"`
+	}
+	if err := json.Unmarshal(rawBody, &phoneResult); err != nil {
+		return "", errors.New("解析微信手机号解密响应失败")
+	}
+	if phoneResult.ErrCode != 0 {
+		return "", fmt.Errorf("微信手机号解密失败: %d %s", phoneResult.ErrCode, phoneResult.ErrMsg)
+	}
+	phone := strings.TrimSpace(phoneResult.PhoneInfo.PurePhoneNumber)
+	if phone == "" {
+		phone = strings.TrimSpace(phoneResult.PhoneInfo.PhoneNumber)
+	}
+	if phone == "" {
+		return "", errors.New("微信未返回有效手机号")
+	}
+	return phone, nil
+}
+
+// EnsureTenantCapabilityEnabled 校验租户是否有效且未被禁用指定能力（如 bind_phone）。
+func EnsureTenantCapabilityEnabled(appID, capability string) error {
+	if strings.TrimSpace(appID) == "" {
+		return domainError("INVALID_ARGUMENT", "app_id 不能为空")
+	}
+	if db.DB == nil {
+		return nil
+	}
+	var app models.MiniApp
+	if err := db.DB.Where("app_id = ?", appID).First(&app).Error; err != nil {
+		return domainError("NOT_FOUND", "当前小程序租户不存在")
+	}
+	if strings.TrimSpace(capability) != "" {
+		allowed, err := EnsureAppCapability(appID, []string{capability})
+		if err != nil {
+			return domainError("CAPABILITY_CHECK_FAILED", "能力状态检查失败")
+		}
+		if !allowed {
+			return domainError("CAPABILITY_DISABLED", "当前小程序未启用 "+capability+" 能力")
+		}
+	}
+	return nil
+}
+
+// isUpstreamBindResponseOK 校验受信任上游绑定响应必须同时满足 status_code == 200 且业务 code == 0。
+func isUpstreamBindResponseOK(resMap map[string]interface{}) bool {
+	if resMap == nil {
+		return false
+	}
+	statusCode, ok := resMap["status_code"].(int)
+	if !ok || statusCode != http.StatusOK {
+		return false
+	}
+	dataObj, ok := resMap["data"].(map[string]interface{})
+	if !ok {
+		return false
+	}
+	rawCode, exists := dataObj["code"]
+	if !exists || rawCode == nil {
+		return false
+	}
+	return normalizeCodeString(rawCode) == "0"
+}
+
+// handleUserBindPhoneWithContext 处理手机号绑定动作：禁止客户端自由指定 upstream/path，
+// 优先使用当前租户 AppID/AppSecret 调用微信官方接口解密真实手机号，落库 users.phone_number 后触发老 VIP 映射认领。
+func (s *ActionEndpointService) handleUserBindPhoneWithContext(ctx context.Context, appID, openID, authHeader string, payload map[string]interface{}, idempotencyKey string) (interface{}, error) {
+	if payload == nil {
+		return nil, domainError("INVALID_ARGUMENT", "手机号绑定参数不能为空")
+	}
+	if strings.TrimSpace(domainText(payload, "upstream")) != "" || strings.TrimSpace(domainText(payload, "path")) != "" {
+		return nil, domainError("FORBIDDEN", "禁止客户端自由指定手机号绑定上游地址")
+	}
+	code := strings.TrimSpace(domainText(payload, "code"))
+	if code == "" {
+		code = strings.TrimSpace(domainText(payload, "phone_code"))
+	}
+	if code == "" {
+		return nil, domainError("INVALID_ARGUMENT", "微信手机号授权 code 不能为空")
+	}
+	if openID == "" || strings.HasPrefix(openID, "guest_") {
+		return nil, domainError("UNAUTHORIZED", "请先完成微信登录后再绑定手机号")
+	}
+
+	var boundPhone string
+	targetUpstream := "gtt_analytics"
+
+	// 1. 优先使用当前租户 AppID/AppSecret 调用微信官方 getuserphonenumber 解密真实手机号
+	if db.DB != nil {
+		var app models.MiniApp
+		if err := db.DB.Where("app_id = ?", appID).First(&app).Error; err == nil {
+			if strings.TrimSpace(app.AppSecret) != "" && !strings.Contains(strings.ToLower(app.AppSecret), "placeholder") {
+				phone, err := fetchWechatPhoneNumberByCode(ctx, app.AppID, app.AppSecret, code)
+				if err != nil {
+					return nil, domainError("UPSTREAM_ERROR", err.Error())
+				}
+				boundPhone = phone
+			}
+		}
+	}
+
+	// 2. 若租户未配置真实 AppSecret，仅当租户配置了受信任绑定上游且上游返回 status_code==200 && code==0 时才采信
+	if boundPhone == "" && db.DB != nil {
+		configs, err := loadTenantUpstreams(appID)
+		if err == nil {
+			if cfg, ok := configs[targetUpstream]; ok && cfg.Enabled {
+				forwardPayload := map[string]interface{}{
+					"upstream": targetUpstream,
+					"path":     "/mini/u/bind_phone",
+					"method":   "POST",
+					"body": map[string]interface{}{
+						"code":            code,
+						"open_id":         openID,
+						"idempotency_key": idempotencyKey,
+					},
+				}
+				result, callErr := s.handleUpstreamCallWithContext(ctx, appID, openID, authHeader, forwardPayload, idempotencyKey)
+				if callErr != nil {
+					return nil, callErr
+				}
+				resMap, _ := result.(map[string]interface{})
+				if !isUpstreamBindResponseOK(resMap) {
+					return nil, domainError("UPSTREAM_ERROR", "受信任上游手机号绑定校验未通过")
+				}
+				boundPhone = extractBoundPhoneFromUpstreamData(resMap["data"])
+			}
+		}
+	}
+
+	if boundPhone == "" {
+		return nil, domainError("UNAVAILABLE", "当前租户未配置有效的微信手机号解密能力")
+	}
+
+	// 3. 落库 users.phone_number 并触发 ResolveOrClaimUpstreamUserLink 认领老 VIP 映射
+	var claimedUpstreamUID string
+	if db.DB != nil {
+		var user models.User
+		if err := db.DB.Where("app_id = ? AND wechat_openid = ?", appID, openID).First(&user).Error; err != nil {
+			return nil, domainError("NOT_FOUND", "当前登录用户不存在")
+		}
+		if err := db.DB.Model(&user).Updates(map[string]interface{}{
+			"phone_number": boundPhone,
+			"updated_at":   time.Now(),
+		}).Error; err != nil {
+			return nil, domainError("INTERNAL_ERROR", "保存绑定手机号失败")
+		}
+		if link, err := ResolveOrClaimUpstreamUserLink(appID, targetUpstream, user.ID, openID); err == nil && link != nil {
+			claimedUpstreamUID = link.UpstreamUID
+		}
+	}
+
+	return map[string]interface{}{
+		"bound":           true,
+		"app_id":          appID,
+		"open_id":         openID,
+		"phone_number":    boundPhone,
+		"upstream_uid":    claimedUpstreamUID,
+		"idempotency_key": idempotencyKey,
+		"message":         "手机号绑定成功",
+	}, nil
 }

@@ -1,0 +1,1650 @@
+// Primitives.tsx
+import React, { useEffect, useMemo, useRef, useState } from 'react'
+import {
+  View,
+  Text,
+  Image,
+  ScrollView,
+  Input,
+  Textarea,
+  Switch,
+  Slider,
+  Swiper,
+  SwiperItem,
+  Video,
+  Picker,
+  Button,
+  Canvas,
+  RootPortal
+} from '@tarojs/components'
+import Taro from '@tarojs/taro'
+import { BlockItem, BlockAction } from '../../types/sdui'
+import { capRepeatItems, resolveBindingValue } from '../../utils/action'
+import { evaluateCondition } from '../../utils/condition'
+import { resolveRemoteUrl } from '../../config/env'
+import { resolveNodeStyle } from './twEngine'
+import { resolvePendingPrivacy } from './PrivacyGuardModal'
+
+/** 将动态属性安全清洗为有限数值，杜绝 NaN / Infinity 传入小程序原生组件 */
+export function toFiniteNumber(raw: any, fallback: number, min?: number): number {
+  if (raw === undefined || raw === null || raw === '') return fallback
+  const num = Number(raw)
+  if (!Number.isFinite(num)) return fallback
+  return min !== undefined ? Math.max(min, num) : num
+}
+
+/** 解析 tw 字符串中的 {{...}} 动态模板插值，[ ... ] 内保留空白为下划线 _，并剥离危险字符防止类名与 CSS 注入 */
+export function interpolateTWString(raw: string | undefined, context: Record<string, any> | undefined): string | undefined {
+  if (typeof raw !== 'string' || !raw.includes('{{') || !raw.includes('}}')) return raw
+  return raw.replace(/\{\{([^{}]+)\}\}/g, (match, _expr, offset: number, fullStr: string) => {
+    const resolved = resolveBindingValue(match, context)
+    if (resolved === null || resolved === undefined) return ''
+    const before = fullStr.slice(0, offset)
+    const insideBracket = before.lastIndexOf('[') > before.lastIndexOf(']')
+    const cleaned = String(resolved).replace(/[;{}\[\]\\'"]/g, '')
+    if (insideBracket) {
+      return cleaned.trim().replace(/\s+/g, '_')
+    }
+    return cleaned.trim().replace(/\s+/g, ' ')
+  })
+}
+
+/** 统一解析原语节点三态样式（常态 + conditional_tw + active_tw），支持 tw 内动态模板插值 */
+function computeNodeStyle(block: BlockItem, context: Record<string, any> | undefined, isActive = false): React.CSSProperties {
+  const rawTw = (block as any).tw as string | undefined
+  const rawActiveTw = (block as any).active_tw as string | undefined
+  const rawCondTw = (block as any).conditional_tw as Array<{ when: any; tw: string }> | undefined
+
+  const needsTw = typeof rawTw === 'string' && rawTw.includes('{{') && rawTw.includes('}}')
+  const needsActive = typeof rawActiveTw === 'string' && rawActiveTw.includes('{{') && rawActiveTw.includes('}}')
+  const needsCond = Array.isArray(rawCondTw) && rawCondTw.some((c) => typeof c?.tw === 'string' && c.tw.includes('{{') && c.tw.includes('}}'))
+
+  const targetBlock: BlockItem = (needsTw || needsActive || needsCond)
+    ? ({
+        ...block,
+        ...(needsTw ? { tw: interpolateTWString(rawTw, context) } : {}),
+        ...(needsActive ? { active_tw: interpolateTWString(rawActiveTw, context) } : {}),
+        ...(needsCond
+          ? {
+              conditional_tw: rawCondTw!.map((item) =>
+                item && typeof item.tw === 'string' && item.tw.includes('{{') && item.tw.includes('}}')
+                  ? { ...item, tw: interpolateTWString(item.tw, context) || '' }
+                  : item
+              )
+            }
+          : {})
+      } as BlockItem)
+    : block
+
+  return resolveNodeStyle(targetBlock, (rule) => evaluateCondition(rule, context || {}), isActive)
+}
+
+/** 原语组件统一入参 */
+export interface PrimitiveProps {
+  /** 当前 SDUI 节点 */
+  block: BlockItem
+  /** 动作派发回调 */
+  onAction?: (action?: BlockAction, extraContext?: Record<string, any>) => void
+  /** 运行时上下文 ($data/$state/$app/$query/$item/$index) */
+  context?: Record<string, any>
+  /** 递归渲染子节点 */
+  renderBlock: (child: BlockItem, childCtx?: Record<string, any>) => React.ReactNode
+}
+
+/** 提取节点子节点列表（纯 SDUI 2.0：仅认一等字段 block.children） */
+function getChildren(block: BlockItem): BlockItem[] {
+  return Array.isArray(block.children) ? block.children : []
+}
+
+// 拦截 cover_color 中的 CSS 注入向量（url / javascript / expression / 分号 / 花括号 / @import）
+const UNSAFE_COVER_COLOR_RE = /[;{}<>]|url\s*\(|expression\s*\(|@import|javascript:/i
+
+/** 校验并净化 ImagePrimitive 的 cover_color，拦截 CSS 注入 */
+export function sanitizeCoverColor(raw: unknown): string {
+  if (typeof raw !== 'string') return ''
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > 256 || UNSAFE_COVER_COLOR_RE.test(trimmed)) return ''
+  return trimmed
+}
+
+/** 统一解析媒体资源地址（支持绝对 URL、data URI、/api/ 及 COS/CDN 相对路径拼接） */
+function resolveMediaSrc(raw: any, cosCdnUrl: string): string {
+  const rawSrc = String(raw || '').trim()
+  if (!rawSrc) return ''
+  if (/^(https?:\/\/|data:)/i.test(rawSrc) || rawSrc.startsWith('/api/')) {
+    return resolveRemoteUrl(rawSrc)
+  }
+  if (cosCdnUrl) {
+    return `${cosCdnUrl.replace(/\/$/, '')}/${rawSrc.replace(/^\//, '')}`
+  }
+  return resolveRemoteUrl(rawSrc)
+}
+
+/** 1. view：万能无样式容器，支持 active_tw 按下态、conditional_tw、hoverClass、onLongPress、action、children 递归 */
+export const ViewPrimitive: React.FC<PrimitiveProps> = ({ block, onAction, context, renderBlock }) => {
+  const [pressed, setPressed] = useState(false)
+  const props = block.props || {}
+  const hasPressStyle = Boolean((block as any).active_tw)
+  const style = computeNodeStyle(block, context, pressed)
+  const children = getChildren(block)
+  const clickable = Boolean(block.action || block.events?.tap)
+  const longPressable = Boolean(block.events?.longpress || props.longpress_action)
+
+  return (
+    <View
+      id={block.id}
+      className="sdui-p sdui-p-view"
+      style={style}
+      hoverClass={props.hover_class ? String(props.hover_class) : undefined}
+      onTouchStart={hasPressStyle ? () => setPressed(true) : undefined}
+      onTouchEnd={hasPressStyle ? () => setPressed(false) : undefined}
+      onTouchCancel={hasPressStyle ? () => setPressed(false) : undefined}
+      onClick={clickable ? (e) => { e.stopPropagation(); onAction?.(block.action) } : undefined}
+      onLongPress={longPressable ? (e) => { e.stopPropagation(); onAction?.(props.longpress_action, { __event: 'longpress' }) } : undefined}
+    >
+      {children.map((child, idx) => (
+        <React.Fragment key={child.id || `${block.id}_c_${idx}`}>
+          {renderBlock(child)}
+        </React.Fragment>
+      ))}
+    </View>
+  )
+}
+
+/** 2. text：纯文本原语，支持 content/text 模板绑定、userSelect、onLongPress、action */
+export const TextPrimitive: React.FC<PrimitiveProps> = ({ block, onAction, context }) => {
+  const props = block.props || {}
+  const style = computeNodeStyle(block, context, false)
+  const rawContent = props.content !== undefined ? props.content : (props.text !== undefined ? props.text : '')
+  const textStr = rawContent === null || rawContent === undefined ? '' : String(rawContent)
+  const clickable = Boolean(block.action || block.events?.tap)
+  const longPressable = Boolean(block.events?.longpress || props.longpress_action)
+
+  return (
+    <Text
+      id={block.id}
+      className="sdui-p sdui-p-text"
+      style={style}
+      userSelect={Boolean(props.user_select ?? props.selectable)}
+      onClick={clickable ? (e) => { e.stopPropagation(); onAction?.(block.action) } : undefined}
+      onLongPress={longPressable ? (e) => { e.stopPropagation(); onAction?.(props.longpress_action, { __event: 'longpress' }) } : undefined}
+    >
+      {textStr}
+    </Text>
+  )
+}
+
+/** 3. image：图片原语，支持 COS/CDN 图床拼接、空图/破图优雅兜底、mode、lazy_load、webp、长按菜单与快捷预览 */
+export const ImagePrimitive: React.FC<PrimitiveProps> = ({ block, onAction, context, renderBlock }) => {
+  const props = block.props || {}
+  const style = computeNodeStyle(block, context, false)
+  const rawSrc = String(props.src || props.url || '').trim()
+  const cosCdnUrl = String(context?.cos_cdn_url || '').trim()
+  const src = useMemo(() => resolveMediaSrc(rawSrc, cosCdnUrl), [rawSrc, cosCdnUrl])
+
+  const [loadError, setLoadError] = useState(false)
+  useEffect(() => {
+    setLoadError(false)
+  }, [src])
+
+  const mode = (props.mode || 'aspectFill') as any
+  const lazyLoad = props.lazy_load !== false
+  const canPreview = Boolean(props.preview) && Boolean(src) && !/^data:/i.test(src)
+  const clickable = Boolean(block.action || block.events?.tap)
+  const coverColor = sanitizeCoverColor(props.cover_color)
+
+  const handleImageClick = (e: any) => {
+    if (clickable) {
+      e.stopPropagation()
+      onAction?.(block.action)
+      return
+    }
+    if (canPreview) {
+      e.stopPropagation()
+      const filteredUrls = Array.isArray(props.preview_urls) && props.preview_urls.length > 0
+        ? props.preview_urls.map((u: any) => resolveMediaSrc(u, cosCdnUrl)).filter((u: string) => Boolean(u) && !/^data:/i.test(u))
+        : []
+      const previewUrls = filteredUrls.length > 0 ? filteredUrls : [src]
+      Taro.previewImage({ current: src, urls: previewUrls }).catch(() => {})
+    }
+  }
+
+  if (!src || loadError) {
+    const fallbackText = props.fallback_text !== undefined && props.fallback_text !== null
+      ? String(props.fallback_text)
+      : ''
+    const children = getChildren(block)
+    const { background: _bg, backgroundColor: _bgc, ...styleWithoutBg } = style
+    const isGradientCover = /gradient\(/i.test(coverColor)
+    const baseFallbackStyle: React.CSSProperties = coverColor
+      ? (isGradientCover ? { ...styleWithoutBg, background: coverColor } : { ...styleWithoutBg, backgroundColor: coverColor })
+      : style
+    const fallbackStyle: React.CSSProperties = fallbackText
+      ? { display: 'flex', alignItems: 'center', justifyContent: 'center', ...baseFallbackStyle }
+      : baseFallbackStyle
+    return (
+      <View
+        id={block.id}
+        className="sdui-p sdui-p-image sdui-p-image-fallback"
+        style={fallbackStyle}
+        onClick={clickable ? (e) => { e.stopPropagation(); onAction?.(block.action) } : undefined}
+      >
+        {fallbackText ? (
+          <Text style={{ fontWeight: 'bold' }}>{fallbackText}</Text>
+        ) : (
+          children.map((child, idx) => (
+            <React.Fragment key={child.id || `${block.id}_img_fb_${idx}`}>
+              {renderBlock(child)}
+            </React.Fragment>
+          ))
+        )}
+      </View>
+    )
+  }
+
+  return (
+    <Image
+      id={block.id}
+      className="sdui-p sdui-p-image"
+      style={style}
+      src={src}
+      mode={mode}
+      lazyLoad={lazyLoad}
+      webp={Boolean(props.webp)}
+      showMenuByLongpress={Boolean(props.show_menu_by_longpress)}
+      onError={() => setLoadError(true)}
+      onClick={(clickable || canPreview) ? handleImageClick : undefined}
+    />
+  )
+}
+
+/** 4. scroll：横向 / 纵向滚动容器，支持触底/触顶加载、下拉刷新、scrollIntoView、scrollTop 等完整属性 */
+export const ScrollPrimitive: React.FC<PrimitiveProps> = ({ block, onAction, context, renderBlock }) => {
+  const props = block.props || {}
+  const style = computeNodeStyle(block, context, false)
+  const direction = String(props.direction || 'x').toLowerCase()
+  const isX = direction === 'x' || direction === 'horizontal'
+  const isY = direction === 'y' || direction === 'vertical'
+  const children = getChildren(block)
+  const hasLowerEvent = Boolean(block.events?.scroll_to_lower || props.scroll_to_lower_action)
+  const hasUpperEvent = Boolean(block.events?.scroll_to_upper || props.scroll_to_upper_action)
+  const hasRefresherEvent = Boolean(block.events?.refresher_refresh || props.refresher_action)
+
+  return (
+    <ScrollView
+      id={block.id}
+      className="sdui-p sdui-p-scroll"
+      style={style}
+      scrollX={isX}
+      scrollY={isY}
+      enableFlex={props.enableFlex !== false && props.enable_flex !== false}
+      enhanced={Boolean(props.enhanced)}
+      showScrollbar={Boolean(props.show_scrollbar)}
+      lowerThreshold={toFiniteNumber(props.lower_threshold, 50, 0)}
+      upperThreshold={toFiniteNumber(props.upper_threshold, 50, 0)}
+      scrollIntoView={props.scroll_into_view ? String(props.scroll_into_view) : undefined}
+      scrollTop={props.scroll_top !== undefined ? toFiniteNumber(props.scroll_top, 0, 0) : undefined}
+      scrollWithAnimation={Boolean(props.scroll_with_animation)}
+      refresherEnabled={Boolean(props.refresher_enabled)}
+      refresherTriggered={props.refresher_triggered !== undefined ? Boolean(props.refresher_triggered) : undefined}
+      onScrollToLower={hasLowerEvent ? () => onAction?.(props.scroll_to_lower_action, { __event: 'scroll_to_lower' }) : undefined}
+      onScrollToUpper={hasUpperEvent ? () => onAction?.(props.scroll_to_upper_action, { __event: 'scroll_to_upper' }) : undefined}
+      onRefresherRefresh={hasRefresherEvent ? () => onAction?.(props.refresher_action, { __event: 'refresher_refresh' }) : undefined}
+    >
+      {children.map((child, idx) => (
+        <React.Fragment key={child.id || `${block.id}_s_${idx}`}>
+          {renderBlock(child)}
+        </React.Fragment>
+      ))}
+    </ScrollView>
+  )
+}
+
+/** 5. for：声明式循环渲染，截断 200 项，空数组渲染 empty_node，支持 props.fragment 无包裹输出，注入 $item 与 $index */
+export const ForPrimitive: React.FC<PrimitiveProps> = ({ block, context, renderBlock }) => {
+  const props = block.props || {}
+  const style = computeNodeStyle(block, context, false)
+  const rawItems = props.items
+  const resolvedItems = Array.isArray(rawItems)
+    ? rawItems
+    : (typeof rawItems === 'string' ? resolveBindingValue(rawItems, context) : [])
+  const list = Array.isArray(resolvedItems) ? capRepeatItems(resolvedItems) : []
+  const template: BlockItem | undefined = block.template
+  const emptyNode: BlockItem | undefined = block.empty_node
+
+  if (list.length === 0) {
+    if (emptyNode && typeof emptyNode === 'object' && emptyNode.type) {
+      return <>{renderBlock(emptyNode)}</>
+    }
+    return null
+  }
+
+  if (!template || typeof template !== 'object' || !template.type) {
+    return null
+  }
+
+  const parentLoopPath = context?.__loop_path ? `${String(context.__loop_path)}_` : ''
+  const renderedItems = list.map((itemData, idx) => {
+    const stableKey = itemData && typeof itemData === 'object' ? (itemData.id ?? itemData.key) : undefined
+    const hasStableKey = stableKey !== undefined && stableKey !== null && String(stableKey) !== ''
+    const loopPath = `${parentLoopPath}${block.id || 'for'}_${idx}`
+    const reactKey = hasStableKey ? `${parentLoopPath}${block.id || 'for'}_${String(stableKey)}` : loopPath
+    const cloned: BlockItem = {
+      ...template,
+      id: loopPath
+    }
+    return (
+      <React.Fragment key={reactKey}>
+        {renderBlock(cloned, {
+          __loop_path: loopPath,
+          item: itemData,
+          $item: itemData,
+          index: idx,
+          $index: idx,
+          rank: idx + 1,
+          $rank: idx + 1
+        })}
+      </React.Fragment>
+    )
+  })
+
+  if (props.fragment === true) {
+    return <>{renderedItems}</>
+  }
+
+  return (
+    <View id={block.id} className="sdui-p sdui-p-for" style={style}>
+      {renderedItems}
+    </View>
+  )
+}
+
+/** 6. input：微信原生输入框，绑定 $state[state_key]、placeholder、confirm_action/action */
+export const InputPrimitive: React.FC<PrimitiveProps> = ({ block, onAction, context }) => {
+  const props = block.props || {}
+  const style = computeNodeStyle(block, context, false)
+  const stateKey = String(props.state_key || '')
+  const boundValue = stateKey && context?.state?.[stateKey] !== undefined
+    ? String(context.state[stateKey])
+    : (props.value !== undefined ? String(props.value) : '')
+  const [localVal, setLocalVal] = useState(boundValue)
+
+  useEffect(() => {
+    setLocalVal(boundValue)
+  }, [boundValue])
+
+  const handleInput = (e: any) => {
+    const val = String(e?.detail?.value ?? '')
+    setLocalVal(val)
+    const nextState = stateKey ? { ...(context?.state || {}), [stateKey]: val } : (context?.state || {})
+    if (stateKey && context?.updateState) {
+      context.updateState(stateKey, val)
+    }
+    if (props.change_action || block.events?.change) {
+      onAction?.(props.change_action, {
+        __event: 'change',
+        state: nextState,
+        value: val,
+        actionPayload: { value: val, [stateKey || 'value']: val }
+      })
+    }
+  }
+
+  const handleConfirm = (e: any) => {
+    const val = String(e?.detail?.value ?? localVal)
+    setLocalVal(val)
+    const nextState = stateKey ? { ...(context?.state || {}), [stateKey]: val } : (context?.state || {})
+    if (stateKey && context?.updateState) {
+      context.updateState(stateKey, val)
+    }
+    const act = props.confirm_action || block.action
+    if (act || block.events?.confirm) {
+      onAction?.(act, {
+        __event: 'confirm',
+        state: nextState,
+        value: val,
+        actionPayload: { value: val, [stateKey || 'value']: val }
+      })
+    }
+  }
+
+  const handleBlur = (e: any) => {
+    const val = String(e?.detail?.value ?? localVal)
+    setLocalVal(val)
+    const nextState = stateKey ? { ...(context?.state || {}), [stateKey]: val } : (context?.state || {})
+    if (stateKey && context?.updateState) {
+      context.updateState(stateKey, val)
+    }
+    if (props.blur_action || block.events?.blur) {
+      onAction?.(props.blur_action, {
+        __event: 'blur',
+        state: nextState,
+        value: val,
+        actionPayload: { value: val, [stateKey || 'value']: val }
+      })
+    }
+  }
+
+  const handleFocus = (e: any) => {
+    if (props.focus_action || block.events?.focus) {
+      const val = String(e?.detail?.value ?? localVal)
+      onAction?.(props.focus_action, {
+        __event: 'focus',
+        value: val,
+        actionPayload: { value: val, [stateKey || 'value']: val }
+      })
+    }
+  }
+
+  const rawMaxLen = Number(props.maxlength)
+  const maxlength = rawMaxLen === -1 ? -1 : (Number.isFinite(rawMaxLen) && rawMaxLen > 0 ? Math.floor(rawMaxLen) : 140)
+
+  return (
+    <Input
+      id={block.id}
+      className="sdui-p sdui-p-input"
+      style={style}
+      type={(props.input_type || props.type || 'text') as any}
+      password={Boolean(props.password)}
+      focus={Boolean(props.focus)}
+      value={localVal}
+      placeholder={String(props.placeholder || '')}
+      placeholderStyle={props.placeholder_style ? String(props.placeholder_style) : 'color: #999999;'}
+      confirmType={(props.confirm_type || 'search') as any}
+      confirmHold={Boolean(props.confirm_hold)}
+      adjustPosition={props.adjust_position !== false}
+      cursorSpacing={props.cursor_spacing !== undefined ? toFiniteNumber(props.cursor_spacing, 0, 0) : undefined}
+      maxlength={maxlength}
+      disabled={Boolean(props.disabled)}
+      onInput={handleInput}
+      onConfirm={handleConfirm}
+      onBlur={handleBlur}
+      onFocus={handleFocus}
+    />
+  )
+}
+
+/** 7. picker：微信原生选择器，支持 selector / multiSelector / time / date / region，子节点完全由 children 渲染 */
+export const PickerPrimitive: React.FC<PrimitiveProps> = ({ block, onAction, context, renderBlock }) => {
+  const props = block.props || {}
+  const style = computeNodeStyle(block, context, false)
+  const mode = (props.mode || 'selector') as 'selector' | 'multiSelector' | 'time' | 'date' | 'region'
+  const stateKey = String(props.state_key || '')
+  const range = Array.isArray(props.range) ? props.range : []
+  const isObjectRange = mode === 'selector' && range.length > 0 && range[0] !== null && typeof range[0] === 'object'
+  const rangeKey = props.range_key ? String(props.range_key) : (isObjectRange ? 'label' : undefined)
+  const currentVal = stateKey && context?.state?.[stateKey] !== undefined
+    ? context.state[stateKey]
+    : (props.value !== undefined ? props.value : (mode === 'selector' ? 0 : (mode === 'region' || mode === 'multiSelector' ? [] : '')))
+  const children = getChildren(block)
+
+  // mode="selector" 渲染 <Picker> 前先按 value_key 或值相等反查索引（兼容数字数组与对象数组），emit_index 时直取索引
+  let pickerValue: any = currentVal
+  if (mode === 'selector') {
+    if (props.emit_index && typeof currentVal === 'number' && Number.isInteger(currentVal) && currentVal >= 0 && currentVal < range.length) {
+      pickerValue = currentVal
+    } else {
+      const foundIdx = range.findIndex((item) => {
+        if (props.value_key && item && typeof item === 'object') {
+          return item[props.value_key] === currentVal
+        }
+        if (isObjectRange && rangeKey && item && typeof item === 'object' && typeof currentVal === 'string') {
+          return item[rangeKey] === currentVal
+        }
+        return item === currentVal
+      })
+      if (foundIdx >= 0) {
+        pickerValue = foundIdx
+      } else {
+        const numVal = Number(currentVal)
+        pickerValue = Number.isInteger(numVal) && numVal >= 0 && numVal < range.length ? numVal : 0
+      }
+    }
+  }
+
+  const handleChange = (e: any) => {
+    const rawVal = e?.detail?.value
+    let finalVal = rawVal
+    if (mode === 'selector' && Array.isArray(range) && range.length > 0) {
+      const idx = Number(rawVal)
+      const picked = range[idx]
+      if (props.value_key && picked && typeof picked === 'object') {
+        finalVal = picked[props.value_key]
+      } else if (props.emit_index) {
+        finalVal = idx
+      } else {
+        finalVal = picked !== undefined ? picked : rawVal
+      }
+    }
+    const nextState = stateKey ? { ...(context?.state || {}), [stateKey]: finalVal } : (context?.state || {})
+    if (stateKey && context?.updateState) {
+      context.updateState(stateKey, finalVal)
+    }
+    const act = props.change_action || block.action
+    if (act || block.events?.change) {
+      onAction?.(act, {
+        __event: 'change',
+        state: nextState,
+        value: finalVal,
+        actionPayload: { value: finalVal, [stateKey || 'value']: finalVal }
+      })
+    }
+  }
+
+  const handleColumnChange = (e: any) => {
+    if (props.column_change_action || block.events?.column_change) {
+      const detail = e?.detail || {}
+      onAction?.(props.column_change_action, {
+        __event: 'column_change',
+        column: detail.column,
+        value: detail.value,
+        actionPayload: { column: detail.column, value: detail.value }
+      })
+    }
+  }
+
+  const supportsRange = mode === 'selector' || mode === 'multiSelector'
+
+  return (
+    <Picker
+      id={block.id}
+      className="sdui-p sdui-p-picker"
+      style={style}
+      mode={mode as any}
+      range={supportsRange ? range : undefined}
+      rangeKey={supportsRange ? rangeKey : undefined}
+      value={pickerValue as any}
+      start={props.start ? String(props.start) : undefined}
+      end={props.end ? String(props.end) : undefined}
+      fields={props.fields ? String(props.fields) as any : undefined}
+      disabled={Boolean(props.disabled)}
+      onChange={handleChange}
+      onColumnChange={mode === 'multiSelector' ? handleColumnChange : undefined}
+    >
+      <View className="sdui-p-picker-trigger">
+        {children.map((child, idx) => (
+          <React.Fragment key={child.id || `${block.id}_p_${idx}`}>
+            {renderBlock(child)}
+          </React.Fragment>
+        ))}
+      </View>
+    </Picker>
+  )
+}
+
+/** 8. button：微信原生 <Button plain>，支持 getPhoneNumber / chooseAvatar / agreePrivacyAuthorization / contact / share 与点击 action */
+export const ButtonPrimitive: React.FC<PrimitiveProps> = ({ block, onAction, context, renderBlock }) => {
+  const [pressed, setPressed] = useState(false)
+  const props = block.props || {}
+  const hasPressStyle = Boolean((block as any).active_tw)
+  const rawStyle = computeNodeStyle(block, context, pressed)
+  // 始终先置 border: 'none' 清除微信 <Button plain> 原生四边黑框，再叠加显式边框（含单边 border-b-* 等）
+  const style: React.CSSProperties = { border: 'none', ...rawStyle }
+  const openType = props.open_type ? String(props.open_type) : undefined
+  const stateKey = String(props.state_key || '')
+  const children = getChildren(block)
+  const label = props.text || props.label || props.content
+
+  const handleGetPhoneNumber = (e: any) => {
+    const code = e?.detail?.code || ''
+    if (!code) return
+    if (block.events?.get_phone_number) {
+      onAction?.(undefined, { __event: 'get_phone_number', actionPayload: { code } })
+      return
+    }
+    if (block.action || block.events?.tap) {
+      onAction?.(block.action, { actionPayload: { code } })
+      return
+    }
+    onAction?.({ type: 'bind_phone', payload: { code } }, { actionPayload: { code } })
+  }
+
+  const handleChooseAvatar = (e: any) => {
+    const avatarUrl = String(e?.detail?.avatarUrl || '')
+    if (!avatarUrl) return
+    const nextState = stateKey ? { ...(context?.state || {}), [stateKey]: avatarUrl } : (context?.state || {})
+    if (stateKey && context?.updateState) {
+      context.updateState(stateKey, avatarUrl)
+    }
+    if (block.action || block.events?.choose_avatar || block.events?.tap) {
+      onAction?.(block.action, {
+        __event: block.events?.choose_avatar ? 'choose_avatar' : 'tap',
+        state: nextState,
+        avatarUrl,
+        actionPayload: { avatarUrl, [stateKey || 'avatarUrl']: avatarUrl }
+      })
+    }
+  }
+
+  const handleAgreePrivacyAuthorization = (e: any) => {
+    if (typeof resolvePendingPrivacy === 'function') {
+      resolvePendingPrivacy(block.id)
+    }
+    if (block.action || block.events?.agree_privacy || block.events?.tap) {
+      onAction?.(block.action, {
+        __event: block.events?.agree_privacy ? 'agree_privacy' : 'tap',
+        actionPayload: e?.detail || {}
+      })
+    }
+  }
+
+  const handleContact = (e: any) => {
+    if (block.events?.contact) {
+      onAction?.(undefined, {
+        __event: 'contact',
+        actionPayload: e?.detail || {}
+      })
+    }
+  }
+
+  const canHandleClick = (!openType || openType === 'share') && Boolean(block.action || block.events?.tap)
+
+  return (
+    <Button
+      id={block.id}
+      className="sdui-p sdui-p-button"
+      plain
+      style={style}
+      openType={openType as any}
+      disabled={Boolean(props.disabled)}
+      loading={Boolean(props.loading)}
+      sessionFrom={props.session_from ? String(props.session_from) : undefined}
+      sendMessageTitle={props.send_message_title ? String(props.send_message_title) : undefined}
+      sendMessagePath={props.send_message_path ? String(props.send_message_path) : undefined}
+      sendMessageImg={props.send_message_img ? String(props.send_message_img) : undefined}
+      showMessageCard={props.show_message_card !== undefined ? Boolean(props.show_message_card) : undefined}
+      onTouchStart={hasPressStyle ? () => setPressed(true) : undefined}
+      onTouchEnd={hasPressStyle ? () => setPressed(false) : undefined}
+      onTouchCancel={hasPressStyle ? () => setPressed(false) : undefined}
+      onGetPhoneNumber={openType === 'getPhoneNumber' ? handleGetPhoneNumber : undefined}
+      onChooseAvatar={openType === 'chooseAvatar' ? handleChooseAvatar : undefined}
+      onAgreePrivacyAuthorization={openType === 'agreePrivacyAuthorization' ? handleAgreePrivacyAuthorization : undefined}
+      onContact={openType === 'contact' ? handleContact : undefined}
+      onClick={canHandleClick ? (e) => { e.stopPropagation(); onAction?.(block.action) } : undefined}
+    >
+      {children.length > 0
+        ? children.map((child, idx) => (
+            <React.Fragment key={child.id || `${block.id}_b_${idx}`}>
+              {renderBlock(child)}
+            </React.Fragment>
+          ))
+        : (label ? <Text>{String(label)}</Text> : null)}
+    </Button>
+  )
+}
+
+/** 9. icon：内置 23+ 纯 CSS 几何/矢量图标，颜色与宽高全由 tw 控制 */
+const BUILTIN_ICONS: Record<string, string> = {
+  home: '⌂',
+  back: '‹',
+  search: '⌕',
+  'caret-down': '▾',
+  'chevron-right': '›',
+  play: '▶',
+  pause: '❚❚',
+  star: '★',
+  shield: '⛨',
+  upload: '⇪',
+  chart: '▮',
+  user: '◉',
+  heart: '♥',
+  close: '✕',
+  check: '✓',
+  music: '♪',
+  game: '◈',
+  sparkle: '✦',
+  trend: '↗',
+  coin: '◎',
+  doc: '▤',
+  lock: '⚿',
+  disc: '◉'
+}
+
+export const IconPrimitive: React.FC<PrimitiveProps> = ({ block, onAction, context }) => {
+  const props = block.props || {}
+  const style = computeNodeStyle(block, context, false)
+  const clickable = Boolean(block.action || block.events?.tap)
+  const cosCdnUrl = String(context?.cos_cdn_url || '').trim()
+  const iconSrc = props.src ? resolveMediaSrc(props.src, cosCdnUrl) : ''
+
+  if (iconSrc) {
+    return (
+      <Image
+        id={block.id}
+        className="sdui-p sdui-p-icon sdui-ico-img"
+        style={style}
+        src={iconSrc}
+        mode="aspectFit"
+        onClick={clickable ? (e) => { e.stopPropagation(); onAction?.(block.action) } : undefined}
+      />
+    )
+  }
+
+  const name = String(props.name || 'sparkle').toLowerCase()
+
+  // 纯 CSS 锐利几何图标：caret-down / chevron-right / back / close / check / play / pause / search
+  const cssGeometric = new Set(['caret-down', 'chevron-right', 'back', 'close', 'check', 'play', 'pause', 'search'])
+  if (cssGeometric.has(name)) {
+    return (
+      <View
+        id={block.id}
+        className={`sdui-p sdui-p-icon sdui-ico-${name}`}
+        style={style}
+        onClick={clickable ? (e) => { e.stopPropagation(); onAction?.(block.action) } : undefined}
+      />
+    )
+  }
+
+  const glyph = BUILTIN_ICONS[name] || '✦'
+  return (
+    <View
+      id={block.id}
+      className="sdui-p sdui-p-icon sdui-ico-glyph"
+      style={style}
+      onClick={clickable ? (e) => { e.stopPropagation(); onAction?.(block.action) } : undefined}
+    >
+      <Text className="sdui-ico-char">{glyph}</Text>
+    </View>
+  )
+}
+
+/** 10. modal：基于 RootPortal（支持 canIUse 降级），支持 center / bottom（底部抽屉含安全区） / top 三种定位 */
+export const ModalPrimitive: React.FC<PrimitiveProps> = ({ block, onAction, context, renderBlock }) => {
+  const props = block.props || {}
+  const openKey = String(props.visible_key || '')
+  const isOpen = openKey ? Boolean(context?.state?.[openKey]) : Boolean(props.open)
+  const setOverlayOpen = context?.setOverlayOpen
+  const overlayLockId = useMemo(
+    () => `${context?.__loop_path ? `${String(context.__loop_path)}_` : ''}${block.id || openKey || 'modal'}`,
+    [context?.__loop_path, block.id, openKey]
+  )
+  const canUseRootPortal = useMemo(() => {
+    try {
+      return typeof Taro.canIUse === 'function' ? Boolean(Taro.canIUse('root-portal')) : true
+    } catch {
+      return false
+    }
+  }, [])
+
+  useEffect(() => {
+    if (typeof setOverlayOpen === 'function') {
+      setOverlayOpen(isOpen, overlayLockId)
+      return () => setOverlayOpen(false, overlayLockId)
+    }
+    return undefined
+  }, [isOpen, setOverlayOpen, overlayLockId])
+
+  if (!isOpen) return null
+
+  const style = computeNodeStyle(block, context, false)
+  const children = getChildren(block)
+  const maskClosable = props.mask_closable !== false
+  const showClose = Boolean(props.show_close)
+  const rawPos = String(props.position || 'center').toLowerCase()
+  const position: 'center' | 'bottom' | 'top' = rawPos === 'bottom' || rawPos === 'top' ? rawPos : 'center'
+
+  const closeModal = () => {
+    const nextState = openKey ? { ...(context?.state || {}), [openKey]: false } : (context?.state || {})
+    if (openKey && context?.updateState) {
+      context.updateState(openKey, false)
+    }
+    if (props.close_action || block.events?.close) {
+      onAction?.(props.close_action, { __event: 'close', state: nextState })
+    }
+  }
+
+  const handleMaskClose = () => {
+    if (!maskClosable) return
+    closeModal()
+  }
+
+  const bodyStyle: React.CSSProperties = showClose
+    ? { position: 'relative', ...style }
+    : { ...style }
+
+  // 底部/顶部抽屉保护安全区，避免 tw="p-*" 或 pb-*/pt-* 覆写 env(safe-area-inset-*)
+  if (position === 'bottom') {
+    if (bodyStyle.padding !== undefined) {
+      const prevPad = String(bodyStyle.padding)
+      delete bodyStyle.padding
+      bodyStyle.paddingTop = prevPad
+      bodyStyle.paddingRight = prevPad
+      bodyStyle.paddingLeft = prevPad
+      bodyStyle.paddingBottom = prevPad.includes('safe-area-inset-bottom')
+        ? prevPad
+        : `calc(${prevPad} + env(safe-area-inset-bottom))`
+    } else if (bodyStyle.paddingBottom !== undefined) {
+      const prevPb = String(bodyStyle.paddingBottom)
+      if (!prevPb.includes('safe-area-inset-bottom')) {
+        bodyStyle.paddingBottom = `calc(${prevPb} + env(safe-area-inset-bottom))`
+      }
+    }
+  } else if (position === 'top') {
+    if (bodyStyle.padding !== undefined) {
+      const prevPad = String(bodyStyle.padding)
+      delete bodyStyle.padding
+      bodyStyle.paddingRight = prevPad
+      bodyStyle.paddingBottom = prevPad
+      bodyStyle.paddingLeft = prevPad
+      bodyStyle.paddingTop = prevPad.includes('safe-area-inset-top')
+        ? prevPad
+        : `calc(${prevPad} + env(safe-area-inset-top))`
+    } else if (bodyStyle.paddingTop !== undefined) {
+      const prevPt = String(bodyStyle.paddingTop)
+      if (!prevPt.includes('safe-area-inset-top')) {
+        bodyStyle.paddingTop = `calc(${prevPt} + env(safe-area-inset-top))`
+      }
+    }
+  }
+
+  const portalThemeClass = typeof context?.themeClass === 'string' ? context.themeClass : ''
+  const portalThemeTokenStyle = context?.themeTokenStyle && typeof context.themeTokenStyle === 'object'
+    ? (context.themeTokenStyle as React.CSSProperties)
+    : undefined
+
+  const modalContent = (
+    <View
+      id={block.id}
+      className={`sdui-p sdui-p-modal-mask is-${position} ${portalThemeClass}`.trim()}
+      style={portalThemeTokenStyle}
+      catchMove
+      onClick={handleMaskClose}
+    >
+      <View className={`sdui-p-modal-body is-${position}`} style={bodyStyle} onClick={(e) => e.stopPropagation()}>
+        {showClose && (
+          <View
+            className="sdui-p-modal-close"
+            style={{
+              position: 'absolute',
+              top: '20rpx',
+              right: '20rpx',
+              width: '56rpx',
+              height: '56rpx',
+              borderRadius: '9999px',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              backgroundColor: 'rgba(0, 0, 0, 0.08)',
+              zIndex: 10
+            }}
+            onClick={(e) => {
+              e.stopPropagation()
+              closeModal()
+            }}
+          >
+            <Text style={{ fontSize: '28rpx', lineHeight: 1, color: '#86868B' }}>✕</Text>
+          </View>
+        )}
+        {children.map((child, idx) => (
+          <React.Fragment key={child.id || `${block.id}_m_${idx}`}>
+            {renderBlock(child)}
+          </React.Fragment>
+        ))}
+      </View>
+    </View>
+  )
+
+  return canUseRootPortal ? <RootPortal>{modalContent}</RootPortal> : modalContent
+}
+
+/** 11. chart：轻量高性能 Canvas 图表原语，零硬编码白框，数据与配色全由 JSON 驱动 */
+const DEFAULT_CHART_PALETTE = ['#0A84FF', '#30D158', '#FF9F0A', '#FF453A', '#BF5AF2', '#64D2FF', '#FFD60A']
+
+interface ChartSeriesItem {
+  name: string
+  data: number[]
+  color?: string
+  type?: 'line' | 'bar'
+  y_axis_index?: number
+}
+
+function normalizeChartSeries(rawSeries: any, palette: string[]): ChartSeriesItem[] {
+  if (!Array.isArray(rawSeries)) return []
+  return rawSeries
+    .filter((s) => s && typeof s === 'object')
+    .map((s, idx) => ({
+      name: String(s.name || `系列${idx + 1}`),
+      data: Array.isArray(s.data) ? s.data.map((v: any) => (Number.isFinite(Number(v)) ? Number(v) : 0)) : [],
+      color: s.color ? String(s.color) : palette[idx % palette.length],
+      type: s.type === 'bar' || s.type === 'line' ? s.type : undefined,
+      y_axis_index: Number(s.y_axis_index || 0)
+    }))
+}
+
+function formatAxisTick(val: number): string {
+  const abs = Math.abs(val)
+  if (abs >= 100000000) return `${(val / 100000000).toFixed(1)}亿`
+  if (abs >= 10000) return `${(val / 10000).toFixed(1)}万`
+  if (abs >= 1000) return `${(val / 1000).toFixed(1)}k`
+  return Number.isInteger(val) ? String(val) : val.toFixed(1)
+}
+
+/** 将图表高度配置解析为安全 px 数值（兼容数字、"240px"、"200rpx"，杜绝 NaN） */
+function resolveChartHeightPx(rawHeight: any, fallbackPx = 180): number {
+  if (typeof rawHeight === 'number' && Number.isFinite(rawHeight) && rawHeight > 0) {
+    return Math.max(120, Math.min(520, rawHeight))
+  }
+  if (typeof rawHeight === 'string') {
+    const trimmed = rawHeight.trim().toLowerCase()
+    const rpxMatch = trimmed.match(/^(\d+(?:\.\d+)?)rpx$/)
+    if (rpxMatch) {
+      return Math.max(120, Math.min(520, Math.round(Number(rpxMatch[1]) / 2)))
+    }
+    const pxMatch = trimmed.match(/^(\d+(?:\.\d+)?)px$/)
+    if (pxMatch) {
+      return Math.max(120, Math.min(520, Math.round(Number(pxMatch[1]))))
+    }
+    const num = Number(trimmed)
+    if (Number.isFinite(num) && num > 0) {
+      return Math.max(120, Math.min(520, Math.round(num)))
+    }
+  }
+  return fallbackPx
+}
+
+export const ChartPrimitive: React.FC<PrimitiveProps> = ({ block, context }) => {
+  const props = block.props || {}
+  const style = computeNodeStyle(block, context, false)
+  const { height: _ignoredHeight, ...restStyle } = style
+  const containerStyle: React.CSSProperties = { ...restStyle, overflow: 'hidden' }
+  const chartType = String(props.chart_type || 'line')
+  const height = resolveChartHeightPx(props.height, 180)
+  const heightStyle = resolveCanvasHeightStyle(props.height, height)
+  const xAxis: string[] = useMemo(
+    () => (Array.isArray(props.x_axis) ? props.x_axis.map((v: any) => String(v ?? '')) : []),
+    [props.x_axis]
+  )
+  const palette: string[] = useMemo(
+    () => (Array.isArray(props.palette) && props.palette.length > 0
+      ? props.palette.map((c: any) => String(c))
+      : DEFAULT_CHART_PALETTE),
+    [props.palette]
+  )
+
+  const allSeries = useMemo(() => normalizeChartSeries(props.series, palette), [props.series, palette])
+  const [hiddenIndices, setHiddenIndices] = useState<Record<number, boolean>>({})
+  const seriesResetSignature = useMemo(
+    () => JSON.stringify(allSeries.map((s) => s.name)),
+    [allSeries]
+  )
+  // 切换数据源/系列结构时重置图例隐藏状态，避免新数据源被旧索引误隐藏
+  useEffect(() => {
+    setHiddenIndices({})
+  }, [seriesResetSignature])
+  const activeSeries = useMemo(() => allSeries.filter((_, idx) => !hiddenIndices[idx]), [allSeries, hiddenIndices])
+  const hasData = allSeries.some((s) => s.data.length > 0)
+  const loopPrefix = context?.__loop_path ? `${String(context.__loop_path)}_` : ''
+  const canvasId = useMemo(
+    () => `sdui_chart_${`${loopPrefix}${String(block.id || 'c')}`.replace(/[^a-zA-Z0-9_-]/g, '_')}`,
+    [block.id, loopPrefix]
+  )
+  const pageTheme = String(context?.page?.theme || '')
+  const dataSignature = useMemo(
+    () => JSON.stringify({
+      x: xAxis,
+      p: palette,
+      s: activeSeries.map((s) => ({ n: s.name, d: s.data, c: s.color, t: s.type, y: s.y_axis_index }))
+    }),
+    [xAxis, palette, activeSeries]
+  )
+
+  useEffect(() => {
+    if (!hasData) return
+    let cancelled = false
+
+    const drawOnContext = (ctx: CanvasRenderingContext2D, width: number, drawHeight: number) => {
+      ctx.clearRect(0, 0, width, drawHeight)
+      if (activeSeries.length === 0) return
+      const isLight = pageTheme === 'light_clean'
+      const gridColor = isLight ? 'rgba(29, 33, 41, 0.10)' : 'rgba(255, 255, 255, 0.14)'
+      const labelColor = isLight ? '#4E5969' : 'rgba(255, 255, 255, 0.72)'
+
+      if (chartType === 'pie') {
+        const values = activeSeries.map((s) => Math.max(0, s.data[0] ?? 0))
+        const total = values.reduce((acc, v) => acc + v, 0)
+        if (total <= 0) return
+        const cx = width / 2
+        const cy = drawHeight / 2
+        const outerR = Math.min(cx, cy) - 18
+        const innerR = outerR * 0.56
+        let startAngle = -Math.PI / 2
+        activeSeries.forEach((s, i) => {
+          const sweep = (values[i] / total) * Math.PI * 2
+          ctx.beginPath()
+          ctx.moveTo(cx, cy)
+          ctx.arc(cx, cy, outerR, startAngle, startAngle + sweep)
+          ctx.closePath()
+          ctx.fillStyle = s.color || palette[i % palette.length]
+          ctx.fill()
+          startAngle += sweep
+        })
+        ctx.beginPath()
+        ctx.arc(cx, cy, innerR, 0, Math.PI * 2)
+        ctx.fillStyle = isLight ? '#FFFFFF' : '#1C1C1E'
+        ctx.fill()
+        ctx.fillStyle = labelColor
+        ctx.font = '12px sans-serif'
+        ctx.textAlign = 'center'
+        ctx.textBaseline = 'middle'
+        ctx.fillText(formatAxisTick(total), cx, cy)
+        return
+      }
+
+      const padLeft = 42
+      const padRight = chartType === 'dual_axis' ? 42 : 16
+      const padTop = 16
+      const padBottom = 28
+      const plotW = Math.max(40, width - padLeft - padRight)
+      const plotH = Math.max(40, drawHeight - padTop - padBottom)
+      const count = Math.max(xAxis.length, ...activeSeries.map((s) => s.data.length), 1)
+
+      let maxLeft = 0
+      let maxRight = 0
+      if (chartType === 'stacked_bar') {
+        for (let i = 0; i < count; i++) {
+          const sum = activeSeries.reduce((acc, s) => acc + Math.max(0, s.data[i] ?? 0), 0)
+          if (sum > maxLeft) maxLeft = sum
+        }
+      } else {
+        activeSeries.forEach((s) => {
+          const sMax = Math.max(0, ...s.data)
+          if (chartType === 'dual_axis' && s.y_axis_index === 1) {
+            if (sMax > maxRight) maxRight = sMax
+          } else if (sMax > maxLeft) {
+            maxLeft = sMax
+          }
+        })
+      }
+      if (maxLeft <= 0) maxLeft = 10
+      if (maxRight <= 0) maxRight = 10
+
+      const gridSteps = 4
+      ctx.strokeStyle = gridColor
+      ctx.lineWidth = 1
+      ctx.font = '10px sans-serif'
+      ctx.fillStyle = labelColor
+      ctx.textBaseline = 'middle'
+      for (let step = 0; step <= gridSteps; step++) {
+        const ratio = step / gridSteps
+        const y = padTop + plotH * (1 - ratio)
+        ctx.beginPath()
+        ctx.moveTo(padLeft, y)
+        ctx.lineTo(padLeft + plotW, y)
+        ctx.stroke()
+        ctx.textAlign = 'right'
+        ctx.fillText(formatAxisTick(maxLeft * ratio), padLeft - 6, y)
+        if (chartType === 'dual_axis') {
+          ctx.textAlign = 'left'
+          ctx.fillText(formatAxisTick(maxRight * ratio), padLeft + plotW + 6, y)
+        }
+      }
+
+      const maxLabels = Math.max(2, Math.floor(plotW / 48))
+      const labelStep = Math.max(1, Math.ceil(count / maxLabels))
+      const isBarLike = chartType === 'bar' || chartType === 'stacked_bar'
+      const labelSlotW = plotW / count
+      ctx.textAlign = 'center'
+      ctx.textBaseline = 'top'
+      for (let i = 0; i < count; i += labelStep) {
+        const x = isBarLike
+          ? padLeft + (i + 0.5) * labelSlotW
+          : (count === 1 ? padLeft + plotW / 2 : padLeft + (i / (count - 1)) * plotW)
+        ctx.fillText((xAxis[i] || `${i + 1}`).slice(0, 8), x, padTop + plotH + 8)
+      }
+
+      if (chartType === 'stacked_bar') {
+        const slotW = plotW / count
+        const barW = Math.max(6, Math.min(28, slotW * 0.56))
+        for (let i = 0; i < count; i++) {
+          let accH = 0
+          activeSeries.forEach((s, sIdx) => {
+            const h = (Math.max(0, s.data[i] ?? 0) / maxLeft) * plotH
+            const x = padLeft + i * slotW + (slotW - barW) / 2
+            ctx.fillStyle = s.color || palette[sIdx % palette.length]
+            ctx.fillRect(x, padTop + plotH - accH - h, barW, h)
+            accH += h
+          })
+        }
+        return
+      }
+
+      const barSeries = activeSeries.filter((s) => chartType === 'bar' || (chartType === 'dual_axis' && s.type === 'bar'))
+      if (barSeries.length > 0) {
+        const slotW = plotW / count
+        const groupW = Math.min(36, slotW * 0.68)
+        const singleW = Math.max(4, groupW / barSeries.length - 2)
+        barSeries.forEach((s, bIdx) => {
+          const axisMax = chartType === 'dual_axis' && s.y_axis_index === 1 ? maxRight : maxLeft
+          ctx.fillStyle = s.color || palette[bIdx % palette.length]
+          for (let i = 0; i < count; i++) {
+            const h = (Math.max(0, s.data[i] ?? 0) / axisMax) * plotH
+            const x = padLeft + i * slotW + (slotW - groupW) / 2 + bIdx * (singleW + 2)
+            ctx.fillRect(x, padTop + plotH - h, singleW, h)
+          }
+        })
+      }
+
+      const lineSeries = activeSeries.filter((s) => chartType === 'line' || (chartType === 'dual_axis' && s.type !== 'bar'))
+      lineSeries.forEach((s, lIdx) => {
+        const axisMax = chartType === 'dual_axis' && s.y_axis_index === 1 ? maxRight : maxLeft
+        const color = s.color || palette[lIdx % palette.length]
+        ctx.strokeStyle = color
+        ctx.lineWidth = 2
+        ctx.beginPath()
+        for (let i = 0; i < count; i++) {
+          const x = count === 1 ? padLeft + plotW / 2 : padLeft + (i / (count - 1)) * plotW
+          const y = padTop + plotH - (Math.max(0, s.data[i] ?? 0) / axisMax) * plotH
+          if (i === 0) ctx.moveTo(x, y)
+          else ctx.lineTo(x, y)
+        }
+        ctx.stroke()
+        ctx.fillStyle = color
+        for (let i = 0; i < count; i++) {
+          const x = count === 1 ? padLeft + plotW / 2 : padLeft + (i / (count - 1)) * plotW
+          const y = padTop + plotH - (Math.max(0, s.data[i] ?? 0) / axisMax) * plotH
+          ctx.beginPath()
+          ctx.arc(x, y, 2.8, 0, Math.PI * 2)
+          ctx.fill()
+        }
+      })
+    }
+
+    let retryTimer: ReturnType<typeof setTimeout> | undefined
+    const scheduleDraw = (attempt: number) => {
+      if (cancelled) return
+      const runQuery = () => {
+        if (cancelled) return
+        try {
+          const query = Taro.createSelectorQuery?.()
+          if (!query) return
+          query.select(`#${canvasId}`).fields({ node: true, size: true }).exec((res: any) => {
+            if (cancelled) return
+            try {
+              const target = Array.isArray(res) ? res[0] : null
+              if (target?.node) {
+                const canvas = target.node
+                const ctx = canvas.getContext('2d')
+                if (!ctx) return
+                const winInfo = (Taro as any).getWindowInfo?.()
+                const dpr = winInfo?.pixelRatio || Taro.getSystemInfoSync?.()?.pixelRatio || 2
+                const w = target.width || 300
+                const h = target.height || height
+                canvas.width = w * dpr
+                canvas.height = h * dpr
+                ctx.setTransform?.(1, 0, 0, 1, 0, 0)
+                ctx.scale(dpr, dpr)
+                drawOnContext(ctx, w, h)
+                return
+              }
+              // 低端机首帧 Canvas 节点尚未就绪时最多退避重试 3 次防白板
+              if (attempt < 3) {
+                retryTimer = setTimeout(() => scheduleDraw(attempt + 1), 60 * attempt)
+              }
+            } catch {
+              // 忽略 Canvas 上下文创建或绘制异常，防止页面崩溃
+            }
+          })
+        } catch {
+          // 忽略非小程序环境异常
+        }
+      }
+
+      if (attempt === 1 && typeof Taro.nextTick === 'function') {
+        Taro.nextTick(runQuery)
+      } else {
+        retryTimer = setTimeout(runQuery, attempt === 1 ? 30 : 0)
+      }
+    }
+
+    scheduleDraw(1)
+
+    return () => {
+      cancelled = true
+      if (retryTimer !== undefined) clearTimeout(retryTimer)
+    }
+    // 仅由内容签名与画布几何/主题驱动重绘，避免父组件重渲染导致 Canvas 闪烁
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chartType, canvasId, hasData, height, pageTheme, dataSignature])
+
+  return (
+    <View id={block.id} className="sdui-p sdui-p-chart" style={containerStyle}>
+      {!hasData ? (
+        <Text className="sdui-chart-empty">{String(props.empty_text || '暂无图表数据')}</Text>
+      ) : (
+        <>
+          {props.show_legend !== false && allSeries.length > 0 && (
+            <View className="sdui-chart-legend">
+              {allSeries.map((s, idx) => (
+                <View
+                  key={`${s.name}_${idx}`}
+                  className={`sdui-chart-legend-item ${hiddenIndices[idx] ? 'is-muted' : ''}`}
+                  onClick={() => setHiddenIndices((prev) => ({ ...prev, [idx]: !prev[idx] }))}
+                >
+                  <View className="sdui-chart-legend-dot" style={{ backgroundColor: s.color }} />
+                  <Text className="sdui-chart-legend-label">{s.name}</Text>
+                </View>
+              ))}
+            </View>
+          )}
+          <Canvas id={canvasId} canvasId={canvasId} type="2d" style={{ width: '100%', height: heightStyle }} />
+        </>
+      )}
+    </View>
+  )
+}
+
+/** 12. webview：受控 WebView 入口，点击按 action / events.tap 或 url_key 跳转至受控 WebView 页 */
+export const WebViewPrimitive: React.FC<PrimitiveProps> = ({ block, onAction, context, renderBlock }) => {
+  const props = block.props || {}
+  const style = computeNodeStyle(block, context, false)
+  const children = getChildren(block)
+
+  const handleOpen = (e: any) => {
+    if (block.action || block.events?.tap) {
+      e?.stopPropagation?.()
+      onAction?.(block.action)
+      return
+    }
+    if (props.url_key) {
+      e?.stopPropagation?.()
+      onAction?.({
+        type: 'open_webview',
+        payload: { url_key: props.url_key, title: props.title || '' }
+      })
+    }
+  }
+
+  return (
+    <View id={block.id} className="sdui-p sdui-p-webview" style={style} onClick={handleOpen}>
+      {children.length > 0
+        ? children.map((child, idx) => (
+            <React.Fragment key={child.id || `${block.id}_w_${idx}`}>
+              {renderBlock(child)}
+            </React.Fragment>
+          ))
+        : <Text>{String(props.title || '打开网页')}</Text>}
+    </View>
+  )
+}
+
+/** 安全解析画布高度（支持 "200rpx" / "200px" / 正数，杜绝 NaNpx） */
+export function resolveCanvasHeightStyle(rawHeight: any, fallbackPx = 240): string {
+  if (typeof rawHeight === 'number' && Number.isFinite(rawHeight) && rawHeight > 0) {
+    return `${rawHeight}px`
+  }
+  if (typeof rawHeight === 'string') {
+    const trimmed = rawHeight.trim()
+    if (/^\d+(\.\d+)?(rpx|px|vh|%)$/i.test(trimmed)) return trimmed
+    const parsed = Number(trimmed)
+    if (Number.isFinite(parsed) && parsed > 0) return `${parsed}px`
+  }
+  return `${fallbackPx}px`
+}
+
+/** 13. canvas_stage：未来 PixiJS / GPU 自绘互动画布预留原语 */
+export const CanvasStagePrimitive: React.FC<PrimitiveProps> = ({ block, context }) => {
+  const props = block.props || {}
+  const style = computeNodeStyle(block, context, false)
+  const loopPrefix = context?.__loop_path ? `${String(context.__loop_path)}_` : ''
+  const canvasId = `sdui_stage_${`${loopPrefix}${String(block.id || 's')}`.replace(/[^a-zA-Z0-9_-]/g, '_')}`
+  const heightStyle = resolveCanvasHeightStyle(props.height, 240)
+
+  return (
+    <View id={block.id} className="sdui-p sdui-p-canvas-stage" style={style}>
+      <Canvas id={canvasId} canvasId={canvasId} type="2d" style={{ width: '100%', height: heightStyle }} />
+    </View>
+  )
+}
+
+/** 14. textarea：微信原生多行输入框，支持 $state[state_key] 双向绑定、自动增高、确认/失焦/聚焦事件 */
+export const TextareaPrimitive: React.FC<PrimitiveProps> = ({ block, onAction, context }) => {
+  const props = block.props || {}
+  const style = computeNodeStyle(block, context, false)
+  const stateKey = String(props.state_key || '')
+  const boundValue = stateKey && context?.state?.[stateKey] !== undefined
+    ? String(context.state[stateKey])
+    : (props.value !== undefined ? String(props.value) : '')
+  const [localVal, setLocalVal] = useState(boundValue)
+
+  useEffect(() => {
+    setLocalVal(boundValue)
+  }, [boundValue])
+
+  const handleInput = (e: any) => {
+    const val = String(e?.detail?.value ?? '')
+    setLocalVal(val)
+    const nextState = stateKey ? { ...(context?.state || {}), [stateKey]: val } : (context?.state || {})
+    if (stateKey && context?.updateState) {
+      context.updateState(stateKey, val)
+    }
+    if (props.change_action || block.events?.change) {
+      onAction?.(props.change_action, {
+        __event: 'change',
+        state: nextState,
+        value: val,
+        actionPayload: { value: val, [stateKey || 'value']: val }
+      })
+    }
+  }
+
+  const handleConfirm = (e: any) => {
+    const val = String(e?.detail?.value ?? localVal)
+    setLocalVal(val)
+    const nextState = stateKey ? { ...(context?.state || {}), [stateKey]: val } : (context?.state || {})
+    if (stateKey && context?.updateState) {
+      context.updateState(stateKey, val)
+    }
+    const act = props.confirm_action || block.action
+    if (act || block.events?.confirm) {
+      onAction?.(act, {
+        __event: 'confirm',
+        state: nextState,
+        value: val,
+        actionPayload: { value: val, [stateKey || 'value']: val }
+      })
+    }
+  }
+
+  const handleBlur = (e: any) => {
+    const val = String(e?.detail?.value ?? localVal)
+    setLocalVal(val)
+    const nextState = stateKey ? { ...(context?.state || {}), [stateKey]: val } : (context?.state || {})
+    if (stateKey && context?.updateState) {
+      context.updateState(stateKey, val)
+    }
+    if (props.blur_action || block.events?.blur) {
+      onAction?.(props.blur_action, {
+        __event: 'blur',
+        state: nextState,
+        value: val,
+        actionPayload: { value: val, [stateKey || 'value']: val }
+      })
+    }
+  }
+
+  const handleFocus = (e: any) => {
+    if (props.focus_action || block.events?.focus) {
+      const val = String(e?.detail?.value ?? localVal)
+      onAction?.(props.focus_action, {
+        __event: 'focus',
+        value: val,
+        actionPayload: { value: val, [stateKey || 'value']: val }
+      })
+    }
+  }
+
+  const rawMaxLen = Number(props.maxlength)
+  const maxlength = rawMaxLen === -1 ? -1 : (Number.isFinite(rawMaxLen) && rawMaxLen > 0 ? Math.floor(rawMaxLen) : 500)
+
+  return (
+    <Textarea
+      id={block.id}
+      className="sdui-p sdui-p-textarea"
+      style={style}
+      value={localVal}
+      placeholder={String(props.placeholder || '')}
+      placeholderStyle={props.placeholder_style ? String(props.placeholder_style) : 'color: #999999;'}
+      maxlength={maxlength}
+      autoHeight={Boolean(props.auto_height)}
+      disabled={Boolean(props.disabled)}
+      focus={Boolean(props.focus)}
+      showConfirmBar={props.show_confirm_bar !== false}
+      adjustPosition={props.adjust_position !== false}
+      confirmHold={Boolean(props.confirm_hold)}
+      confirmType={props.confirm_type ? (String(props.confirm_type) as any) : undefined}
+      cursorSpacing={props.cursor_spacing !== undefined ? toFiniteNumber(props.cursor_spacing, 0, 0) : undefined}
+      onInput={handleInput}
+      onConfirm={handleConfirm}
+      onBlur={handleBlur}
+      onFocus={handleFocus}
+    />
+  )
+}
+
+/** 15. switch：微信原生开关原语，支持 $state[state_key] 布尔绑定、主题色与变更动作 */
+export const SwitchPrimitive: React.FC<PrimitiveProps> = ({ block, onAction, context }) => {
+  const props = block.props || {}
+  const style = computeNodeStyle(block, context, false)
+  const stateKey = String(props.state_key || '')
+  const checked = stateKey && context?.state?.[stateKey] !== undefined
+    ? Boolean(context.state[stateKey])
+    : Boolean(props.checked ?? props.value)
+
+  const handleChange = (e: any) => {
+    const nextVal = Boolean(e?.detail?.value)
+    const nextState = stateKey ? { ...(context?.state || {}), [stateKey]: nextVal } : (context?.state || {})
+    if (stateKey && context?.updateState) {
+      context.updateState(stateKey, nextVal)
+    }
+    const act = props.change_action || block.action
+    if (act || block.events?.change) {
+      onAction?.(act, {
+        __event: 'change',
+        state: nextState,
+        value: nextVal,
+        checked: nextVal,
+        actionPayload: { value: nextVal, checked: nextVal, [stateKey || 'value']: nextVal }
+      })
+    }
+  }
+
+  return (
+    <Switch
+      id={block.id}
+      className="sdui-p sdui-p-switch"
+      style={style}
+      checked={checked}
+      type={(props.switch_type || 'switch') as any}
+      color={props.color ? String(props.color) : '#07c160'}
+      disabled={Boolean(props.disabled)}
+      onChange={handleChange}
+    />
+  )
+}
+
+/** 16. slider：微信原生滑块原语，支持音频进度拖动（onChange + onChanging）与 $state 同步 */
+export const SliderPrimitive: React.FC<PrimitiveProps> = ({ block, onAction, context }) => {
+  const props = block.props || {}
+  const style = computeNodeStyle(block, context, false)
+  const stateKey = String(props.state_key || '')
+  const min = toFiniteNumber(props.min, 0)
+  const max = toFiniteNumber(props.max, 100)
+  const safeMax = max > min ? max : min + 1
+  const step = toFiniteNumber(props.step, 1, 0.001)
+  const rawValue = stateKey && context?.state?.[stateKey] !== undefined
+    ? context.state[stateKey]
+    : (props.value ?? min)
+  const value = Math.min(safeMax, toFiniteNumber(rawValue, min, min))
+
+  // 拖动期间用本地预览值锁定滑块，避免音频 500ms 播放进度回写导致拖动弹回
+  const draggingRef = useRef(false)
+  const [dragValue, setDragValue] = useState<number | null>(null)
+  const displayValue = draggingRef.current && dragValue !== null ? dragValue : value
+
+  const handleChange = (e: any) => {
+    const nextVal = Math.min(safeMax, toFiniteNumber(e?.detail?.value, value, min))
+    draggingRef.current = false
+    setDragValue(null)
+    const nextState = stateKey ? { ...(context?.state || {}), [stateKey]: nextVal } : (context?.state || {})
+    if (stateKey && context?.updateState) {
+      context.updateState(stateKey, nextVal)
+    }
+    const act = props.change_action || block.action
+    if (act || block.events?.change) {
+      onAction?.(act, {
+        __event: 'change',
+        state: nextState,
+        value: nextVal,
+        actionPayload: { value: nextVal, position: nextVal, [stateKey || 'value']: nextVal }
+      })
+    }
+  }
+
+  const handleChanging = (e: any) => {
+    const nextVal = Math.min(safeMax, toFiniteNumber(e?.detail?.value, value, min))
+    draggingRef.current = true
+    setDragValue(nextVal)
+    if (props.changing_action || block.events?.changing) {
+      onAction?.(props.changing_action, {
+        __event: 'changing',
+        value: nextVal,
+        actionPayload: { value: nextVal, position: nextVal, [stateKey || 'value']: nextVal }
+      })
+    }
+  }
+
+  return (
+    <Slider
+      id={block.id}
+      className="sdui-p sdui-p-slider"
+      style={style}
+      min={min}
+      max={safeMax}
+      step={step}
+      value={displayValue}
+      disabled={Boolean(props.disabled)}
+      activeColor={props.active_color ? String(props.active_color) : undefined}
+      backgroundColor={props.background_color ? String(props.background_color) : undefined}
+      blockSize={props.block_size !== undefined ? toFiniteNumber(props.block_size, 28, 12) : undefined}
+      blockColor={props.block_color ? String(props.block_color) : undefined}
+      showValue={Boolean(props.show_value)}
+      onChange={handleChange}
+      onChanging={handleChanging}
+    />
+  )
+}
+
+/** 17. swiper：微信原生轮播容器，支持静态 children 与 items + template 数据驱动轮播 */
+export const SwiperPrimitive: React.FC<PrimitiveProps> = ({ block, onAction, context, renderBlock }) => {
+  const props = block.props || {}
+  const style = computeNodeStyle(block, context, false)
+  const stateKey = String(props.state_key || '')
+  const children = getChildren(block)
+  const rawItems = props.items
+  const resolvedItems = Array.isArray(rawItems)
+    ? rawItems
+    : (typeof rawItems === 'string' ? resolveBindingValue(rawItems, context) : [])
+  const list = Array.isArray(resolvedItems) ? capRepeatItems(resolvedItems) : []
+  const template: BlockItem | undefined = block.template
+  const itemCount = list.length > 0 && template && template.type ? list.length : children.length
+
+  const isControlledCurrent = Boolean(
+    (stateKey && context?.state?.[stateKey] !== undefined) || props.current !== undefined
+  )
+  const rawCurrent = stateKey && context?.state?.[stateKey] !== undefined
+    ? toFiniteNumber(context.state[stateKey], 0, 0)
+    : toFiniteNumber(props.current, 0, 0)
+  const clampedCurrent = itemCount > 0 ? Math.max(0, Math.min(itemCount - 1, Math.floor(rawCurrent))) : 0
+  const lastCurrentRef = useRef<number>(clampedCurrent)
+  lastCurrentRef.current = clampedCurrent
+
+  const handleChange = (e: any) => {
+    const rawNext = toFiniteNumber(e?.detail?.current, 0, 0)
+    const nextCurrent = itemCount > 0 ? Math.max(0, Math.min(itemCount - 1, Math.floor(rawNext))) : 0
+    // 防止 autoplay 并发触发重复状态回写导致轮播抖动
+    if (Boolean(props.autoplay) && e?.detail?.source === 'autoplay' && nextCurrent === lastCurrentRef.current) {
+      return
+    }
+    lastCurrentRef.current = nextCurrent
+    const nextState = stateKey ? { ...(context?.state || {}), [stateKey]: nextCurrent } : (context?.state || {})
+    if (stateKey && context?.updateState) {
+      context.updateState(stateKey, nextCurrent)
+    }
+    const act = props.change_action || block.action
+    if (act || block.events?.change) {
+      onAction?.(act, {
+        __event: 'change',
+        state: nextState,
+        current: nextCurrent,
+        value: nextCurrent,
+        actionPayload: { current: nextCurrent, value: nextCurrent, [stateKey || 'current']: nextCurrent }
+      })
+    }
+  }
+
+  const parentLoopPath = context?.__loop_path ? `${String(context.__loop_path)}_` : ''
+  const autoplay = Boolean(props.autoplay)
+
+  return (
+    <Swiper
+      id={block.id}
+      className="sdui-p sdui-p-swiper"
+      style={style}
+      indicatorDots={Boolean(props.indicator_dots)}
+      indicatorColor={props.indicator_color ? String(props.indicator_color) : undefined}
+      indicatorActiveColor={props.indicator_active_color ? String(props.indicator_active_color) : undefined}
+      autoplay={autoplay}
+      current={autoplay && !isControlledCurrent ? undefined : clampedCurrent}
+      interval={toFiniteNumber(props.interval, 5000, 100)}
+      duration={toFiniteNumber(props.duration, 500, 0)}
+      circular={Boolean(props.circular)}
+      vertical={Boolean(props.vertical)}
+      previousMargin={props.previous_margin ? String(props.previous_margin) : undefined}
+      nextMargin={props.next_margin ? String(props.next_margin) : undefined}
+      displayMultipleItems={Math.floor(toFiniteNumber(props.display_multiple_items, 1, 1))}
+      onChange={handleChange}
+    >
+      {list.length > 0 && template && template.type
+        ? list.map((itemData, idx) => {
+            const loopPath = `${parentLoopPath}${block.id || 'swiper'}_${idx}`
+            const cloned: BlockItem = { ...template, id: loopPath }
+            return (
+              <SwiperItem key={loopPath} className="sdui-p-swiper-item">
+                {renderBlock(cloned, {
+                  __loop_path: loopPath,
+                  item: itemData,
+                  $item: itemData,
+                  index: idx,
+                  $index: idx,
+                  rank: idx + 1,
+                  $rank: idx + 1
+                })}
+              </SwiperItem>
+            )
+          })
+        : children.map((child, idx) => (
+            <SwiperItem key={child.id || `${block.id}_sw_${idx}`} className="sdui-p-swiper-item">
+              {renderBlock(child)}
+            </SwiperItem>
+          ))}
+    </Swiper>
+  )
+}
+
+/** 18. video：微信原生 Video 播放器，支持 COS/CDN 地址拼接、海报封面与完整播放生命周期事件 */
+export const VideoPrimitive: React.FC<PrimitiveProps> = ({ block, onAction, context }) => {
+  const props = block.props || {}
+  const style = computeNodeStyle(block, context, false)
+  const cosCdnUrl = String(context?.cos_cdn_url || '').trim()
+  const src = useMemo(() => resolveMediaSrc(props.src || props.url, cosCdnUrl), [props.src, props.url, cosCdnUrl])
+  const poster = useMemo(() => resolveMediaSrc(props.poster || props.cover_url, cosCdnUrl), [props.poster, props.cover_url, cosCdnUrl])
+
+  if (!src) return null
+
+  return (
+    <Video
+      id={block.id}
+      className="sdui-p sdui-p-video"
+      style={style}
+      src={src}
+      poster={poster || undefined}
+      controls={props.controls !== false}
+      autoplay={Boolean(props.autoplay)}
+      loop={Boolean(props.loop)}
+      muted={Boolean(props.muted)}
+      initialTime={toFiniteNumber(props.initial_time, 0, 0)}
+      objectFit={(props.object_fit || 'contain') as any}
+      showFullscreenBtn={props.show_fullscreen_btn !== false}
+      showPlayBtn={props.show_play_btn !== false}
+      showCenterPlayBtn={props.show_center_play_btn !== false}
+      enableProgressGesture={props.enable_progress_gesture !== false}
+      danmuBtn={Boolean(props.danmu_btn)}
+      enableDanmu={Boolean(props.enable_danmu)}
+      onPlay={block.events?.play ? () => onAction?.(undefined, { __event: 'play' }) : undefined}
+      onPause={block.events?.pause ? () => onAction?.(undefined, { __event: 'pause' }) : undefined}
+      onEnded={block.events?.ended ? () => onAction?.(undefined, { __event: 'ended' }) : undefined}
+      onTimeUpdate={block.events?.time_update ? (e: any) => onAction?.(undefined, { __event: 'time_update', actionPayload: e?.detail || {} }) : undefined}
+      onError={block.events?.error ? (e: any) => onAction?.(undefined, { __event: 'error', actionPayload: e?.detail || {} }) : undefined}
+    />
+  )
+}

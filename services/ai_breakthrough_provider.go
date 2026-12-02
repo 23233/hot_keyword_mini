@@ -12,6 +12,8 @@ import (
 func init() {
 	RegisterPageEnvelopeEnricher("ai_breakthrough", enrichAIBreakthrough)
 	RegisterPageEnvelopeEnricher("ai_article", enrichAIBreakthrough)
+	RegisterPersonalizedBusinessType("ai_breakthrough")
+	RegisterPersonalizedBusinessType("ai_article")
 	RegisterDefaultShareMode("ai_article", "membership")
 }
 

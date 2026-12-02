@@ -60,8 +60,13 @@ func (s *SDUIService) GetPublishedDynamicPageEnvelopeWithCapabilities(appID, pag
 	return s.GetPublishedDynamicPageEnvelopeWithCapabilitiesAndViewer(appID, pageID, queryParams, isAuthenticated, clientCapabilities, 0)
 }
 
-// GetPublishedDynamicPageEnvelopeWithCapabilitiesAndViewer 按访问者会员权益装配 AI 破甲信封。
+// GetPublishedDynamicPageEnvelopeWithCapabilitiesAndViewer 按访问者会员权益装配公开页面信封（默认不下发 layout_ir）。
 func (s *SDUIService) GetPublishedDynamicPageEnvelopeWithCapabilitiesAndViewer(appID, pageID string, queryParams map[string]string, isAuthenticated bool, clientCapabilities string, userID int64) (*models.PageResponseEnvelope, error) {
+	return s.GetPublishedDynamicPageEnvelopeWithOptions(appID, pageID, queryParams, isAuthenticated, clientCapabilities, userID, false)
+}
+
+// GetPublishedDynamicPageEnvelopeWithOptions 获取面向微信小程序正式发布的动态页面信封，支持按需构建 layout_ir。
+func (s *SDUIService) GetPublishedDynamicPageEnvelopeWithOptions(appID, pageID string, queryParams map[string]string, isAuthenticated bool, clientCapabilities string, userID int64, includeIR bool) (*models.PageResponseEnvelope, error) {
 	if appID == "" {
 		return nil, errors.New("AppID 不能为空")
 	}
@@ -87,8 +92,8 @@ func (s *SDUIService) GetPublishedDynamicPageEnvelopeWithCapabilitiesAndViewer(a
 	// 2. 状态门禁：请求页不可用时按兜底页、home、维护页逐级降级，公开路径永不直接 404。
 	rawPage, resolvedMode := s.resolveSafePage(appID, requestedPageID, fallbackPageID)
 
-	// 3. 组装基础信封
-	envelope, err := s.AssembleEnvelope(rawPage, queryParams, resolvedMode)
+	// 3. 组装基础信封（延迟到最终积木树确定后再按需构建 1 次 LayoutIR）
+	envelope, err := s.assembleEnvelopeWithOptions(rawPage, queryParams, resolvedMode, false)
 	if err != nil {
 		return nil, err
 	}
@@ -97,32 +102,35 @@ func (s *SDUIService) GetPublishedDynamicPageEnvelopeWithCapabilitiesAndViewer(a
 	} else {
 		envelope.Fallback.PageID = rawPage.PageID
 	}
-	// AI 破甲首页和文章导航只下发摘要与权限结果，正文仍由文章详情接口按会员等级裁剪。
+	// 4. 调用业务领域信封装配器
 	applyPageEnvelopeEnrichers(envelope, appID, isAuthenticated, userID)
-	// 资讯块高度依赖动态文章和套餐数据，装配后同步刷新 IR。
-	s.rebuildEnvelopeLayoutIR(rawPage, envelope)
 
 	// 5. 客户端能力协商与块级受控降级: 若客户端申报了 X-Client-Capabilities，执行过滤与 Fallback 替换
 	if strings.TrimSpace(clientCapabilities) != "" && len(envelope.Page.Blocks) > 0 {
 		envelope.Page.Blocks = FilterBlocksByCapabilities(envelope.Page.Blocks, clientCapabilities)
 		envelope.CapabilitiesRequired = extractRequiredCapabilities(envelope.Page.Blocks)
-		// 能力协商会改变积木树，必须同步重建 IR，避免客户端优先消费旧 IR 而绕过降级结果。
-		s.rebuildEnvelopeLayoutIR(rawPage, envelope)
 	}
 
-	// 6. 服务端受保页隔离: 若页面声明 require_auth 且用户尚未认证通过，清空 Blocks 避免敏感泄露
+	// 6. 服务端受保页隔离: 若页面声明 require_auth 且用户尚未认证通过，清空 Blocks 与 DataSources 避免敏感泄露
 	if rawPage.RequireAuth && !isAuthenticated {
 		envelope.Page.Blocks = []models.BlockItem{}
+		envelope.Page.DataSources = nil
 		// 未认证响应不得携带可绑定到页面上的衍生数据，避免通过 IR 或数据字段泄露内容。
 		envelope.Data = map[string]interface{}{}
-		s.rebuildEnvelopeLayoutIR(rawPage, envelope)
 	}
 
 	// 7. 分享落地访问策略：接收者不满足 auth/membership/owner 时清空积木与衍生数据，只下发提示策略。
 	s.attachViewerIdentity(envelope, appID, isAuthenticated, userID)
 	s.applyShareAccess(envelope, rawPage, queryParams, isAuthenticated, userID)
 
-	// 8. ETag 必须覆盖查询参数、客户端能力、登录态和访问者摘要，避免不同用户/客户端错误命中 304。
+	// 8. 仅在最终积木树确定后按需构建 1 次 LayoutIR；公开请求默认不下发 layout_ir。
+	if includeIR {
+		s.rebuildEnvelopeLayoutIR(rawPage, envelope)
+	} else {
+		envelope.LayoutIR = nil
+	}
+
+	// 9. ETag 必须覆盖查询参数、客户端能力、登录态和访问者摘要，避免不同用户/客户端错误命中 304。
 	envelope.Cache.ETag = computePersonalizedETag(rawPage, queryParams, clientCapabilities, isAuthenticated, envelope.Viewer)
 
 	return envelope, nil
@@ -211,12 +219,35 @@ func (s *SDUIService) fetchUsablePage(appID, pageID string) (*models.DynamicPage
 	return page, true
 }
 
-// buildMaintenancePage 生成不依赖数据库的最小维护页，保证公开路径始终有可渲染内容。
+// buildMaintenancePage 生成不依赖数据库的最小维护页（纯 SDUI 2.0 原语），保证公开路径始终有可渲染内容。
 func buildMaintenancePage(appID string) *models.DynamicPage {
 	blocks := []models.BlockItem{
-		{ID: "maintenance_notice", Type: "notice", Props: map[string]interface{}{"text": "服务维护中，请稍后重试", "icon": "🛠"}},
-		{ID: "maintenance_empty", Type: "empty", Props: map[string]interface{}{"state": "offline", "title": "服务维护中", "desc": "页面暂时不可用，请稍后重新加载"}},
-		{ID: "maintenance_refresh", Type: "action_button", Props: map[string]interface{}{"text": "重新加载"}, Action: &models.BlockAction{Type: "refresh"}},
+		{
+			ID:   "maintenance_root",
+			Type: "view",
+			TW:   "flex flex-col items-center justify-center p-6 gap-4",
+			Children: []models.BlockItem{
+				{
+					ID:    "maintenance_title",
+					Type:  "text",
+					TW:    "text-xl font-bold text-primary text-center",
+					Props: map[string]interface{}{"text": "服务维护中"},
+				},
+				{
+					ID:    "maintenance_desc",
+					Type:  "text",
+					TW:    "text-sm text-muted text-center",
+					Props: map[string]interface{}{"text": "页面暂时不可用，请稍后重新加载"},
+				},
+				{
+					ID:     "maintenance_refresh",
+					Type:   "button",
+					TW:     "bg-accent text-white rounded-full px-5 py-2",
+					Props:  map[string]interface{}{"label": "重新加载", "text": "重新加载"},
+					Action: &models.BlockAction{Type: "refresh"},
+				},
+			},
+		},
 	}
 	encoded, _ := json.Marshal(blocks)
 	now := time.Now()
@@ -235,7 +266,7 @@ func (s *SDUIService) GetDynamicPageEnvelope(appID, pageID string, queryParams m
 		return nil, err
 	}
 
-	envelope, err := s.AssembleEnvelope(rawPage, queryParams, "admin_preview")
+	envelope, err := s.assembleEnvelopeWithOptions(rawPage, queryParams, "admin_preview", false)
 	if err != nil {
 		return nil, err
 	}
@@ -266,13 +297,14 @@ func (s *SDUIService) GetDynamicDraftEnvelope(appID, pageID string, queryParams 
 		ShareConfig:  draft.ShareConfig,
 		LayoutConfig: draft.LayoutConfig,
 		Blocks:       draft.Blocks,
+		DataSources:  draft.DataSources,
 		Keyword:      draft.Keyword,
 		Source:       draft.Source,
 		CampaignID:   draft.CampaignID,
 		ExpiresAt:    draft.ExpiresAt,
 	}
 
-	envelope, err := s.AssembleEnvelope(tempPage, queryParams, "draft_preview")
+	envelope, err := s.assembleEnvelopeWithOptions(tempPage, queryParams, "draft_preview", false)
 	if err != nil {
 		return nil, err
 	}
@@ -281,8 +313,13 @@ func (s *SDUIService) GetDynamicDraftEnvelope(appID, pageID string, queryParams 
 	return envelope, nil
 }
 
-// AssembleEnvelope 统一组装响应信封 (共享 DTO 转换、Blocks 反序列化与 ETag 计算)
+// AssembleEnvelope 统一组装响应信封 (共享 DTO 转换、Blocks 反序列化与 ETag 计算，默认包含 LayoutIR)
 func (s *SDUIService) AssembleEnvelope(rawPage *models.DynamicPage, queryParams map[string]string, mode string) (*models.PageResponseEnvelope, error) {
+	return s.assembleEnvelopeWithOptions(rawPage, queryParams, mode, true)
+}
+
+// assembleEnvelopeWithOptions 组装统一响应信封，支持按需构建 LayoutIR。
+func (s *SDUIService) assembleEnvelopeWithOptions(rawPage *models.DynamicPage, queryParams map[string]string, mode string, includeIR bool) (*models.PageResponseEnvelope, error) {
 	// 1. 反序列化 Blocks 列表
 	var blocks []models.BlockItem
 	if rawPage.Blocks != "" {
@@ -296,12 +333,18 @@ func (s *SDUIService) AssembleEnvelope(rawPage *models.DynamicPage, queryParams 
 		return nil, fmt.Errorf("WebView 动作校验失败: %w", err)
 	}
 
-	// 2. 反序列化 ShareConfig
+	// 2. 反序列化 ShareConfig 与 DataSources
 	var shareConfig *models.PageShareConfig
 	if rawPage.ShareConfig != "" {
 		var sc models.PageShareConfig
 		if err := json.Unmarshal([]byte(rawPage.ShareConfig), &sc); err == nil {
 			shareConfig = &sc
+		}
+	}
+	var dataSources []models.PageDataSource
+	if rawDS := strings.TrimSpace(rawPage.DataSources); rawDS != "" && rawDS != "[]" {
+		if err := json.Unmarshal([]byte(rawDS), &dataSources); err != nil {
+			logger.JM.Warnf("解析页面 %s data_sources JSON 失败: %v", rawPage.PageID, err)
 		}
 	}
 
@@ -321,6 +364,7 @@ func (s *SDUIService) AssembleEnvelope(rawPage *models.DynamicPage, queryParams 
 		ShareConfig:  shareConfig,
 		LayoutConfig: layoutConfig,
 		Blocks:       blocks,
+		DataSources:  dataSources,
 	}
 
 	// 4. 数据装配与受控领域业务实体装配 ($entity.* 双端求值支持)
@@ -345,7 +389,7 @@ func (s *SDUIService) AssembleEnvelope(rawPage *models.DynamicPage, queryParams 
 	etag := fmt.Sprintf("W/\"%s-%d-%d\"", rawPage.PageID, rawPage.Revision, rawPage.UpdatedAt.Unix())
 
 	envelope := &models.PageResponseEnvelope{
-		ProtocolVersion:      "1.1",
+		ProtocolVersion:      "2.0",
 		SchemaVersion:        3,
 		RequestID:            requestID,
 		Page:                 pageDTO,
@@ -361,9 +405,99 @@ func (s *SDUIService) AssembleEnvelope(rawPage *models.DynamicPage, queryParams 
 		},
 	}
 	s.attachCapabilityViewer(envelope, rawPage.AppID)
-	s.rebuildEnvelopeLayoutIR(rawPage, envelope)
+	s.attachTenantThemeAndInterceptors(envelope, rawPage.AppID)
+	if includeIR {
+		s.rebuildEnvelopeLayoutIR(rawPage, envelope)
+	}
 
 	return envelope, nil
+}
+
+// attachTenantThemeAndInterceptors 将租户的主题设计令牌与全局响应拦截器注入信封。
+// 严格隔离 APIUpstreams，绝不向客户端下发任何上游密钥或认证凭据。
+func (s *SDUIService) attachTenantThemeAndInterceptors(envelope *models.PageResponseEnvelope, appID string) {
+	if envelope == nil {
+		return
+	}
+	app := s.loadMiniAppConfig(appID)
+	if app == nil {
+		return
+	}
+	envelope.CosCdnURL = strings.TrimRight(strings.TrimSpace(app.CosCdnUrl), "/")
+	if rawTokens := strings.TrimSpace(app.ThemeTokens); rawTokens != "" && rawTokens != "{}" {
+		var tokens map[string]string
+		if err := json.Unmarshal([]byte(rawTokens), &tokens); err == nil && len(tokens) > 0 {
+			envelope.ThemeTokens = tokens
+		}
+	}
+	if rawInterceptors := strings.TrimSpace(app.ResponseInterceptors); rawInterceptors != "" && rawInterceptors != "[]" {
+		var interceptors []models.ResponseInterceptor
+		if err := json.Unmarshal([]byte(rawInterceptors), &interceptors); err == nil && len(interceptors) > 0 {
+			for i := range interceptors {
+				_ = walkActionChain(&interceptors[i].Action, func(action *models.BlockAction) error {
+					if action != nil && action.Type == "open_webview" {
+						if resolved, resolveErr := ResolveWebViewPayload(app.AppID, action.Payload); resolveErr == nil {
+							action.Payload = resolved
+						}
+					}
+					return nil
+				}, 0)
+			}
+			envelope.ResponseInterceptors = interceptors
+		}
+	}
+}
+
+// FindPagesByBlockType 递归遍历 SDUI 2.0 积木树（Children/Template/EmptyNode 等）检索包含指定原语类型的页面列表。
+func (s *SDUIService) FindPagesByBlockType(appID, blockType string) ([]models.DynamicPage, error) {
+	if db.DB == nil {
+		return nil, errors.New("数据库未初始化")
+	}
+	targetType := strings.TrimSpace(blockType)
+	if strings.TrimSpace(appID) == "" || targetType == "" {
+		return []models.DynamicPage{}, nil
+	}
+	var pages []models.DynamicPage
+	if err := db.DB.Where("app_id = ?", appID).Find(&pages).Error; err != nil {
+		return nil, err
+	}
+	matched := make([]models.DynamicPage, 0, len(pages))
+	for _, page := range pages {
+		var blocks []models.BlockItem
+		if strings.TrimSpace(page.Blocks) == "" || json.Unmarshal([]byte(page.Blocks), &blocks) != nil {
+			continue
+		}
+		found := false
+		_ = WalkBlocks(blocks, func(block *models.BlockItem) error {
+			if block.Type == targetType {
+				found = true
+			}
+			return nil
+		})
+		if found {
+			matched = append(matched, page)
+		}
+	}
+	return matched, nil
+}
+
+// FindPagesByUpstream 使用 PostgreSQL 原生 JSONB @> 检索引用指定上游服务的页面列表。
+func (s *SDUIService) FindPagesByUpstream(appID, upstream string) ([]models.DynamicPage, error) {
+	if db.DB == nil {
+		return nil, errors.New("数据库未初始化")
+	}
+	if strings.TrimSpace(appID) == "" || strings.TrimSpace(upstream) == "" {
+		return []models.DynamicPage{}, nil
+	}
+	filterJSON, err := json.Marshal([]map[string]string{{"upstream": strings.TrimSpace(upstream)}})
+	if err != nil {
+		return nil, err
+	}
+	var pages []models.DynamicPage
+	if err := db.DB.Where("app_id = ? AND data_sources @> ?::jsonb", appID, string(filterJSON)).Find(&pages).Error; err != nil {
+		return nil, err
+	}
+	return pages, nil
 }
 
 // attachCapabilityViewer 将租户已启用的公共能力写入 viewer，供 check_capability 动作使用。
@@ -430,6 +564,21 @@ func resolveWebViewActions(appID string, blocks []models.BlockItem) error {
 				return err
 			}
 		}
+		for index := range action.OnAccept {
+			if err := resolveAction(&action.OnAccept[index]); err != nil {
+				return err
+			}
+		}
+		for index := range action.OnReject {
+			if err := resolveAction(&action.OnReject[index]); err != nil {
+				return err
+			}
+		}
+		for index := range action.OnComplete {
+			if err := resolveAction(&action.OnComplete[index]); err != nil {
+				return err
+			}
+		}
 		return nil
 	}
 	var resolveBlock func(*models.BlockItem) error
@@ -447,7 +596,19 @@ func resolveWebViewActions(appID string, blocks []models.BlockItem) error {
 				}
 			}
 		}
-		for _, state := range []*models.BlockItem{block.Loading, block.Empty, block.Error, block.Fallback} {
+		for index := range block.Children {
+			if err := resolveBlock(&block.Children[index]); err != nil {
+				return err
+			}
+		}
+		for slotKey := range block.Slots {
+			for index := range block.Slots[slotKey] {
+				if err := resolveBlock(&block.Slots[slotKey][index]); err != nil {
+					return err
+				}
+			}
+		}
+		for _, state := range []*models.BlockItem{block.Loading, block.Empty, block.Error, block.Fallback, block.Template, block.EmptyNode} {
 			if err := resolveBlock(state); err != nil {
 				return err
 			}
@@ -548,152 +709,9 @@ func (s *SDUIService) rebuildEnvelopeLayoutIR(rawPage *models.DynamicPage, envel
 	envelope.LayoutIR, _ = BuildPageLayoutIRWithContext(&pageForLayout, DefaultDeviceParams(), "normal", context)
 }
 
-// extractRequiredCapabilities 从页面积木列表中提取必要的能力标识
+// extractRequiredCapabilities 从页面积木列表中提取必要的能力标识，与 capabilities.go 保持唯一口径。
 func extractRequiredCapabilities(blocks []models.BlockItem) []string {
-	set := map[string]bool{}
-	var scanAction func(*models.BlockAction)
-	scanAction = func(action *models.BlockAction) {
-		if action == nil {
-			return
-		}
-		if capability := actionCapability(action.Type); capability != "" {
-			set[capability] = true
-		}
-		for index := range action.OnSuccess {
-			scanAction(&action.OnSuccess[index])
-		}
-		for index := range action.OnError {
-			scanAction(&action.OnError[index])
-		}
-	}
-	var scan func(models.BlockItem)
-	scan = func(block models.BlockItem) {
-		if capability := capabilityBlockKeys[block.Type]; capability != "" {
-			set[capability] = true
-		}
-		scanAction(block.Action)
-		for _, actions := range block.Events {
-			for index := range actions {
-				scanAction(&actions[index])
-			}
-		}
-		for _, state := range []*models.BlockItem{block.Loading, block.Empty, block.Error, block.Fallback} {
-			if state != nil {
-				scan(*state)
-			}
-		}
-		if block.Props != nil {
-			for _, key := range []string{"children", "blocks", "items"} {
-				if raw, ok := block.Props[key]; ok {
-					var nested []models.BlockItem
-					if encoded, err := json.Marshal(raw); err == nil && json.Unmarshal(encoded, &nested) == nil {
-						for _, child := range nested {
-							scan(child)
-						}
-					}
-				}
-			}
-		}
-	}
-	for _, block := range blocks {
-		scan(block)
-	}
-	result := make([]string, 0, len(set))
-	for capability := range set {
-		result = append(result, capability)
-	}
-	sort.Strings(result)
-	return result
-}
-
-// seedDefaultPage 自举生成特定小程序的默认 SDUI 首页
-func (s *SDUIService) seedDefaultPage(appID string) error {
-	blocksJSON := `[
-		{
-			"id": "block_hero_default",
-			"type": "media_hero",
-			"props": {
-				"title": "猴王下山",
-				"subtitle": "第 1 集试看 · 爆火全网",
-				"cover_url": "",
-				"video_url": "https://sample-videos.com/video321/mp4/720/big_buck_bunny_720p_1mb.mp4",
-				"rating": 9.8,
-				"hot_score": 998000
-			},
-			"style": {
-				"utilities": ["space/y-4", "radius/xl", "accent/amber"],
-				"glass_blur": true
-			},
-			"action": {
-				"type": "open_channels_activity",
-				"payload": {
-					"feed_id": "export/UzFfdHQ5M1F2cTVXWll4eW1GZz09",
-					"finder_user_name": "gh_drama_official"
-				}
-			}
-		},
-		{
-			"id": "block_resource_default",
-			"type": "resource_card",
-			"props": {
-				"title": "夸克网盘极速看全集",
-				"desc": "高清4K未删减版 免费自取",
-				"btn_text": "一键复制网盘链接",
-				"pan_name": "夸克网盘",
-				"fetch_code": "hwxs88",
-				"content": "https://pan.quark.cn/s/monkey_king_full_888"
-			},
-			"style": {
-				"utilities": ["space/y-4", "radius/lg"],
-				"glass_blur": true
-			},
-			"action": {
-				"type": "copy_text",
-				"payload": {
-					"text": "https://pan.quark.cn/s/monkey_king_full_888 提取码: hwxs88",
-					"toast": "夸克网盘链接已复制，请打开浏览器粘贴访问"
-				}
-			}
-		}
-	]`
-
-	shareJSON := `{
-		"default_image_url": "",
-		"friend": {
-			"enabled": true,
-			"title": "猴王下山全集免费看",
-			"path": "/pages/index/index?page_id=home",
-			"image_url": ""
-		},
-		"timeline": {
-			"enabled": true,
-			"title": "猴王下山全集免费看",
-			"query": "page_id=home&from=timeline",
-			"image_url": ""
-		}
-	}`
-
-	page := models.DynamicPage{
-		AppID:        appID,
-		PageID:       "home",
-		Revision:     1,
-		Status:       "published",
-		Title:        "猴王下山 - 精选剧场",
-		BusinessType: "drama",
-		Intent:       "watch",
-		Theme:        "dark_glass",
-		AccentColor:  "#FF9F0A",
-		RequireAuth:  false,
-		ShareConfig:  shareJSON,
-		Blocks:       blocksJSON,
-		Keyword:      "猴王下山",
-		Source:       "wechat_search",
-		CampaignID:   "initial_release",
-		CreatedAt:    time.Now(),
-		UpdatedAt:    time.Now(),
-	}
-
-	return db.DB.Create(&page).Error
+	return RequiredCapabilitiesForBlocks(blocks)
 }
 
 // ListApps 获取所有已注册的小程序应用列表
@@ -808,7 +826,21 @@ func (s *SDUIService) DeleteApp(appID string) error {
 			return fmt.Errorf("该小程序仍有 %d 条%s数据，请先清理后再删除", count, guard.label)
 		}
 	}
-	if err := db.DB.Where("app_id = ?", appID).Delete(&models.MiniApp{}).Error; err != nil {
+	if err := db.DB.Transaction(func(tx *gorm.DB) error {
+		cascadeModels := []any{
+			&models.DynamicPageRevision{},
+			&models.CapabilityChangeLog{},
+			&models.WebViewTicket{},
+			&models.UserSession{},
+			&models.UpstreamUserLink{},
+		}
+		for _, m := range cascadeModels {
+			if err := tx.Where("app_id = ?", appID).Delete(m).Error; err != nil {
+				return err
+			}
+		}
+		return tx.Where("app_id = ?", appID).Delete(&models.MiniApp{}).Error
+	}); err != nil {
 		return err
 	}
 	sdk.InvalidateMiniSdk(appID)
@@ -873,6 +905,12 @@ func (s *SDUIService) savePageWithAudit(page *models.DynamicPage, operator, rema
 		return nil
 	}
 
+	// 归一化所有 JSONB 字段，防止 map Updates 绕过 BeforeSave 导致 PostgreSQL 22P02 错误
+	page.ShareConfig = models.NormalizeJSONBObject(page.ShareConfig)
+	page.LayoutConfig = models.NormalizeJSONBObject(page.LayoutConfig)
+	page.Blocks = models.NormalizeJSONBArray(page.Blocks)
+	page.DataSources = models.NormalizeJSONBArray(page.DataSources)
+
 	// 2. 在单个原子事务中执行页面记录更新与版本历史快照沉淀
 	return db.DB.Transaction(func(tx *gorm.DB) error {
 		var newRevision int
@@ -912,6 +950,7 @@ func (s *SDUIService) savePageWithAudit(page *models.DynamicPage, operator, rema
 				"share_config":  page.ShareConfig,
 				"layout_config": page.LayoutConfig,
 				"blocks":        page.Blocks,
+				"data_sources":  page.DataSources,
 				"keyword":       page.Keyword,
 				"source":        page.Source,
 				"campaign_id":   page.CampaignID,
@@ -951,6 +990,7 @@ func (s *SDUIService) savePageWithAudit(page *models.DynamicPage, operator, rema
 			Blocks:       page.Blocks,
 			ShareConfig:  page.ShareConfig,
 			LayoutConfig: page.LayoutConfig,
+			DataSources:  page.DataSources,
 			Keyword:      page.Keyword,
 			Source:       page.Source,
 			CampaignID:   page.CampaignID,
@@ -1012,6 +1052,7 @@ func (s *SDUIService) GetRawDraft(appID, pageID string) (*models.DynamicPageDraf
 				ShareConfig:  published.ShareConfig,
 				LayoutConfig: published.LayoutConfig,
 				Blocks:       published.Blocks,
+				DataSources:  models.NormalizeJSONBArray(published.DataSources),
 				Keyword:      published.Keyword,
 				Source:       published.Source,
 				CampaignID:   published.CampaignID,
@@ -1035,6 +1076,7 @@ func (s *SDUIService) GetRawDraft(appID, pageID string) (*models.DynamicPageDraf
 			Theme:        "dark_glass",
 			AccentColor:  "#FF9F0A",
 			Blocks:       "[]",
+			DataSources:  "[]",
 			UpdatedBy:    "admin",
 			CreatedAt:    time.Now(),
 			UpdatedAt:    time.Now(),
@@ -1104,6 +1146,7 @@ func (s *SDUIService) SaveDraftWithAudit(draft *models.DynamicPageDraft, operato
 		ShareConfig:  draft.ShareConfig,
 		LayoutConfig: draft.LayoutConfig,
 		Blocks:       draft.Blocks,
+		DataSources:  draft.DataSources,
 		Keyword:      draft.Keyword,
 		Source:       draft.Source,
 		CampaignID:   draft.CampaignID,
@@ -1118,63 +1161,70 @@ func (s *SDUIService) SaveDraftWithAudit(draft *models.DynamicPageDraft, operato
 		return nil
 	}
 
-	var existing models.DynamicPageDraft
-	err := db.DB.Where("app_id = ? AND page_id = ?", draft.AppID, draft.PageID).First(&existing).Error
-	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			if expectedRevision > 0 {
-				return errors.New("草稿不存在，无法按指定 revision 保存")
+	return db.DB.Transaction(func(tx *gorm.DB) error {
+		var existing models.DynamicPageDraft
+		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("app_id = ? AND page_id = ?", draft.AppID, draft.PageID).First(&existing).Error
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				if expectedRevision > 0 {
+					return errors.New("草稿不存在，无法按指定 revision 保存")
+				}
+				draft.Revision = 1
+				draft.Status = "draft"
+				draft.ShareConfig = models.NormalizeJSONBObject(draft.ShareConfig)
+				draft.LayoutConfig = models.NormalizeJSONBObject(draft.LayoutConfig)
+				draft.Blocks = models.NormalizeJSONBArray(draft.Blocks)
+				draft.DataSources = models.NormalizeJSONBArray(draft.DataSources)
+				draft.CreatedAt = time.Now()
+				draft.UpdatedAt = time.Now()
+				return tx.Create(draft).Error
 			}
-			draft.Revision = 1
-			draft.Status = "draft"
-			draft.CreatedAt = time.Now()
-			draft.UpdatedAt = time.Now()
-			return db.DB.Create(draft).Error
+			return err
 		}
-		return err
-	}
 
-	// 乐观锁 CAS 并发控制: 若期望版本大于 0，比对是否被并发修改
-	if expectedRevision > 0 && existing.Revision != expectedRevision {
-		return fmt.Errorf("草稿并发保存冲突 (乐观锁 CAS 拦截): 期望基于版本 v%d 保存，当前库内已被更新至 v%d，请先拉取最新草稿", expectedRevision, existing.Revision)
-	}
+		// 乐观锁 CAS 并发控制: 若期望版本大于 0，比对是否被并发修改
+		if expectedRevision > 0 && existing.Revision != expectedRevision {
+			return fmt.Errorf("草稿并发保存冲突 (乐观锁 CAS 拦截): 期望基于版本 v%d 保存，当前库内已被更新至 v%d，请先拉取最新草稿", expectedRevision, existing.Revision)
+		}
 
-	newRevision := existing.Revision + 1
-	draft.Revision = newRevision
-	draft.Status = "draft"
-	draft.UpdatedAt = time.Now()
+		newRevision := existing.Revision + 1
+		draft.Revision = newRevision
+		draft.Status = "draft"
+		draft.UpdatedAt = time.Now()
 
-	updateQuery := db.DB.Model(&existing)
-	if expectedRevision > 0 {
-		updateQuery = updateQuery.Where("id = ? AND revision = ?", existing.ID, expectedRevision)
-	}
-	result := updateQuery.Updates(map[string]interface{}{
-		"revision":      newRevision,
-		"status":        "draft",
-		"hidden":        draft.Hidden,
-		"title":         draft.Title,
-		"business_type": draft.BusinessType,
-		"intent":        draft.Intent,
-		"theme":         draft.Theme,
-		"accent_color":  draft.AccentColor,
-		"require_auth":  draft.RequireAuth,
-		"share_config":  draft.ShareConfig,
-		"layout_config": draft.LayoutConfig,
-		"blocks":        draft.Blocks,
-		"keyword":       draft.Keyword,
-		"source":        draft.Source,
-		"campaign_id":   draft.CampaignID,
-		"expires_at":    draft.ExpiresAt,
-		"updated_by":    operator,
-		"updated_at":    time.Now(),
+		updateQuery := tx.Model(&existing)
+		if expectedRevision > 0 {
+			updateQuery = updateQuery.Where("id = ? AND revision = ?", existing.ID, expectedRevision)
+		}
+		result := updateQuery.Updates(map[string]interface{}{
+			"revision":      newRevision,
+			"status":        "draft",
+			"hidden":        draft.Hidden,
+			"title":         draft.Title,
+			"business_type": draft.BusinessType,
+			"intent":        draft.Intent,
+			"theme":         draft.Theme,
+			"accent_color":  draft.AccentColor,
+			"require_auth":  draft.RequireAuth,
+			"share_config":  models.NormalizeJSONBObject(draft.ShareConfig),
+			"layout_config": models.NormalizeJSONBObject(draft.LayoutConfig),
+			"blocks":        models.NormalizeJSONBArray(draft.Blocks),
+			"data_sources":  models.NormalizeJSONBArray(draft.DataSources),
+			"keyword":       draft.Keyword,
+			"source":        draft.Source,
+			"campaign_id":   draft.CampaignID,
+			"expires_at":    draft.ExpiresAt,
+			"updated_by":    operator,
+			"updated_at":    time.Now(),
+		})
+		if result.Error != nil {
+			return result.Error
+		}
+		if expectedRevision > 0 && result.RowsAffected != 1 {
+			return errors.New("草稿并发保存冲突: revision 已变化，请重新读取")
+		}
+		return nil
 	})
-	if result.Error != nil {
-		return result.Error
-	}
-	if expectedRevision > 0 && result.RowsAffected != 1 {
-		return errors.New("草稿并发保存冲突: revision 已变化，请重新读取")
-	}
-	return nil
 }
 
 // PublishDraft 发布指定草稿至线上 dynamic_pages 并沉淀不可篡改的 Revision 快照
@@ -1195,48 +1245,160 @@ func (s *SDUIService) PublishDraftWithRevision(appID, pageID, operator, remark s
 		remark = "从草稿受控发布上线"
 	}
 
-	draft, err := s.GetRawDraft(appID, pageID)
-	if err != nil {
-		return nil, fmt.Errorf("获取草稿失败: %w", err)
-	}
-	if expectedRevision > 0 && draft.Revision != expectedRevision {
-		return nil, fmt.Errorf("发布版本冲突: 期望草稿 v%d，当前为 v%d，请重新审查", expectedRevision, draft.Revision)
+	if db.DB == nil {
+		return nil, errors.New("无数据库环境，无法发布草稿")
 	}
 
-	// 转化为 DynamicPage 并调用 SavePageWithAudit 沉淀真实操作人与备注
-	targetPage := models.DynamicPage{
-		AppID:        draft.AppID,
-		PageID:       draft.PageID,
-		Status:       "published", // 显式置为发布状态
-		Hidden:       draft.Hidden,
-		Title:        draft.Title,
-		BusinessType: draft.BusinessType,
-		Intent:       draft.Intent,
-		Theme:        draft.Theme,
-		AccentColor:  draft.AccentColor,
-		RequireAuth:  draft.RequireAuth,
-		ShareConfig:  draft.ShareConfig,
-		LayoutConfig: draft.LayoutConfig,
-		Blocks:       draft.Blocks,
-		Keyword:      draft.Keyword,
-		Source:       draft.Source,
-		CampaignID:   draft.CampaignID,
-		ExpiresAt:    draft.ExpiresAt,
-	}
+	var targetPage models.DynamicPage
+	err := db.DB.Transaction(func(tx *gorm.DB) error {
+		var draft models.DynamicPageDraft
+		hasDraftRecord := true
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("app_id = ? AND page_id = ?", appID, pageID).First(&draft).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				hasDraftRecord = false
+				// 兼容尚未生成独立草稿记录的场景：回退读取线上页作为待发布基线
+				var live models.DynamicPage
+				if liveErr := tx.Where("app_id = ? AND page_id = ?", appID, pageID).First(&live).Error; liveErr != nil {
+					return fmt.Errorf("获取草稿失败: %w", err)
+				}
+				draft = models.DynamicPageDraft{
+					AppID: live.AppID, PageID: live.PageID, Revision: live.Revision, Status: live.Status,
+					Hidden: live.Hidden, Title: live.Title, BusinessType: live.BusinessType, Intent: live.Intent,
+					Theme: live.Theme, AccentColor: live.AccentColor, RequireAuth: live.RequireAuth,
+					ShareConfig: live.ShareConfig, LayoutConfig: live.LayoutConfig, DataSources: live.DataSources,
+					Blocks: live.Blocks, Keyword: live.Keyword, Source: live.Source, CampaignID: live.CampaignID,
+					ExpiresAt: live.ExpiresAt,
+				}
+			} else {
+				return fmt.Errorf("获取草稿失败: %w", err)
+			}
+		}
+		if expectedRevision > 0 && draft.Revision != expectedRevision {
+			return fmt.Errorf("发布版本冲突: 期望草稿 v%d，当前为 v%d，请重新审查", expectedRevision, draft.Revision)
+		}
 
-	if err := s.SavePageWithAudit(&targetPage, operator, remark, 0); err != nil {
-		return nil, fmt.Errorf("发布页面失败: %w", err)
-	}
+		targetPage = models.DynamicPage{
+			AppID:        draft.AppID,
+			PageID:       draft.PageID,
+			Status:       "published",
+			Hidden:       draft.Hidden,
+			Title:        draft.Title,
+			BusinessType: draft.BusinessType,
+			Intent:       draft.Intent,
+			Theme:        draft.Theme,
+			AccentColor:  draft.AccentColor,
+			RequireAuth:  draft.RequireAuth,
+			ShareConfig:  models.NormalizeJSONBObject(draft.ShareConfig),
+			LayoutConfig: models.NormalizeJSONBObject(draft.LayoutConfig),
+			Blocks:       models.NormalizeJSONBArray(draft.Blocks),
+			DataSources:  models.NormalizeJSONBArray(draft.DataSources),
+			Keyword:      draft.Keyword,
+			Source:       draft.Source,
+			CampaignID:   draft.CampaignID,
+			ExpiresAt:    draft.ExpiresAt,
+		}
 
-	// 同步更新草稿状态为 published
-	if db.DB != nil {
-		_ = db.DB.Model(&models.DynamicPageDraft{}).
-			Where("app_id = ? AND page_id = ?", appID, pageID).
-			Updates(map[string]interface{}{
+		// 发布门禁强校验
+		report := ValidateDynamicPageForRelease(&targetPage)
+		if !report.IsValid {
+			return fmt.Errorf("发布页面失败: 协议发布门禁未通过: %s", strings.Join(report.Errors, "; "))
+		}
+
+		now := time.Now()
+		var existing models.DynamicPage
+		findErr := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("app_id = ? AND page_id = ?", appID, pageID).First(&existing).Error
+		if errors.Is(findErr, gorm.ErrRecordNotFound) {
+			targetPage.Revision = 1
+			targetPage.CreatedAt = now
+			targetPage.UpdatedAt = now
+			if err := tx.Create(&targetPage).Error; err != nil {
+				return fmt.Errorf("发布页面失败: %w", err)
+			}
+		} else if findErr != nil {
+			return fmt.Errorf("发布页面失败: %w", findErr)
+		} else {
+			targetPage.ID = existing.ID
+			targetPage.Revision = existing.Revision + 1
+			targetPage.CreatedAt = existing.CreatedAt
+			targetPage.UpdatedAt = now
+			updateRes := tx.Model(&existing).Updates(map[string]interface{}{
+				"revision":      targetPage.Revision,
+				"status":        "published",
+				"hidden":        targetPage.Hidden,
+				"title":         targetPage.Title,
+				"business_type": targetPage.BusinessType,
+				"intent":        targetPage.Intent,
+				"theme":         targetPage.Theme,
+				"accent_color":  targetPage.AccentColor,
+				"require_auth":  targetPage.RequireAuth,
+				"share_config":  targetPage.ShareConfig,
+				"layout_config": targetPage.LayoutConfig,
+				"blocks":        targetPage.Blocks,
+				"data_sources":  targetPage.DataSources,
+				"keyword":       targetPage.Keyword,
+				"source":        targetPage.Source,
+				"campaign_id":   targetPage.CampaignID,
+				"expires_at":    targetPage.ExpiresAt,
+				"updated_at":    now,
+			})
+			if updateRes.Error != nil {
+				return fmt.Errorf("发布页面失败: %w", updateRes.Error)
+			}
+			if updateRes.RowsAffected != 1 {
+				return fmt.Errorf("发布页面失败: 并发冲突或目标记录未更新(rows=%d)", updateRes.RowsAffected)
+			}
+		}
+
+		// 沉淀不可篡改的历史版本快照
+		revSnapshot := models.DynamicPageRevision{
+			AppID:        targetPage.AppID,
+			PageID:       targetPage.PageID,
+			Revision:     targetPage.Revision,
+			Title:        targetPage.Title,
+			Hidden:       targetPage.Hidden,
+			BusinessType: targetPage.BusinessType,
+			Intent:       targetPage.Intent,
+			Theme:        targetPage.Theme,
+			AccentColor:  targetPage.AccentColor,
+			RequireAuth:  targetPage.RequireAuth,
+			Blocks:       targetPage.Blocks,
+			DataSources:  targetPage.DataSources,
+			ShareConfig:  targetPage.ShareConfig,
+			LayoutConfig: targetPage.LayoutConfig,
+			Keyword:      targetPage.Keyword,
+			Source:       targetPage.Source,
+			CampaignID:   targetPage.CampaignID,
+			ExpiresAt:    targetPage.ExpiresAt,
+			Remark:       remark,
+			CreatedBy:    operator,
+			CreatedAt:    now,
+		}
+		if err := tx.Create(&revSnapshot).Error; err != nil {
+			return fmt.Errorf("写入发布版本快照失败: %w", err)
+		}
+
+		// 同步更新草稿状态为 published（带乐观锁条件）
+		if hasDraftRecord {
+			draftQuery := tx.Model(&models.DynamicPageDraft{}).Where("app_id = ? AND page_id = ?", appID, pageID)
+			if expectedRevision > 0 {
+				draftQuery = draftQuery.Where("revision = ?", expectedRevision)
+			}
+			draftUpdateTx := draftQuery.Updates(map[string]interface{}{
 				"status":     "published",
 				"updated_by": operator,
-				"updated_at": time.Now(),
-			}).Error
+				"updated_at": now,
+			})
+			if draftUpdateTx.Error != nil {
+				return fmt.Errorf("更新草稿发布状态失败: %w", draftUpdateTx.Error)
+			}
+			if draftUpdateTx.RowsAffected == 0 {
+				return errors.New("ERR_REVISION_CONFLICT: 草稿在发布期间已被并发修改，请重新审查后再发布")
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	return &targetPage, nil
@@ -1272,7 +1434,26 @@ func (s *SDUIService) RollbackPageRevision(appID, pageID string, targetRevision 
 		if err := tx.Where("app_id = ? AND page_id = ? AND revision = ?", appID, pageID, targetRevision).First(&targetRev).Error; err != nil {
 			return fmt.Errorf("未找到版本 revision %d 的快照: %w", targetRevision, err)
 		}
-		report := ValidateDynamicPage(&models.DynamicPage{AppID: appID, PageID: pageID, Title: targetRev.Title, BusinessType: targetRev.BusinessType, Intent: targetRev.Intent, Theme: targetRev.Theme, Blocks: targetRev.Blocks})
+		rollbackPage := &models.DynamicPage{
+			AppID:        appID,
+			PageID:       pageID,
+			Title:        targetRev.Title,
+			Hidden:       targetRev.Hidden,
+			BusinessType: targetRev.BusinessType,
+			Intent:       targetRev.Intent,
+			Theme:        targetRev.Theme,
+			AccentColor:  targetRev.AccentColor,
+			RequireAuth:  targetRev.RequireAuth,
+			ShareConfig:  targetRev.ShareConfig,
+			LayoutConfig: targetRev.LayoutConfig,
+			Blocks:       targetRev.Blocks,
+			DataSources:  targetRev.DataSources,
+			Keyword:      targetRev.Keyword,
+			Source:       targetRev.Source,
+			CampaignID:   targetRev.CampaignID,
+			ExpiresAt:    targetRev.ExpiresAt,
+		}
+		report := ValidateDynamicPage(rollbackPage)
 		if !report.IsValid {
 			return fmt.Errorf("历史版本不符合当前协议，请迁移为新草稿后发布: %s", strings.Join(report.Errors, "; "))
 		}
@@ -1288,14 +1469,20 @@ func (s *SDUIService) RollbackPageRevision(appID, pageID string, targetRevision 
 		if err != nil {
 			return err
 		}
-		if capabilityReport := ValidatePageCapabilitiesForMatrix(capabilityBlocks, matrix, len(matrix) > 0); !capabilityReport.IsValid {
+		if capabilityReport := ValidatePageCapabilitiesForMatrix(capabilityBlocks, matrix, len(matrix) > 0, targetRev.DataSources); !capabilityReport.IsValid {
 			return fmt.Errorf("历史版本能力发布门禁未通过: %s", strings.Join(capabilityReport.Errors, "; "))
 		}
-		if err := validateActionTargetsForRelease(&models.DynamicPage{AppID: appID, PageID: pageID}, capabilityBlocks, true); err != nil {
+		if err := validateWebViewKeysForRelease(appID, capabilityBlocks); err != nil {
+			return fmt.Errorf("历史版本 WebView 发布门禁未通过: %w", err)
+		}
+		if err := validateDataSourcesForRelease(rollbackPage); err != nil {
+			return fmt.Errorf("历史版本数据源发布门禁未通过: %w", err)
+		}
+		if err := validateActionTargetsForRelease(rollbackPage, capabilityBlocks, true); err != nil {
 			return fmt.Errorf("历史版本动作目标发布门禁未通过: %w", err)
 		}
 
-		if err := tx.Where("app_id = ? AND page_id = ?", appID, pageID).First(&current).Error; err != nil {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("app_id = ? AND page_id = ?", appID, pageID).First(&current).Error; err != nil {
 			return err
 		}
 
@@ -1309,6 +1496,7 @@ func (s *SDUIService) RollbackPageRevision(appID, pageID string, targetRevision 
 			"accent_color":  targetRev.AccentColor,
 			"require_auth":  targetRev.RequireAuth,
 			"blocks":        targetRev.Blocks,
+			"data_sources":  models.NormalizeJSONBArray(targetRev.DataSources),
 			"share_config":  targetRev.ShareConfig,
 			"layout_config": targetRev.LayoutConfig,
 			"keyword":       targetRev.Keyword,
@@ -1320,8 +1508,12 @@ func (s *SDUIService) RollbackPageRevision(appID, pageID string, targetRevision 
 			"updated_at":    time.Now(),
 		}
 
-		if err := tx.Model(&current).Updates(updateData).Error; err != nil {
-			return fmt.Errorf("回滚更新动态页面失败: %w", err)
+		updateRes := tx.Model(&current).Updates(updateData)
+		if updateRes.Error != nil {
+			return fmt.Errorf("回滚更新动态页面失败: %w", updateRes.Error)
+		}
+		if updateRes.RowsAffected != 1 {
+			return fmt.Errorf("回滚更新动态页面失败: 并发冲突或目标记录未更新(rows=%d)", updateRes.RowsAffected)
 		}
 
 		// 记录回滚产生的新版本快照 (完整保留全部 6 个核心字段与回滚审计说明)
@@ -1337,6 +1529,7 @@ func (s *SDUIService) RollbackPageRevision(appID, pageID string, targetRevision 
 			AccentColor:  targetRev.AccentColor,
 			RequireAuth:  targetRev.RequireAuth,
 			Blocks:       targetRev.Blocks,
+			DataSources:  models.NormalizeJSONBArray(targetRev.DataSources),
 			ShareConfig:  targetRev.ShareConfig,
 			LayoutConfig: targetRev.LayoutConfig,
 			Keyword:      targetRev.Keyword,
@@ -1353,6 +1546,7 @@ func (s *SDUIService) RollbackPageRevision(appID, pageID string, targetRevision 
 
 		current.Revision = newRev
 		current.Blocks = targetRev.Blocks
+		current.DataSources = models.NormalizeJSONBArray(targetRev.DataSources)
 		current.Title = targetRev.Title
 		current.Hidden = targetRev.Hidden
 		current.BusinessType = targetRev.BusinessType
@@ -1438,6 +1632,36 @@ func filterBlockList(blocks []models.BlockItem, capSet map[string]bool) []models
 			}
 		}
 
+		// 递归过滤一等公民 Children / Slots / Template / EmptyNode。
+		if len(current.Children) > 0 {
+			current.Children = filterBlockList(current.Children, capSet)
+		}
+		if len(current.Slots) > 0 {
+			newSlots := make(map[string][]models.BlockItem, len(current.Slots))
+			for slotKey, slotBlocks := range current.Slots {
+				newSlots[slotKey] = filterBlockList(slotBlocks, capSet)
+			}
+			current.Slots = newSlots
+		}
+		if current.Template != nil {
+			filtered := filterBlockList([]models.BlockItem{*current.Template}, capSet)
+			if len(filtered) > 0 {
+				t := filtered[0]
+				current.Template = &t
+			} else {
+				current.Template = nil
+			}
+		}
+		if current.EmptyNode != nil {
+			filtered := filterBlockList([]models.BlockItem{*current.EmptyNode}, capSet)
+			if len(filtered) > 0 {
+				e := filtered[0]
+				current.EmptyNode = &e
+			} else {
+				current.EmptyNode = nil
+			}
+		}
+
 		// 递归过滤布局容器与 Tabs 内的子积木。
 		if current.Props != nil {
 			newProps := make(map[string]interface{})
@@ -1481,8 +1705,11 @@ func actionChainSupported(action *models.BlockAction, capSet map[string]bool) bo
 	if action == nil {
 		return true
 	}
-	if capability := actionCapability(action.Type); capability != "" && !capSet[capability] {
-		return false
+	if capability := actionCapability(action.Type); capability != "" {
+		registryCap := ActionCapabilityKey(action.Type)
+		if !capSet[capability] && (registryCap == "" || !capSet[registryCap]) {
+			return false
+		}
 	}
 	for index := range action.OnSuccess {
 		if !actionChainSupported(&action.OnSuccess[index], capSet) {
@@ -1494,51 +1721,30 @@ func actionChainSupported(action *models.BlockAction, capSet map[string]bool) bo
 			return false
 		}
 	}
+	for index := range action.OnAccept {
+		if !actionChainSupported(&action.OnAccept[index], capSet) {
+			return false
+		}
+	}
+	for index := range action.OnReject {
+		if !actionChainSupported(&action.OnReject[index], capSet) {
+			return false
+		}
+	}
+	for index := range action.OnComplete {
+		if !actionChainSupported(&action.OnComplete[index], capSet) {
+			return false
+		}
+	}
 	return true
 }
 
-// actionCapability 返回动作所依赖的客户端原生能力；通用路由和状态动作无需额外协商。
+// actionCapability 返回动作所依赖的客户端原生能力；其余能力均与 sdui_registry.go 单一事实源保持对齐。
 func actionCapability(actionType string) string {
-	switch actionType {
-	case "copy_text":
-		return "clipboard"
-	case "open_channels_activity":
-		return "channels"
-	case "request_payment":
+	if actionType == "request_payment" {
 		return "request_payment"
-	case "subscribe_message":
-		return "subscribe_message"
-	case "choose_media", "upload_file", "delete_media":
-		return "media_upload"
-	case "request_location", "choose_location", "open_map":
-		return "location"
-	case "open_wechat_service", "save_qr":
-		return "wechat_customer_service"
-	case "open_internal_chat":
-		return "internal_chat"
-	case "send_message", "mark_read":
-		return "internal_chat"
-	case "poll_messages", "connect_message", "upload_chat_media":
-		return "realtime_chat"
-	case "create_order", "confirm_order", "cancel_order", "confirm_receipt":
-		return "orders"
-	case "refresh_logistics":
-		return "logistics"
-	case "apply_after_sale", "upload_evidence":
-		return "after_sale"
-	case "accept_task", "reject_task", "submit_quote", "update_service_status":
-		return "service_orders"
-	case "open_membership":
-		return "membership"
-	case "load_ad":
-		return "ads"
-	case "refresh_wallet", "request_withdraw":
-		return "wallet"
-	case "open_webview":
-		return "webview"
-	default:
-		return ""
 	}
+	return ActionCapabilityKey(actionType)
 }
 
 // filterBlockListValue 兼容 JSON 反序列化后的 []interface{} 与服务端构造的 []BlockItem。
@@ -1631,6 +1837,19 @@ func (s *SDUIService) attachViewerIdentity(envelope *models.PageResponseEnvelope
 		}
 		envelope.Viewer["membership_level"] = level
 	}
+	if authenticated && userID > 0 {
+		if summary := GetUpstreamUserSummary(appID, userID); summary != nil {
+			envelope.Viewer["upstream_linked"] = summary.UpstreamLinked
+			envelope.Viewer["phone_bound"] = summary.PhoneBound
+			envelope.Viewer["is_vip"] = summary.IsVIP
+			if summary.VIPExpireAt != "" {
+				envelope.Viewer["vip_expire_at"] = summary.VIPExpireAt
+			}
+			if len(summary.AccessNames) > 0 {
+				envelope.Viewer["access_names"] = summary.AccessNames
+			}
+		}
+	}
 }
 
 // applyShareAccess 对分享落地页执行访问策略；未通过时清空页面内容并下发结构化提示。
@@ -1639,14 +1858,16 @@ func (s *SDUIService) applyShareAccess(envelope *models.PageResponseEnvelope, ra
 		return
 	}
 	from := strings.TrimSpace(query["from"])
-	if from != "share" && from != "timeline" {
-		return
-	}
+	isShareEntry := from == "share" || from == "timeline"
 	mode := ""
 	access := (*models.ShareAccess)(nil)
 	if envelope.Page.ShareConfig != nil && envelope.Page.ShareConfig.Access != nil {
 		access = envelope.Page.ShareConfig.Access
 		mode = strings.ToLower(strings.TrimSpace(access.Mode))
+	}
+	// 防止剥离 ?from=share 绕过：若页面显式配置了非 public 的 ShareConfig.Access.Mode，即使无 from 参数也强制执行。
+	if !isShareEntry && (mode == "" || mode == "public") {
+		return
 	}
 	if mode == "" {
 		// 业务 Provider 可声明默认分享模式（如付费文章默认会员）；否则受保护页回退登录。
@@ -1693,8 +1914,9 @@ func (s *SDUIService) applyShareAccess(envelope *models.PageResponseEnvelope, ra
 		return
 	}
 
-	// 拦截时必须清空积木与衍生数据，避免仅靠客户端隐藏造成内容泄露。
+	// 拦截时必须清空积木、数据源与衍生数据，避免仅靠客户端隐藏造成内容泄露。
 	envelope.Page.Blocks = []models.BlockItem{}
+	envelope.Page.DataSources = nil
 	envelope.Data = map[string]interface{}{}
 	s.rebuildEnvelopeLayoutIR(rawPage, envelope)
 

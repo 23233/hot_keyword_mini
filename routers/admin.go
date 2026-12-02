@@ -158,6 +158,8 @@ type RollbackPageReq struct {
 	PageID string `json:"page_id"`
 	// 目标历史修订版本号 (如 2)
 	TargetRevision int `json:"target_revision"`
+	// 人工显式确认标记 (必填 true)
+	Confirmed bool `json:"confirmed"`
 }
 
 // PatchPageReq 协议打补丁请求入参
@@ -264,7 +266,7 @@ func RegisterAdminRoutes(party iris.Party) {
 	})
 
 	// 2. 保存更新页面与渠道配置
-	adminParty.Post("/config", func(ctx iris.Context) {
+	adminParty.Post("/config", middleware.RequireAdminRole("super_admin", "admin"), func(ctx iris.Context) {
 		var req AdminUpdateConfigRequest
 		if err := ctx.ReadJSON(&req); err != nil {
 			ctx.StatusCode(iris.StatusBadRequest)
@@ -311,7 +313,7 @@ func RegisterAdminRoutes(party iris.Party) {
 	})
 
 	// 3. 保存更新短剧主信息及视频号核心参数
-	adminParty.Post("/drama", func(ctx iris.Context) {
+	adminParty.Post("/drama", middleware.RequireAdminRole("super_admin", "admin"), func(ctx iris.Context) {
 		var req AdminUpdateDramaRequest
 		if err := ctx.ReadJSON(&req); err != nil {
 			ctx.StatusCode(iris.StatusBadRequest)
@@ -358,7 +360,7 @@ func RegisterAdminRoutes(party iris.Party) {
 	})
 
 	// 5. 多小程序管理: 新增或更新小程序配置
-	adminParty.Post("/apps", func(ctx iris.Context) {
+	adminParty.Post("/apps", middleware.RequireAdminRole("super_admin", "admin"), func(ctx iris.Context) {
 		var input struct {
 			AppID                string `json:"app_id"`
 			AppSecret            string `json:"app_secret"`
@@ -400,7 +402,10 @@ func RegisterAdminRoutes(party iris.Party) {
 
 	// 多小程序管理: 删除小程序 (受角色鉴权、显式确认与依赖数据守卫约束)
 	adminParty.Delete("/apps/{app_id:string}", middleware.RequireAdminRole("super_admin", "admin"), func(ctx iris.Context) {
-		appID := strings.TrimSpace(ctx.URLParam("app_id"))
+		appID := strings.TrimSpace(ctx.Params().Get("app_id"))
+		if appID == "" {
+			appID = strings.TrimSpace(ctx.URLParam("app_id"))
+		}
 		if appID == "" || ctx.URLParam("confirmed") != "true" {
 			ctx.StatusCode(iris.StatusBadRequest)
 			ctx.JSON(iris.Map{"code": 400, "msg": "删除小程序必须提供 app_id 且显式确认 confirmed=true"})
@@ -497,7 +502,7 @@ func RegisterAdminRoutes(party iris.Party) {
 		}
 		ctx.JSON(iris.Map{"code": 0, "data": products})
 	})
-	adminParty.Post("/products", func(ctx iris.Context) {
+	adminParty.Post("/products", middleware.RequireAdminRole("super_admin", "admin"), func(ctx iris.Context) {
 		var product models.Product
 		if err := ctx.ReadJSON(&product); err != nil || product.AppID == "" || product.SKU == "" || product.Name == "" || product.PriceFen <= 0 {
 			ctx.StatusCode(iris.StatusBadRequest)
@@ -686,6 +691,7 @@ func RegisterAdminRoutes(party iris.Party) {
 				ShareConfig:  req.ShareConfig,
 				LayoutConfig: req.LayoutConfig,
 				Blocks:       req.Blocks,
+				DataSources:  req.DataSources,
 				Keyword:      req.Keyword,
 				Source:       req.Source,
 				CampaignID:   req.CampaignID,
@@ -760,7 +766,7 @@ func RegisterAdminRoutes(party iris.Party) {
 	})
 
 	// 11. 动态页面管理: 设为线上当前激活主页
-	adminParty.Post("/page/set_current", func(ctx iris.Context) {
+	adminParty.Post("/page/set_current", middleware.RequireAdminRole("super_admin", "admin"), func(ctx iris.Context) {
 		var req SetCurrentPageReq
 		if err := ctx.ReadJSON(&req); err != nil || req.AppID == "" || req.PageID == "" {
 			ctx.StatusCode(iris.StatusBadRequest)
@@ -886,6 +892,7 @@ func RegisterAdminRoutes(party iris.Party) {
 			ShareConfig:  page.ShareConfig,
 			LayoutConfig: page.LayoutConfig,
 			Blocks:       page.Blocks,
+			DataSources:  page.DataSources,
 			Keyword:      page.Keyword,
 			Source:       page.Source,
 			CampaignID:   page.CampaignID,
@@ -907,7 +914,7 @@ func RegisterAdminRoutes(party iris.Party) {
 	})
 
 	// 12. 视觉分享: 一键为页面生成标准微信分享卡片并回写更新配置
-	adminParty.Post("/page/generate_share_card", func(ctx iris.Context) {
+	adminParty.Post("/page/generate_share_card", middleware.RequireAdminRole("super_admin", "admin", "editor"), func(ctx iris.Context) {
 		var req GenerateShareCardReq
 		if err := ctx.ReadJSON(&req); err != nil || req.AppID == "" || req.PageID == "" {
 			ctx.StatusCode(iris.StatusBadRequest)
@@ -915,8 +922,18 @@ func RegisterAdminRoutes(party iris.Party) {
 			return
 		}
 
-		host := req.Host
-		if host == "" {
+		host := strings.TrimSpace(req.Host)
+		if host != "" {
+			parsedHost, parseErr := url.Parse(host)
+			if parseErr != nil || parsedHost.Scheme != "https" || strings.TrimSpace(parsedHost.Host) == "" ||
+				(parsedHost.Path != "" && parsedHost.Path != "/") || parsedHost.RawQuery != "" || parsedHost.Fragment != "" ||
+				parsedHost.User != nil {
+				ctx.StatusCode(iris.StatusBadRequest)
+				ctx.JSON(iris.Map{"code": 400, "msg": "host 必须为合法的 HTTPS 根地址（例如 https://example.com）"})
+				return
+			}
+			host = "https://" + parsedHost.Host
+		} else {
 			host = ctx.Host()
 			if !strings.HasPrefix(host, "http://") && !strings.HasPrefix(host, "https://") {
 				scheme := "http://"
@@ -962,11 +979,16 @@ func RegisterAdminRoutes(party iris.Party) {
 	})
 
 	// 14. 版本管理: 一键原子回滚至历史版本
-	adminParty.Post("/page/rollback", func(ctx iris.Context) {
+	adminParty.Post("/page/rollback", middleware.RequireAdminRole("super_admin", "admin"), func(ctx iris.Context) {
 		var req RollbackPageReq
 		if err := ctx.ReadJSON(&req); err != nil || req.AppID == "" || req.PageID == "" || req.TargetRevision <= 0 {
 			ctx.StatusCode(iris.StatusBadRequest)
 			ctx.JSON(iris.Map{"code": 400, "msg": "请求参数不完整"})
+			return
+		}
+		if !req.Confirmed {
+			ctx.StatusCode(iris.StatusBadRequest)
+			ctx.JSON(iris.Map{"code": 400, "msg": "回滚线上版本必须传入 confirmed=true 二次确认"})
 			return
 		}
 
@@ -1002,7 +1024,7 @@ func RegisterAdminRoutes(party iris.Party) {
 	})
 
 	// 16. 自动化编排: 受控 JSON Patch 局部更新
-	adminParty.Post("/page/patch", func(ctx iris.Context) {
+	adminParty.Post("/page/patch", middleware.RequireAdminRole("super_admin", "admin", "editor"), func(ctx iris.Context) {
 		var req PatchPageReq
 		if err := ctx.ReadJSON(&req); err != nil || req.AppID == "" || req.PageID == "" || len(req.Ops) == 0 {
 			ctx.StatusCode(iris.StatusBadRequest)
@@ -1019,8 +1041,224 @@ func RegisterAdminRoutes(party iris.Party) {
 
 		ctx.JSON(iris.Map{
 			"code": 0,
-			"msg":  "补丁已成功应用并发布",
+			"msg":  "补丁已成功应用到草稿",
 			"data": patchedPage,
+		})
+	})
+
+	// 17. 受控上游连接器配置：读取脱敏后的租户上游配置
+	adminParty.Get("/upstreams", func(ctx iris.Context) {
+		appID := strings.TrimSpace(ctx.URLParam("app_id"))
+		if appID == "" {
+			ctx.StatusCode(iris.StatusBadRequest)
+			ctx.JSON(iris.Map{"code": 400, "msg": "app_id 不能为空"})
+			return
+		}
+		upstreams, err := services.ListUpstreamsMasked(appID)
+		if err != nil {
+			ctx.StatusCode(iris.StatusInternalServerError)
+			ctx.JSON(iris.Map{"code": 500, "msg": err.Error()})
+			return
+		}
+		ctx.JSON(iris.Map{"code": 0, "msg": "success", "data": upstreams})
+	})
+
+	// 18. 受控上游连接器配置：保存租户上游配置（需人工 confirmed=true）
+	adminParty.Post("/upstreams", middleware.RequireAdminRole("super_admin", "admin"), func(ctx iris.Context) {
+		var req struct {
+			AppID     string                                `json:"app_id"`
+			Upstreams map[string]services.APIUpstreamConfig `json:"upstreams"`
+			Confirmed bool                                  `json:"confirmed"`
+		}
+		if err := ctx.ReadJSON(&req); err != nil || strings.TrimSpace(req.AppID) == "" {
+			ctx.StatusCode(iris.StatusBadRequest)
+			ctx.JSON(iris.Map{"code": 400, "msg": "请求参数不完整，app_id 不能为空"})
+			return
+		}
+		if !req.Confirmed {
+			ctx.StatusCode(iris.StatusBadRequest)
+			ctx.JSON(iris.Map{"code": 400, "msg": "保存上游配置必须传入 confirmed=true 二次确认"})
+			return
+		}
+		operator := ctx.Values().GetString("admin_username")
+		if err := services.SaveUpstreams(req.AppID, req.Upstreams, operator); err != nil {
+			ctx.StatusCode(iris.StatusBadRequest)
+			ctx.JSON(iris.Map{"code": 400, "msg": err.Error()})
+			return
+		}
+		masked, _ := services.ListUpstreamsMasked(req.AppID)
+		ctx.JSON(iris.Map{"code": 0, "msg": "上游配置已保存", "data": masked})
+	})
+
+	// 19. 租户主题设计令牌配置：读取与保存
+	adminParty.Get("/theme-tokens", func(ctx iris.Context) {
+		appID := strings.TrimSpace(ctx.URLParam("app_id"))
+		if appID == "" {
+			ctx.StatusCode(iris.StatusBadRequest)
+			ctx.JSON(iris.Map{"code": 400, "msg": "app_id 不能为空"})
+			return
+		}
+		tokens, err := services.GetTenantThemeTokens(appID)
+		if err != nil {
+			ctx.StatusCode(iris.StatusInternalServerError)
+			ctx.JSON(iris.Map{"code": 500, "msg": err.Error()})
+			return
+		}
+		ctx.JSON(iris.Map{"code": 0, "msg": "success", "data": tokens})
+	})
+
+	adminParty.Post("/theme-tokens", middleware.RequireAdminRole("super_admin", "admin"), func(ctx iris.Context) {
+		var req struct {
+			AppID       string            `json:"app_id"`
+			ThemeTokens map[string]string `json:"theme_tokens"`
+			Confirmed   bool              `json:"confirmed"`
+		}
+		if err := ctx.ReadJSON(&req); err != nil || strings.TrimSpace(req.AppID) == "" {
+			ctx.StatusCode(iris.StatusBadRequest)
+			ctx.JSON(iris.Map{"code": 400, "msg": "请求参数不完整，app_id 不能为空"})
+			return
+		}
+		if !req.Confirmed {
+			ctx.StatusCode(iris.StatusBadRequest)
+			ctx.JSON(iris.Map{"code": 400, "msg": "保存主题令牌必须传入 confirmed=true 二次确认"})
+			return
+		}
+		if err := services.SaveTenantThemeTokens(req.AppID, req.ThemeTokens); err != nil {
+			ctx.StatusCode(iris.StatusBadRequest)
+			ctx.JSON(iris.Map{"code": 400, "msg": err.Error()})
+			return
+		}
+		ctx.JSON(iris.Map{"code": 0, "msg": "主题令牌已保存", "data": req.ThemeTokens})
+	})
+
+	// 20. 租户全局响应拦截器配置：读取与保存
+	adminParty.Get("/response-interceptors", func(ctx iris.Context) {
+		appID := strings.TrimSpace(ctx.URLParam("app_id"))
+		if appID == "" {
+			ctx.StatusCode(iris.StatusBadRequest)
+			ctx.JSON(iris.Map{"code": 400, "msg": "app_id 不能为空"})
+			return
+		}
+		interceptors, err := services.GetTenantResponseInterceptors(appID)
+		if err != nil {
+			ctx.StatusCode(iris.StatusInternalServerError)
+			ctx.JSON(iris.Map{"code": 500, "msg": err.Error()})
+			return
+		}
+		ctx.JSON(iris.Map{"code": 0, "msg": "success", "data": interceptors})
+	})
+
+	adminParty.Post("/response-interceptors", middleware.RequireAdminRole("super_admin", "admin"), func(ctx iris.Context) {
+		var req struct {
+			AppID                string                       `json:"app_id"`
+			ResponseInterceptors []models.ResponseInterceptor `json:"response_interceptors"`
+			Confirmed            bool                         `json:"confirmed"`
+		}
+		if err := ctx.ReadJSON(&req); err != nil || strings.TrimSpace(req.AppID) == "" {
+			ctx.StatusCode(iris.StatusBadRequest)
+			ctx.JSON(iris.Map{"code": 400, "msg": "请求参数不完整，app_id 不能为空"})
+			return
+		}
+		if !req.Confirmed {
+			ctx.StatusCode(iris.StatusBadRequest)
+			ctx.JSON(iris.Map{"code": 400, "msg": "保存响应拦截器必须传入 confirmed=true 二次确认"})
+			return
+		}
+		if err := services.SaveTenantResponseInterceptors(req.AppID, req.ResponseInterceptors); err != nil {
+			ctx.StatusCode(iris.StatusBadRequest)
+			ctx.JSON(iris.Map{"code": 400, "msg": err.Error()})
+			return
+		}
+		ctx.JSON(iris.Map{"code": 0, "msg": "响应拦截器已保存", "data": req.ResponseInterceptors})
+	})
+
+	// 21. SDUI 协议单一事实源注册表：返回全部 Block / Action / StyleUtility / Capability 元数据
+	adminParty.Get("/registry", func(ctx iris.Context) {
+		ctx.JSON(iris.Map{
+			"code": 0,
+			"msg":  "success",
+			"data": services.ExportRegistrySnapshot(),
+		})
+	})
+
+	// 22. 上游老 VIP 用户身份映射管理：查询与批量幂等导入
+	adminParty.Get("/upstream-users", func(ctx iris.Context) {
+		appID := strings.TrimSpace(ctx.URLParam("app_id"))
+		if appID == "" {
+			ctx.StatusCode(iris.StatusBadRequest)
+			ctx.JSON(iris.Map{"code": 400, "msg": "app_id 不能为空"})
+			return
+		}
+		upstream := strings.TrimSpace(ctx.URLParam("upstream"))
+		limit, _ := ctx.URLParamInt("limit")
+		list, err := services.ListUpstreamUserLinks(appID, upstream, limit)
+		if err != nil {
+			ctx.StatusCode(iris.StatusInternalServerError)
+			ctx.JSON(iris.Map{"code": 500, "msg": err.Error()})
+			return
+		}
+		ctx.JSON(iris.Map{"code": 0, "msg": "success", "data": list})
+	})
+
+	adminParty.Post("/upstream-users/import", middleware.RequireAdminRole("super_admin", "admin"), func(ctx iris.Context) {
+		var req struct {
+			AppID     string                         `json:"app_id"`
+			Upstream  string                         `json:"upstream"`
+			Users     []services.GTTLegacyUserRecord `json:"users"`
+			Confirmed bool                           `json:"confirmed"`
+		}
+		if err := ctx.ReadJSON(&req); err != nil || strings.TrimSpace(req.AppID) == "" {
+			ctx.StatusCode(iris.StatusBadRequest)
+			ctx.JSON(iris.Map{"code": 400, "msg": "请求参数不完整，app_id 不能为空"})
+			return
+		}
+		if !req.Confirmed {
+			ctx.StatusCode(iris.StatusBadRequest)
+			ctx.JSON(iris.Map{"code": 400, "msg": "导入老用户映射必须传入 confirmed=true 二次确认"})
+			return
+		}
+		report, err := services.ImportGTTLegacyUsers(req.AppID, req.Upstream, req.Users)
+		if err != nil {
+			ctx.StatusCode(iris.StatusBadRequest)
+			ctx.JSON(iris.Map{"code": 400, "msg": err.Error()})
+			return
+		}
+		ctx.JSON(iris.Map{"code": 0, "msg": "老用户映射导入完成", "data": report})
+	})
+
+	// 23. 歌推推 1:1 模板一键初始化/同步：将租户配置与全量 34 页 SDUI 协议幂等写入数据库
+	adminParty.Post("/gtt/bootstrap", middleware.RequireAdminRole("super_admin", "admin"), func(ctx iris.Context) {
+		var req struct {
+			// 小程序 AppID
+			AppID string `json:"app_id"`
+			// 歌推推上游服务基础地址（可选，留空使用预设地址）
+			GTTBaseURL string `json:"gtt_base_url"`
+			// 是否覆盖已存在的页面（默认 false，保护已手改页面）
+			Overwrite bool `json:"overwrite"`
+			// 覆盖已有页面时必须传入 confirmed=true 二次确认
+			Confirmed bool `json:"confirmed"`
+		}
+		if err := ctx.ReadJSON(&req); err != nil || strings.TrimSpace(req.AppID) == "" {
+			ctx.StatusCode(iris.StatusBadRequest)
+			ctx.JSON(iris.Map{"code": 400, "msg": "请求参数不完整，app_id 不能为空"})
+			return
+		}
+		if req.Overwrite && !req.Confirmed {
+			ctx.StatusCode(iris.StatusBadRequest)
+			ctx.JSON(iris.Map{"code": 400, "msg": "覆盖已有页面同步模板必须传入 confirmed=true 二次确认"})
+			return
+		}
+		operator := ctx.Values().GetStringDefault("admin_username", "admin")
+		report, err := services.BootstrapGTTTenant(operator, req.AppID, req.GTTBaseURL, req.Overwrite)
+		if err != nil {
+			ctx.StatusCode(iris.StatusBadRequest)
+			ctx.JSON(iris.Map{"code": 400, "msg": "歌推推模板初始化失败: " + err.Error()})
+			return
+		}
+		ctx.JSON(iris.Map{
+			"code": 0,
+			"msg":  fmt.Sprintf("歌推推模板同步完成：新建 %d 页，更新 %d 页，跳过 %d 页", report.CreatedPages, report.UpdatedPages, report.SkippedPages),
+			"data": report,
 		})
 	})
 }

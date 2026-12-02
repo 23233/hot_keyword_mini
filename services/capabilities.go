@@ -49,106 +49,36 @@ type AppCapabilityStatus struct {
 	Config models.CapabilityMatrixEntry `json:"config"`
 }
 
-// capabilityDefinitions 是公共能力注册表。业务租户只配置启用状态，不复制这份定义。
-var capabilityDefinitions = []CapabilityDefinition{
-	{Key: "video", Version: "1.0", Blocks: []string{"video", "media_hero"}, Actions: []string{"open_channels_activity"}, Native: []string{"wx.video", "wx.channels"}, ImplementationStatus: "ready"},
-	{Key: "clipboard", Version: "1.0", Blocks: []string{"redeem_code_card", "resource_card"}, Actions: []string{"copy_text"}, Native: []string{"wx.setClipboardData"}, ImplementationStatus: "ready"},
-	{Key: "payment", Version: "1.0", Blocks: []string{"product_card", "order_summary", "payment_result", "price_breakdown"}, Actions: []string{"request_payment"}, Native: []string{"wx.requestPayment", "payment.sandbox"}, ImplementationStatus: "ready"},
-	{Key: "media_upload", Version: "1.0", Blocks: []string{"media_picker", "upload_progress", "media_gallery"}, Actions: []string{"choose_media", "upload_file", "delete_media"}, Native: []string{"wx.chooseMedia", "cos.presigned_upload"}, ImplementationStatus: "ready"},
-	{Key: "location", Version: "1.0", Blocks: []string{"map_card", "address_card", "location_picker", "address_book", "address_form"}, Actions: []string{"request_location", "choose_location", "open_map"}, Native: []string{"wx.getLocation", "wx.chooseLocation", "tencent.map"}, ImplementationStatus: "ready"},
-	{Key: "wechat_customer_service", Version: "1.0", Blocks: []string{"contact_card", "service_entry", "qr_code"}, Actions: []string{"open_wechat_service", "save_qr"}, Native: []string{"wx.openCustomerServiceChat", "wx.open-type.contact"}, ImplementationStatus: "ready"},
-	{Key: "internal_chat", Version: "1.0", Blocks: []string{"chat_thread", "message_list", "message_composer", "unread_badge"}, Actions: []string{"open_internal_chat", "send_message", "mark_read"}, Native: []string{"sdui.chat", "platform_operations"}, ImplementationStatus: "ready"},
-	{Key: "realtime_chat", Version: "1.0", Blocks: []string{"chat_thread", "message_list", "message_composer", "unread_badge"}, Actions: []string{"poll_messages", "connect_message", "upload_chat_media"}, Native: []string{"polling", "platform_operations"}, ImplementationStatus: "ready"},
-	{Key: "orders", Version: "1.0", Blocks: []string{"order_card", "order_summary", "order_timeline", "sku_selector", "quantity_stepper", "cart_item_list", "cart_summary", "coupon_list", "invoice_form"}, Actions: []string{"create_order", "confirm_order", "cancel_order", "confirm_receipt", "add_to_cart", "update_cart_quantity", "remove_from_cart", "clear_cart"}, Native: []string{"platform_operations"}, ImplementationStatus: "ready"},
-	{Key: "logistics", Version: "1.0", Blocks: []string{"logistics_track"}, Actions: []string{"refresh_logistics"}, Native: []string{"platform_operations"}, ImplementationStatus: "ready"},
-	{Key: "after_sale", Version: "1.0", Blocks: []string{"after_sale_form", "evidence_list"}, Actions: []string{"apply_after_sale", "upload_evidence"}, Native: []string{"platform_operations"}, ImplementationStatus: "ready"},
-	{Key: "service_orders", Version: "1.0", Blocks: []string{"service_card", "task_card", "quote_card", "schedule_picker"}, Actions: []string{"accept_task", "reject_task", "submit_quote", "update_service_status"}, Native: []string{"platform_operations"}, ImplementationStatus: "ready"},
-	{Key: "webview", Version: "1.0", Blocks: []string{"webview_entry", "webview_state"}, Actions: []string{"open_webview"}, Native: []string{"wx.web_view"}, ImplementationStatus: "ready"},
-	{Key: "membership", Version: "1.0", Blocks: []string{"membership_card"}, Actions: []string{"open_membership"}, Native: []string{"sdui.membership", "payment.sandbox"}, ImplementationStatus: "ready"},
-	{Key: "ads", Version: "1.0", Blocks: []string{"ad_slot"}, Actions: []string{"load_ad"}, Native: []string{"wx.ad"}, ImplementationStatus: "ready"},
-	{Key: "wallet", Version: "1.0", Blocks: []string{"wallet_card", "withdraw_form"}, Actions: []string{"refresh_wallet", "request_withdraw"}, Native: []string{"virtual_ledger", "platform_operations"}, ImplementationStatus: "ready"},
-	{Key: "subscribe_message", Version: "1.0", Blocks: []string{"action_button"}, Actions: []string{"subscribe_message"}, Native: []string{"wx.requestSubscribeMessage"}, ImplementationStatus: "ready"},
-}
-
 var capabilityByKey = func() map[string]CapabilityDefinition {
-	result := make(map[string]CapabilityDefinition, len(capabilityDefinitions))
-	for _, definition := range capabilityDefinitions {
+	result := make(map[string]CapabilityDefinition, len(registryCapabilities))
+	for _, definition := range registryCapabilities {
 		result[definition.Key] = definition
 	}
 	return result
 }()
 
-var capabilityBlockKeys = map[string]string{
-	"video": "video", "media_hero": "video",
-	"order_summary": "orders", "payment_result": "payment", "price_breakdown": "payment",
-	"media_picker": "media_upload", "upload_progress": "media_upload", "media_gallery": "media_upload",
-	"map_card": "location", "address_card": "location", "location_picker": "location",
-	"service_entry": "wechat_customer_service", "qr_code": "wechat_customer_service",
-	"chat_thread": "internal_chat", "message_list": "internal_chat", "message_composer": "internal_chat", "unread_badge": "internal_chat",
-	"order_card": "orders", "order_timeline": "orders", "logistics_track": "logistics", "after_sale_form": "after_sale", "evidence_list": "after_sale",
-	"service_card": "service_orders", "task_card": "service_orders", "quote_card": "service_orders", "schedule_picker": "service_orders",
-	"webview_entry": "webview", "webview_state": "webview", "membership_card": "membership", "ad_slot": "ads", "wallet_card": "wallet", "withdraw_form": "wallet",
-	"sku_selector": "orders", "quantity_stepper": "orders", "cart_item_list": "orders", "cart_summary": "orders", "coupon_list": "orders", "invoice_form": "orders",
-	"address_book": "location", "address_form": "location",
-}
-
 // ListCapabilityDefinitions 返回公共能力注册表的副本，供后台和 MCP 使用。
 func ListCapabilityDefinitions() []CapabilityDefinition {
-	result := make([]CapabilityDefinition, len(capabilityDefinitions))
-	copy(result, capabilityDefinitions)
+	result := make([]CapabilityDefinition, len(registryCapabilities))
+	copy(result, registryCapabilities)
 	return result
 }
 
 // RequiredCapabilitiesForBlocks 从页面 Block 树和动作链提取能力依赖。
 func RequiredCapabilitiesForBlocks(blocks []models.BlockItem) []string {
 	set := map[string]bool{}
-	var scanAction func(*models.BlockAction)
-	scanAction = func(action *models.BlockAction) {
-		if action == nil {
-			return
+	_ = WalkBlocks(blocks, func(block *models.BlockItem) error {
+		if capability := BlockCapabilityKey(block.Type); capability != "" {
+			set[capability] = true
 		}
+		return nil
+	})
+	_ = WalkActions(blocks, func(action *models.BlockAction) error {
 		for _, capability := range actionCapabilities(*action) {
 			set[capability] = true
 		}
-		for index := range action.OnSuccess {
-			scanAction(&action.OnSuccess[index])
-		}
-		for index := range action.OnError {
-			scanAction(&action.OnError[index])
-		}
-	}
-	var scan func(models.BlockItem)
-	scan = func(block models.BlockItem) {
-		if capability := capabilityBlockKeys[block.Type]; capability != "" {
-			set[capability] = true
-		}
-		scanAction(block.Action)
-		for _, actions := range block.Events {
-			for index := range actions {
-				scanAction(&actions[index])
-			}
-		}
-		for _, state := range []*models.BlockItem{block.Loading, block.Empty, block.Error, block.Fallback} {
-			if state != nil {
-				scan(*state)
-			}
-		}
-		if block.Props != nil {
-			for _, key := range []string{"children", "blocks", "items"} {
-				if raw, ok := block.Props[key]; ok {
-					var nested []models.BlockItem
-					if encoded, err := json.Marshal(raw); err == nil && json.Unmarshal(encoded, &nested) == nil {
-						for _, child := range nested {
-							scan(child)
-						}
-					}
-				}
-			}
-		}
-	}
-	for _, block := range blocks {
-		scan(block)
-	}
+		return nil
+	})
 	result := make([]string, 0, len(set))
 	for capability := range set {
 		result = append(result, capability)
@@ -159,41 +89,21 @@ func RequiredCapabilitiesForBlocks(blocks []models.BlockItem) []string {
 
 func actionCapabilities(action models.BlockAction) []string {
 	result := []string{}
-	switch action.Type {
-	case "copy_text":
-		result = append(result, "clipboard")
-	case "open_channels_activity":
-		result = append(result, "video")
-	case "request_payment":
-		result = append(result, "payment")
-	case "open_webview":
-		result = append(result, "webview")
-	case "subscribe_message":
-		result = append(result, "subscribe_message")
-	case "choose_media", "upload_file", "delete_media":
-		result = append(result, "media_upload")
-	case "request_location", "choose_location", "open_map":
-		result = append(result, "location")
-	case "open_wechat_service", "save_qr":
-		result = append(result, "wechat_customer_service")
-	case "open_internal_chat", "send_message", "mark_read":
-		result = append(result, "internal_chat")
-	case "poll_messages", "connect_message", "upload_chat_media":
-		result = append(result, "realtime_chat")
-	case "create_order", "confirm_order", "cancel_order", "confirm_receipt", "add_to_cart", "update_cart_quantity", "remove_from_cart", "clear_cart":
-		result = append(result, "orders")
-	case "refresh_logistics":
-		result = append(result, "logistics")
-	case "apply_after_sale", "upload_evidence":
-		result = append(result, "after_sale")
-	case "accept_task", "reject_task", "submit_quote", "update_service_status":
-		result = append(result, "service_orders")
-	case "open_membership":
-		result = append(result, "membership")
-	case "load_ad":
-		result = append(result, "ads")
-	case "refresh_wallet", "request_withdraw":
-		result = append(result, "wallet")
+	if capability := ActionCapabilityKey(action.Type); capability != "" {
+		result = append(result, capability)
+	}
+	if action.Type == "request" {
+		endpoint := ""
+		reqURL := strings.TrimSpace(action.Url)
+		if action.Payload != nil {
+			endpoint, _ = action.Payload["endpoint"].(string)
+			if payloadURL, _ := action.Payload["url"].(string); strings.TrimSpace(payloadURL) != "" {
+				reqURL = strings.TrimSpace(payloadURL)
+			}
+		}
+		if strings.TrimSpace(endpoint) == "upstream.call" || reqURL == "/api/v1/data/query" {
+			result = append(result, "upstream")
+		}
 	}
 	return result
 }
@@ -211,9 +121,9 @@ func CapabilityMatrixForApp(app *models.MiniApp) (map[string]models.CapabilityMa
 }
 
 // ValidatePageCapabilities 校验页面依赖的能力是否已在租户矩阵中启用。
-func ValidatePageCapabilities(appID string, blocks []models.BlockItem) (CapabilityValidationReport, error) {
+func ValidatePageCapabilities(appID string, blocks []models.BlockItem, dataSources ...string) (CapabilityValidationReport, error) {
 	if strings.TrimSpace(appID) == "" || db.DB == nil {
-		return ValidatePageCapabilitiesForMatrix(blocks, nil, false), nil
+		return ValidatePageCapabilitiesForMatrix(blocks, nil, false, dataSources...), nil
 	}
 	var app models.MiniApp
 	if err := db.DB.Where("app_id = ?", appID).First(&app).Error; err != nil {
@@ -223,12 +133,26 @@ func ValidatePageCapabilities(appID string, blocks []models.BlockItem) (Capabili
 	if err != nil {
 		return CapabilityValidationReport{}, err
 	}
-	return ValidatePageCapabilitiesForMatrix(blocks, matrix, len(matrix) > 0), nil
+	return ValidatePageCapabilitiesForMatrix(blocks, matrix, len(matrix) > 0, dataSources...), nil
 }
 
 // ValidatePageCapabilitiesForMatrix 是不依赖数据库的公共发布门禁核心。
-func ValidatePageCapabilitiesForMatrix(blocks []models.BlockItem, matrix map[string]models.CapabilityMatrixEntry, strict bool) CapabilityValidationReport {
-	report := CapabilityValidationReport{IsValid: true, Required: RequiredCapabilitiesForBlocks(blocks), Errors: []string{}, Warnings: []string{}}
+func ValidatePageCapabilitiesForMatrix(blocks []models.BlockItem, matrix map[string]models.CapabilityMatrixEntry, strict bool, dataSources ...string) CapabilityValidationReport {
+	required := RequiredCapabilitiesForBlocks(blocks)
+	if hasConfiguredDataSources(dataSources...) {
+		hasUpstream := false
+		for _, capKey := range required {
+			if capKey == "upstream" {
+				hasUpstream = true
+				break
+			}
+		}
+		if !hasUpstream {
+			required = append(required, "upstream")
+			sort.Strings(required)
+		}
+	}
+	report := CapabilityValidationReport{IsValid: true, Required: required, Errors: []string{}, Warnings: []string{}}
 	if !strict {
 		report.Warnings = append(report.Warnings, "租户尚未配置能力矩阵，当前按兼容模式校验")
 		return report
@@ -252,6 +176,32 @@ func ValidatePageCapabilitiesForMatrix(blocks []models.BlockItem, matrix map[str
 		}
 	}
 	return report
+}
+
+// hasConfiguredDataSources 判断页面声明的 data_sources 是否非空。
+func hasConfiguredDataSources(dataSources ...string) bool {
+	for _, raw := range dataSources {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || trimmed == "{}" || trimmed == "[]" || trimmed == "null" {
+			continue
+		}
+		var obj map[string]interface{}
+		if err := json.Unmarshal([]byte(trimmed), &obj); err == nil {
+			if len(obj) > 0 {
+				return true
+			}
+			continue
+		}
+		var arr []interface{}
+		if err := json.Unmarshal([]byte(trimmed), &arr); err == nil {
+			if len(arr) > 0 {
+				return true
+			}
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 // ValidateCapabilityKey 确保后台/MCP 只操作公共注册表中的能力。
@@ -278,8 +228,8 @@ func ValidateCapabilityMatrix(matrix map[string]models.CapabilityMatrixEntry) er
 
 // BuildCapabilityMatrix 构造包含全部公共能力的租户矩阵 JSON。
 func BuildCapabilityMatrix(states map[string]string) (string, error) {
-	matrix := make(map[string]models.CapabilityMatrixEntry, len(capabilityDefinitions))
-	for _, definition := range capabilityDefinitions {
+	matrix := make(map[string]models.CapabilityMatrixEntry, len(registryCapabilities))
+	for _, definition := range registryCapabilities {
 		state := "disabled"
 		if configured := strings.TrimSpace(states[definition.Key]); configured != "" {
 			state = configured
@@ -297,8 +247,8 @@ func BuildCapabilityMatrix(states map[string]string) (string, error) {
 
 // BuildReadyCapabilityMatrix 为本地验收租户生成全部已实现能力的启用矩阵。
 func BuildReadyCapabilityMatrix() (string, error) {
-	states := make(map[string]string, len(capabilityDefinitions))
-	for _, definition := range capabilityDefinitions {
+	states := make(map[string]string, len(registryCapabilities))
+	for _, definition := range registryCapabilities {
 		if definition.ImplementationStatus == "ready" {
 			states[definition.Key] = "enabled"
 		}
@@ -322,8 +272,8 @@ func ListAppCapabilities(appID string) ([]AppCapabilityStatus, error) {
 	if err != nil {
 		return nil, err
 	}
-	result := make([]AppCapabilityStatus, 0, len(capabilityDefinitions))
-	for _, definition := range capabilityDefinitions {
+	result := make([]AppCapabilityStatus, 0, len(registryCapabilities))
+	for _, definition := range registryCapabilities {
 		entry, ok := matrix[definition.Key]
 		if !ok {
 			entry = models.CapabilityMatrixEntry{State: "disabled", ProtocolVersion: definition.Version, ReviewStatus: "not_submitted"}
@@ -404,6 +354,13 @@ func CapabilityKeysForEndpoint(endpoint string, payload map[string]interface{}) 
 		return []string{"wallet"}
 	case strings.HasPrefix(endpoint, "address."):
 		return []string{"location"}
+	case endpoint == "upstream.call":
+		return []string{"upstream"}
+	case endpoint == "user.bind_phone":
+		if upstream, _ := payload["upstream"].(string); strings.TrimSpace(upstream) != "" {
+			return []string{"upstream"}
+		}
+		return nil
 	case endpoint == "domain.list":
 		kind, _ := payload["kind"].(string)
 		switch kind {

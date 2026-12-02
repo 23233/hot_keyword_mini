@@ -3,6 +3,8 @@ package models
 
 import (
 	"time"
+
+	"gorm.io/gorm"
 )
 
 // MiniApp 表示多小程序应用主体配置 (支持一脑多控与多租户隔离)
@@ -20,9 +22,15 @@ type MiniApp struct {
 	// 故障或过期时的兜底页面ID (默认 home)
 	FallbackPageID string `gorm:"column:fallback_page_id;size:64;default:'home';comment:兜底页面ID" json:"fallback_page_id"`
 	// 租户能力矩阵 JSON；空值兼容旧租户，配置后启用严格发布门禁。
-	CapabilityMatrix string `gorm:"column:capability_matrix;type:text;comment:SDUI租户能力矩阵JSON" json:"capability_matrix,omitempty"`
+	CapabilityMatrix string `gorm:"column:capability_matrix;type:jsonb;default:'{}';comment:SDUI租户能力矩阵JSON" json:"capability_matrix,omitempty"`
 	// 已登记 WebView 入口 JSON；仅保存 url_key、HTTPS 地址、用途、版本和启用状态。
-	WebViewRegistry string `gorm:"column:webview_registry;type:text;comment:WebView登记入口JSON" json:"webview_registry,omitempty"`
+	WebViewRegistry string `gorm:"column:webview_registry;type:jsonb;default:'[]';comment:WebView登记入口JSON" json:"webview_registry,omitempty"`
+	// 租户外部 API 上游配置 JSON（包含上游地址与鉴权凭据，禁止对外序列化暴露）。
+	APIUpstreams string `gorm:"column:api_upstreams;type:jsonb;default:'{}';comment:外部API上游配置JSON" json:"-"`
+	// 租户级主题设计令牌 JSON（覆盖页面默认 Design Tokens）。
+	ThemeTokens string `gorm:"column:theme_tokens;type:jsonb;default:'{}';comment:租户主题令牌JSON" json:"theme_tokens,omitempty"`
+	// 全局响应拦截器配置 JSON（按错误码触发统一客户端动作）。
+	ResponseInterceptors string `gorm:"column:response_interceptors;type:jsonb;default:'[]';comment:全局响应拦截器JSON" json:"response_interceptors,omitempty"`
 	// 小程序图片访问 CDN 根地址；需加入微信 downloadFile 合法域名
 	CosCdnUrl string `gorm:"column:cos_cdn_url;size:255;comment:小程序COS CDN访问根地址" json:"cos_cdn_url"`
 	// 创建时间
@@ -48,4 +56,14 @@ type MiniApp struct {
 // TableName 自定义 MiniApp 模型的表名
 func (m *MiniApp) TableName() string {
 	return "mini_apps"
+}
+
+// BeforeSave 在保存 MiniApp 前归一化所有 JSONB 字段，防止空串触发 PostgreSQL 22P02 错误。
+func (m *MiniApp) BeforeSave(_ *gorm.DB) error {
+	m.CapabilityMatrix = NormalizeJSONBObject(m.CapabilityMatrix)
+	m.WebViewRegistry = NormalizeJSONBArray(m.WebViewRegistry)
+	m.APIUpstreams = NormalizeJSONBObject(m.APIUpstreams)
+	m.ThemeTokens = NormalizeJSONBObject(m.ThemeTokens)
+	m.ResponseInterceptors = NormalizeJSONBArray(m.ResponseInterceptors)
+	return nil
 }

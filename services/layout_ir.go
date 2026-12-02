@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"hot_keyword/models"
-	"math"
 	"reflect"
 	"regexp"
 	"strconv"
@@ -70,7 +69,7 @@ func BuildPageLayoutIRWithContext(page *models.DynamicPage, device DeviceParams,
 	}
 
 	ir := &PageLayoutIR{
-		ProtocolVersion: "1.1",
+		ProtocolVersion: "2.0",
 		SchemaVersion:   3,
 		Revision:        page.Revision,
 		Device:          device,
@@ -141,10 +140,9 @@ func BuildPageLayoutIRWithContext(page *models.DynamicPage, device DeviceParams,
 			borderRadius := 14
 			marginY := 8
 			glassBlur := true
-			accentColor := resolveStyleAccent(targetBlock.Style, page.AccentColor)
+			accentColor := page.AccentColor
 
-			marginY, padding, borderRadius, glassBlur = resolveStyleMetrics(targetBlock.Style, marginY, padding, borderRadius, glassBlur)
-
+			
 			// 6. 动态自适应排版高度与原生能力替身计算
 			blockHeight, nativeStub := CalculateAdaptiveBlockHeight(&targetBlock, targetBlock.Props, contentWidth)
 
@@ -170,7 +168,6 @@ func BuildPageLayoutIRWithContext(page *models.DynamicPage, device DeviceParams,
 				},
 				Visible:      visible,
 				VisibleWhen:  targetBlock.VisibleWhen,
-				Repeat:       targetBlock.Repeat,
 				MarginY:      marginY,
 				Padding:      padding,
 				BorderRadius: borderRadius,
@@ -185,8 +182,12 @@ func BuildPageLayoutIRWithContext(page *models.DynamicPage, device DeviceParams,
 				Fallback:     targetBlock.Fallback,
 			}
 
-			// 布局块递归生成子节点，确保容器内图片、文本和按钮保留同一棵同构渲染树，并按容器布局特性 (Grid/Overlap/Row/Column) 准确计算尺寸
-			if children := extractNestedBlocks(targetBlock.Props); len(children) > 0 {
+			// 布局块递归生成子节点，优先消费一等公民 Children，再兼容旧协议 Props 嵌套，确保同构渲染树准确计算尺寸
+			children := targetBlock.Children
+			if len(children) == 0 {
+				children = extractNestedBlocks(targetBlock.Props)
+			}
+			if len(children) > 0 {
 				var childHeight int
 				headerOffset := 0
 				if targetBlock.Type == "tabs" {
@@ -275,66 +276,11 @@ func resolveBlockStateVariant(block models.BlockItem, stateFixture string) model
 	return block
 }
 
-// ExpandBlockRepeat 展开积木 repeat 循环配置
-func ExpandBlockRepeat(block models.BlockItem, context map[string]interface{}) []models.BlockItem {
-	if block.Repeat == nil {
-		return []models.BlockItem{block}
-	}
-
-	var repeatList []interface{}
-	hasExplicitSource := false
-	if itemsRaw, ok := block.Repeat["items"]; ok {
-		hasExplicitSource = true
-		if itemsSlice, ok := itemsRaw.([]interface{}); ok {
-			repeatList = itemsSlice
-		}
-	} else if pathVal, ok := block.Repeat["path"].(string); ok {
-		hasExplicitSource = true
-		resolved := ResolveBindingValue(pathVal, context)
-		if slice, ok := resolved.([]interface{}); ok {
-			repeatList = slice
-		}
-	}
-
-	// 若显式指定了 repeat 数据源但列表为空，杜绝渲染含未解析表达式的幽灵积木
-	if hasExplicitSource && len(repeatList) == 0 {
-		if block.Empty != nil {
-			return []models.BlockItem{*block.Empty}
-		}
-		return []models.BlockItem{}
-	}
-
-	if len(repeatList) == 0 {
-		return []models.BlockItem{block}
-	}
-
-	results := make([]models.BlockItem, 0, len(repeatList))
-	for idx, itemData := range repeatList {
-		cloned := block
-		cloned.ID = fmt.Sprintf("%s_%d", block.ID, idx)
-		cloned.Repeat = nil
-
-		// 克隆 props 并执行 item 数据求值
-		clonedProps := make(map[string]interface{})
-		for k, v := range block.Props {
-			clonedProps[k] = v
-		}
-		clonedProps["_repeat_item"] = itemData
-		clonedProps["_repeat_index"] = idx
-
-		itemCtx := shallowCopyMap(context)
-		itemCtx["$item"] = itemData
-		itemCtx["item"] = itemData
-
-		resolvedProps := ResolveBlockPropsBindings(clonedProps, itemCtx, block.Type)
-		cloned.Props = resolvedProps
-		results = append(results, cloned)
-	}
-
-	return results
+// ExpandBlockRepeat 保留接口签名，SDUI 2.0 使用 for 原语循环，不再展开 1.1 Repeat 字段。
+func ExpandBlockRepeat(block models.BlockItem, _ map[string]interface{}) []models.BlockItem {
+	return []models.BlockItem{block}
 }
 
-// contextForBlock 为展开后的循环块恢复独立 $item 上下文，确保条件、绑定和动作与小程序一致。
 func contextForBlock(context map[string]interface{}, block models.BlockItem) map[string]interface{} {
 	result := shallowCopyMap(context)
 	if block.Props == nil {
@@ -679,16 +625,13 @@ func buildNestedLayoutNodesForParent(parent *models.BlockItem, blocks []models.B
 
 			h, stub := CalculateAdaptiveBlockHeight(&target, props, cellWidth)
 			marginY, padding, radius, glass := 4, 8, 12, true
-			if target.Style != nil {
-				marginY, padding, radius, glass = resolveStyleMetrics(target.Style, marginY, padding, radius, glass)
-			}
 
 			child := BlockLayoutNode{
 				ID: target.ID, Type: target.Type, Props: props, Visible: visible,
-				VisibleWhen: target.VisibleWhen, Repeat: target.Repeat,
+				VisibleWhen: target.VisibleWhen,
 				BoundingBox: BoundingBox{X: cellX, Y: cellY + marginY, Width: cellWidth, Height: h},
 				MarginY:     marginY, Padding: padding, BorderRadius: radius, GlassBlur: glass,
-				AccentColor: resolveStyleAccent(target.Style, accentColor), TextSummary: extractTextSummary(&target, props),
+				AccentColor: accentColor, TextSummary: extractTextSummary(&target, props),
 				Action: target.Action, Events: target.Events, NativeStub: stub,
 				Loading: target.Loading, Empty: target.Empty, Error: target.Error, Fallback: target.Fallback,
 			}
@@ -757,9 +700,6 @@ func buildNestedLayoutNodesForParent(parent *models.BlockItem, blocks []models.B
 
 			h, stub := CalculateAdaptiveBlockHeight(&target, props, childW)
 			marginY, padding, radius, glass := 0, 0, 14, false
-			if target.Style != nil {
-				marginY, padding, radius, glass = resolveStyleMetrics(target.Style, marginY, padding, radius, glass)
-			}
 
 			nested := extractNestedBlocks(props)
 
@@ -828,10 +768,10 @@ func buildNestedLayoutNodesForParent(parent *models.BlockItem, blocks []models.B
 
 			child := BlockLayoutNode{
 				ID: t.target.ID, Type: t.target.Type, Props: t.props, Visible: t.visible,
-				VisibleWhen: t.target.VisibleWhen, Repeat: t.target.Repeat,
+				VisibleWhen: t.target.VisibleWhen,
 				BoundingBox: BoundingBox{X: childX, Y: childY, Width: t.width, Height: t.height},
 				MarginY:     t.marginY, Padding: t.padding, BorderRadius: t.radius, GlassBlur: t.glass,
-				AccentColor: resolveStyleAccent(t.target.Style, accentColor), TextSummary: extractTextSummary(&t.target, t.props),
+				AccentColor: accentColor, TextSummary: extractTextSummary(&t.target, t.props),
 				Action: t.target.Action, Events: t.target.Events, NativeStub: t.stub,
 				Loading: t.target.Loading, Empty: t.target.Empty, Error: t.target.Error, Fallback: t.target.Fallback,
 			}
@@ -900,16 +840,13 @@ func buildNestedLayoutNodesForParent(parent *models.BlockItem, blocks []models.B
 
 			h, stub := CalculateAdaptiveBlockHeight(&target, props, itemW)
 			marginY, padding, radius, glass := 4, 8, 12, false
-			if target.Style != nil {
-				marginY, padding, radius, glass = resolveStyleMetrics(target.Style, marginY, padding, radius, glass)
-			}
 
 			child := BlockLayoutNode{
 				ID: target.ID, Type: target.Type, Props: props, Visible: visible,
-				VisibleWhen: target.VisibleWhen, Repeat: target.Repeat,
+				VisibleWhen: target.VisibleWhen,
 				BoundingBox: BoundingBox{X: currentX, Y: y + marginY, Width: itemW, Height: h},
 				MarginY:     marginY, Padding: padding, BorderRadius: radius, GlassBlur: glass,
-				AccentColor: resolveStyleAccent(target.Style, accentColor), TextSummary: extractTextSummary(&target, props),
+				AccentColor: accentColor, TextSummary: extractTextSummary(&target, props),
 				Action: target.Action, Events: target.Events, NativeStub: stub,
 				Loading: target.Loading, Empty: target.Empty, Error: target.Error, Fallback: target.Fallback,
 			}
@@ -961,15 +898,12 @@ func buildNestedLayoutNodes(blocks []models.BlockItem, context map[string]interf
 			visible := target.VisibleWhen == nil || EvaluateCondition(target.VisibleWhen, nodeCtx)
 			height, nativeStub := CalculateAdaptiveBlockHeight(&target, props, width)
 			marginY, padding, radius, glass := 8, 14, 14, true
-			if target.Style != nil {
-				marginY, padding, radius, glass = resolveStyleMetrics(target.Style, marginY, padding, radius, glass)
-			}
 			child := BlockLayoutNode{
 				ID: target.ID, Type: target.Type, Props: props, Visible: visible,
-				VisibleWhen: target.VisibleWhen, Repeat: target.Repeat,
+				VisibleWhen: target.VisibleWhen,
 				BoundingBox: BoundingBox{X: x, Y: currentY + marginY, Width: width, Height: height},
 				MarginY:     marginY, Padding: padding, BorderRadius: radius, GlassBlur: glass,
-				AccentColor: resolveStyleAccent(target.Style, accentColor), TextSummary: extractTextSummary(&target, props),
+				AccentColor: accentColor, TextSummary: extractTextSummary(&target, props),
 				Action: target.Action, Events: target.Events, NativeStub: nativeStub,
 				Loading: target.Loading, Empty: target.Empty, Error: target.Error, Fallback: target.Fallback,
 			}
@@ -996,7 +930,7 @@ func buildNestedLayoutNodes(blocks []models.BlockItem, context map[string]interf
 	return result, currentY - y
 }
 
-// EvaluateCondition 受控条件求值引擎 (支持 and, or, not, eq, neq, in, exists, gt, gte, lt, lte)
+// EvaluateCondition 受控条件求值引擎 (支持 and, or, not, eq, neq, in, exists, gt, gte, lt, lte, contains, starts_with, ends_with, empty, length_gt, length_lte)
 func EvaluateCondition(cond interface{}, context map[string]interface{}) bool {
 	if cond == nil {
 		return true
@@ -1090,6 +1024,34 @@ func EvaluateCondition(cond interface{}, context map[string]interface{}) bool {
 				}
 			}
 		}
+		if right, exists := m["contains"]; exists {
+			return evalConditionContains(left, ResolveBindingValue(right, context))
+		}
+		if right, exists := m["starts_with"]; exists {
+			rightVal := ResolveBindingValue(right, context)
+			return left != nil && rightVal != nil && strings.HasPrefix(fmt.Sprint(left), fmt.Sprint(rightVal))
+		}
+		if right, exists := m["ends_with"]; exists {
+			rightVal := ResolveBindingValue(right, context)
+			return left != nil && rightVal != nil && strings.HasSuffix(fmt.Sprint(left), fmt.Sprint(rightVal))
+		}
+		if expected, exists := m["empty"]; exists {
+			emptyVal := isConditionEmpty(left)
+			if expectedBool, isBool := expected.(bool); isBool {
+				return emptyVal == expectedBool
+			}
+			return emptyVal
+		}
+		if right, exists := m["length_gt"]; exists {
+			leftLen, leftOK := conditionValueLength(left)
+			rightNum, rightOK := toFloatStrict(ResolveBindingValue(right, context))
+			return leftOK && rightOK && float64(leftLen) > rightNum
+		}
+		if right, exists := m["length_lte"]; exists {
+			leftLen, leftOK := conditionValueLength(left)
+			rightNum, rightOK := toFloatStrict(ResolveBindingValue(right, context))
+			return leftOK && rightOK && float64(leftLen) <= rightNum
+		}
 	}
 
 	// 等值比较: eq
@@ -1169,451 +1131,164 @@ func EvaluateCondition(cond interface{}, context map[string]interface{}) bool {
 		}
 	}
 
+	// 字符串/集合包含、前后缀、空值与长度比较: contains, starts_with, ends_with, empty, length_gt, length_lte
+	if containsRaw, ok := m["contains"]; ok {
+		if slice, ok := containsRaw.([]interface{}); ok && len(slice) >= 2 {
+			return evalConditionContains(ResolveBindingValue(slice[0], context), ResolveBindingValue(slice[1], context))
+		}
+	}
+	if swRaw, ok := m["starts_with"]; ok {
+		if slice, ok := swRaw.([]interface{}); ok && len(slice) >= 2 {
+			l := ResolveBindingValue(slice[0], context)
+			r := ResolveBindingValue(slice[1], context)
+			return l != nil && r != nil && strings.HasPrefix(fmt.Sprint(l), fmt.Sprint(r))
+		}
+	}
+	if ewRaw, ok := m["ends_with"]; ok {
+		if slice, ok := ewRaw.([]interface{}); ok && len(slice) >= 2 {
+			l := ResolveBindingValue(slice[0], context)
+			r := ResolveBindingValue(slice[1], context)
+			return l != nil && r != nil && strings.HasSuffix(fmt.Sprint(l), fmt.Sprint(r))
+		}
+	}
+	if emptyRaw, ok := m["empty"]; ok {
+		return isConditionEmpty(ResolveBindingValue(emptyRaw, context))
+	}
+	if lgtRaw, ok := m["length_gt"]; ok {
+		if slice, ok := lgtRaw.([]interface{}); ok && len(slice) >= 2 {
+			l, leftOK := conditionValueLength(ResolveBindingValue(slice[0], context))
+			r, rightOK := toFloatStrict(ResolveBindingValue(slice[1], context))
+			return leftOK && rightOK && float64(l) > r
+		}
+	}
+	if llteRaw, ok := m["length_lte"]; ok {
+		if slice, ok := llteRaw.([]interface{}); ok && len(slice) >= 2 {
+			l, leftOK := conditionValueLength(ResolveBindingValue(slice[0], context))
+			r, rightOK := toFloatStrict(ResolveBindingValue(slice[1], context))
+			return leftOK && rightOK && float64(l) <= r
+		}
+	}
+
 	return true
 }
 
-// CalculateAdaptiveBlockHeight 根据组件类型、文本长短、图片宽高比与网格列数自适应计算像素高度
-func CalculateAdaptiveBlockHeight(block *models.BlockItem, props map[string]interface{}, contentWidth int) (int, string) {
-	nativeStub := ""
-	if props == nil {
-		props = make(map[string]interface{})
+// evalConditionContains 受控包含判定：数组按宽松等值匹配元素，字符串按子串包含匹配。
+func evalConditionContains(left, right interface{}) bool {
+	if left == nil || right == nil {
+		return false
 	}
-
-	switch block.Type {
-	// 1. 通用图片积木
-	case "image":
-		// 支持通过 props.aspect_ratio 或 width/height 自适应
-		if ar, ok := props["aspect_ratio"].(string); ok {
-			switch ar {
-			case "16:9":
-				return int(float64(contentWidth) * 9.0 / 16.0), ""
-			case "4:3":
-				return int(float64(contentWidth) * 3.0 / 4.0), ""
-			case "1:1":
-				return contentWidth, ""
-			case "3:2":
-				return int(float64(contentWidth) * 2.0 / 3.0), ""
+	rv := reflect.ValueOf(left)
+	if rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array {
+		for i := 0; i < rv.Len(); i++ {
+			if compareLooseEqual(rv.Index(i).Interface(), right) {
+				return true
 			}
 		}
-		if hVal := toFloat64(props["height"]); hVal > 0 {
-			if wVal := toFloat64(props["width"]); wVal > 0 {
-				ratio := hVal / wVal
-				return int(float64(contentWidth) * ratio), ""
-			}
-			return int(hVal), ""
-		}
-		// 默认图片 16:9 优雅比例
-		return int(float64(contentWidth) * 9.0 / 16.0), ""
+		return false
+	}
+	return strings.Contains(fmt.Sprint(left), fmt.Sprint(right))
+}
 
-	// 2. 通用文本积木
-	case "text", "rich_text":
-		text, _ := props["text"].(string)
-		if text == "" {
-			text, _ = props["content"].(string)
-		}
-		charCount := utf8.RuneCountInString(text)
-		fontSize := 15
-		if fs := toFloat64(props["font_size"]); fs > 0 {
-			fontSize = int(fs)
-		}
-		charsPerLine := contentWidth / (fontSize + 1)
-		if charsPerLine <= 0 {
-			charsPerLine = 20
-		}
-		lines := int(math.Ceil(float64(charCount) / float64(charsPerLine)))
-		if lines <= 0 {
-			lines = 1
-		}
-		if maxLines := int(toFloat64(props["max_lines"])); maxLines > 0 && lines > maxLines {
-			lines = maxLines
-		}
-		lineHeight := int(float64(fontSize) * 1.5)
-		return 24 + lines*lineHeight, ""
-
-	// 3. 媒体大焦点卡片
-	case "media_hero":
-		nativeStub = "channels_video_native_player_stub"
-		// 16:9 视频/海报区域 + 底部标题与全网评分条
-		mediaHeight := int(float64(contentWidth) * 9.0 / 16.0)
-		return mediaHeight + 64, nativeStub
-
-	// 4. 通用视频
-	case "video":
-		nativeStub = "native_video_player_stub"
-		return int(float64(contentWidth) * 9.0 / 16.0), nativeStub
-
-	// 5. 苹果大胶囊操作按钮
-	case "action_button":
-		return 52, ""
-
-	// 6. 跑马灯公告
-	case "notice":
-		return 40, ""
-
-	// 7. 网盘多渠道资源卡片
-	case "resource_card":
-		h := 116
-		if rawCh, ok := props["channels"].([]interface{}); ok && len(rawCh) > 1 {
-			h += 26
-		} else if rawCh, ok := props["pan_list"].([]interface{}); ok && len(rawCh) > 1 {
-			h += 26
-		}
-		return h, ""
-
-	// 8. 游戏礼包卡片
-	case "game_card":
-		return 132, ""
-
-	// 9. 输入查询表单
-	case "form":
-		fieldCount := 1
-		if fields, ok := props["fields"].([]interface{}); ok && len(fields) > 0 {
-			fieldCount = len(fields)
-		}
-		return 50 + fieldCount*56 + 54, ""
-
-	// 10. 网格布局与列表
-	case "item_grid", "grid":
-		cols := 2
-		if c := int(toFloat64(props["columns"])); c > 0 {
-			cols = c
-		}
-		itemCount := 4
-		if items, ok := props["items"].([]interface{}); ok && len(items) > 0 {
-			itemCount = len(items)
-		}
-		rows := int(math.Ceil(float64(itemCount) / float64(cols)))
-		if rows <= 0 {
-			rows = 1
-		}
-		cardH := 140
-		return rows*cardH + (rows-1)*10 + 20, ""
-
-	// 11. 选集列表
-	case "episode_list":
-		epCount := 10
-		if episodes, ok := props["episodes"].([]interface{}); ok && len(episodes) > 0 {
-			epCount = len(episodes)
-		}
-		rows := int(math.Ceil(float64(epCount) / 5.0))
-		if rows <= 0 {
-			rows = 1
-		}
-		return 40 + rows*44, ""
-
-	// 12. 时间线
-	case "timeline":
-		count := 3
-		if items, ok := props["items"].([]interface{}); ok && len(items) > 0 {
-			count = len(items)
-		}
-		return 40 + count*56, ""
-
-	// 13. 间距器
-	case "spacer":
-		h := 20
-		if sh := int(toFloat64(props["height"])); sh > 0 {
-			h = sh
-		}
-		return h, ""
-
-	// 14. 空状态
-	case "empty":
-		return 160, ""
-
-	// 15. 骨架屏
-	case "skeleton":
-		rows := 3
-		if r := int(toFloat64(props["rows"])); r > 0 {
-			rows = r
-		}
-		return 20 + rows*36, ""
-
-	// 16. 轮播走马灯
-	case "carousel":
-		return 180, ""
-
-	// 17. 选项卡
-	case "tabs":
-		return 220, ""
-
-	// 18. 容器/堆叠
-	case "container", "stack":
-		return 160, ""
-
-	// 19. 通用自由编排卡片积木
-	case "custom", "custom_block":
-		h := 80
-		if img, ok := props["image_url"].(string); ok && img != "" {
-			h += 130
-		} else if cover, ok := props["cover_url"].(string); ok && cover != "" {
-			h += 130
-		}
-		if text, ok := props["content"].(string); ok && text != "" {
-			h += 30
-		}
-		if btn, ok := props["btn_text"].(string); ok && btn != "" {
-			h += 40
-		}
-		return h, ""
-
-	// 20. 战力/积分/成绩面板积木
-	case "score_panel":
-		h := 130
-		if items, ok := props["items"].([]interface{}); ok && len(items) > 0 {
-			rows := int(math.Ceil(float64(len(items)) / 2.0))
-			h += rows * 36
-		}
-		return h, ""
-
-	// 21. 优惠卡券与兑换码积木
-	case "coupon_card":
-		return 96, ""
-	case "redeem_code_card":
-		return 108, ""
-
-	// 22. 实时倒计时积木
-	case "countdown":
-		return 106, ""
-
-	// 23. 服务节点监控积木
-	case "server_status":
-		h := 84
-		if notice, ok := props["notice"].(string); ok && notice != "" {
-			h += 20
-		}
-		return h, ""
-
-	// 24. 苹果风商品卡片积木
-	case "product_card":
-		return 118, ""
-
-	// 25. 应用与资源下载卡片积木
-	case "download_card":
-		h := 68
-		if desc, ok := props["desc"].(string); ok && desc != "" {
-			h += 26
-		} else if desc, ok := props["description"].(string); ok && desc != "" {
-			h += 26
-		}
-		return h, ""
-
-	// 26. 结果表格积木
-	case "result_table":
-		rowCount := 2
-		if rows, ok := props["rows"].([]interface{}); ok && len(rows) > 0 {
-			rowCount = len(rows)
-		}
-		return 40 + rowCount*34, ""
-
-	// 27. 联系人与客服卡片
-	case "contact_card", "service_entry":
-		return 112, "wechat_contact_button_stub"
-
-	// 28. 地图与地理位置卡片
-	case "map_card", "location_picker":
-		return 224, "tencent_map_view_stub"
-
-	// 29. 游戏头图与活动日程卡片
-	case "game_header":
-		return 180, ""
-	case "event_card":
-		return 116, ""
-
-	// 30. 投票与问卷
-	case "poll":
-		optCount := 2
-		if opts, ok := props["options"].([]interface{}); ok && len(opts) > 0 {
-			optCount = len(opts)
-		}
-		return 44 + optCount*42, ""
-
-	// 31. 信息流列表
-	case "feed_list":
-		itemCount := 3
-		if items, ok := props["items"].([]interface{}); ok && len(items) > 0 {
-			itemCount = len(items)
-		}
-		return itemCount * 88, ""
-
-	// 32. 资讯栏目导航与文章流，按同一组 props 估算客户端实际内容高度。
-	case "category_nav", "collection_nav":
-		return 42, ""
-	case "article_feed", "content_feed":
-		itemCount := sliceLength(props["items_path"])
-		if itemCount == 0 {
-			itemCount = sliceLength(props["items"])
-		}
-		limit := int(toFloat64(props["limit"]))
-		if limit <= 0 || limit > itemCount {
-			limit = itemCount
-		}
-		if limit == 0 {
-			limit = 1
-		}
-		layout, _ := props["layout"].(string)
-		if layout == "featured" || layout == "feature" {
-			// 图片焦点 16:9，加上栏目、标题、摘要和阅读入口。
-			return int(float64(contentWidth)*9.0/16.0) + 150, ""
-		}
-		return limit * 86, ""
-
-	case "membership_plan_list", "offer_list":
-		count := sliceLength(props["items_path"])
-		if count == 0 {
-			count = sliceLength(props["items"])
-		}
-		if count == 0 {
-			count = 1
-		}
-		return count * 92, ""
-	case "article_detail", "content_detail":
-		return 520, ""
-	case "comment_thread", "discussion_thread":
-		return 300, ""
-	case "bottom_nav":
-		return 64, "fixed_bottom_navigation_stub"
-	case "floating_action":
-		return 52, "fixed_floating_action_stub"
-	case "media_picker":
-		return 150, "wechat_media_picker_stub"
-	case "upload_progress":
-		return 76, ""
-	case "media_gallery":
-		count := sliceLength(props["items"])
-		if count == 0 {
-			count = 1
-		}
-		return 42 + int(math.Ceil(float64(count)/3.0))*94, ""
-	case "webview_entry", "webview_state":
-		return 72, ""
-	case "chat_thread":
-		count := sliceLength(props["messages"])
-		if count == 0 {
-			count = sliceLength(props["items"])
-		}
-		if count == 0 {
-			count = 1
-		}
-		return 150 + count*52, "sdui_chat_thread_stub"
-	case "message_list":
-		count := sliceLength(props["messages"])
-		if count == 0 {
-			count = sliceLength(props["items"])
-		}
-		if count == 0 {
-			count = 1
-		}
-		return 48 + count*52, ""
-	case "message_composer":
-		return 58, ""
-	case "unread_badge":
-		return 28, ""
-	case "order_card", "order_summary":
-		return 150, ""
-	case "order_timeline":
-		count := sliceLength(props["nodes"])
-		if count == 0 {
-			count = sliceLength(props["timeline"])
-		}
-		if count == 0 {
-			count = 1
-		}
-		return 56 + count*54, ""
-	case "logistics_track":
-		count := sliceLength(props["tracks"])
-		if count == 0 {
-			count = sliceLength(props["items"])
-		}
-		if count == 0 {
-			count = 1
-		}
-		return 90 + count*52, ""
-	case "after_sale_form":
-		return 240, ""
-	case "evidence_list":
-		count := sliceLength(props["evidence"])
-		if count == 0 {
-			count = sliceLength(props["items"])
-		}
-		return 80 + count*44, ""
-	case "service_card", "task_card", "quote_card":
-		return 150, ""
-	case "schedule_picker":
-		return 180, ""
-	case "membership_card":
-		return 160, ""
-	case "ad_slot":
-		return 108, "wx_ad_slot_stub"
-	case "wallet_card":
-		return 150, ""
-	case "withdraw_form":
-		return 190, ""
-	case "dialog", "action_sheet", "bottom_sheet":
-		// 弹层展开时覆盖在文档流之上，未展开时只占触发按钮高度。
-		return 52, "sdui_overlay_stub"
-	case "sku_selector":
-		count := sliceLength(props["skus"])
-		if count == 0 {
-			count = sliceLength(props["options"])
-		}
-		if count == 0 {
-			count = 1
-		}
-		rows := int(math.Ceil(float64(count) / 2.0))
-		return 70 + rows*46 + 60, ""
-	case "quantity_stepper":
-		return 64, ""
-	case "cart_item_list":
-		count := sliceLength(props["items"])
-		if count == 0 {
-			count = sliceLength(props["cart_items"])
-		}
-		if count == 0 {
-			count = 1
-		}
-		return 50 + count*88, ""
-	case "cart_summary":
-		return 120, ""
-	case "address_book":
-		count := sliceLength(props["items"])
-		if count == 0 {
-			count = 1
-		}
-		return 56 + count*86 + 48, ""
-	case "address_form":
-		return 50 + 4*56 + 54, ""
-	case "coupon_list":
-		count := sliceLength(props["items"])
-		if count == 0 {
-			count = 1
-		}
-		return 50 + count*84, ""
-	case "invoice_form":
-		return 50 + 3*56 + 54, ""
-	case "filter_bar":
-		return 48, ""
-	case "filter_sheet":
-		return 52, "sdui_overlay_stub"
-	case "rating":
-		return 60, ""
-	case "review_summary":
-		count := sliceLength(props["items"])
-		if count == 0 {
-			count = 1
-		}
-		return 90 + count*64, ""
-	case "profile_card":
-		return 140, ""
-	case "user_header":
-		return 150, ""
-
+// isConditionEmpty 判断条件值是否为空（nil / 空串 / 空切片 / 空数组 / 空 Map）。
+func isConditionEmpty(value interface{}) bool {
+	if value == nil {
+		return true
+	}
+	if s, ok := value.(string); ok {
+		return s == ""
+	}
+	rv := reflect.ValueOf(value)
+	switch rv.Kind() {
+	case reflect.Slice, reflect.Array, reflect.Map:
+		return rv.Len() == 0
 	default:
-		return 90, ""
+		return false
 	}
 }
 
-// sliceLength 返回绑定数据中的切片或数组长度。
+// conditionValueLength 安全获取数组、字符串（按 Unicode 码点）或 Map 的长度。
+func conditionValueLength(value interface{}) (int, bool) {
+	if value == nil {
+		return 0, true
+	}
+	if s, ok := value.(string); ok {
+		return utf8.RuneCountInString(s), true
+	}
+	rv := reflect.ValueOf(value)
+	switch rv.Kind() {
+	case reflect.Slice, reflect.Array, reflect.Map:
+		return rv.Len(), true
+	default:
+		return 0, false
+	}
+}
+
+// CalculateAdaptiveBlockHeight 根据组件类型、文本长短、图片宽高比与网格列数自适应计算像素高度
+// CalculateAdaptiveBlockHeight 根据纯 SDUI 2.0 18 个原语类型与内容属性估算逻辑像素高度。
+func CalculateAdaptiveBlockHeight(block *models.BlockItem, props map[string]interface{}, contentWidth int) (int, string) {
+	if block == nil {
+		return 64, ""
+	}
+	if props == nil {
+		props = map[string]interface{}{}
+	}
+	switch block.Type {
+	case "view":
+		return 88, ""
+	case "scroll":
+		return 200, ""
+	case "swiper":
+		return 220, ""
+	case "for":
+		return 120, ""
+	case "text":
+		content, _ := props["text"].(string)
+		if content == "" {
+			content, _ = props["content"].(string)
+		}
+		if content == "" {
+			return 28, ""
+		}
+		charsPerLine := contentWidth / 15
+		if charsPerLine < 10 {
+			charsPerLine = 10
+		}
+		lineCount := (len([]rune(content)) + charsPerLine - 1) / charsPerLine
+		if lineCount < 1 {
+			lineCount = 1
+		}
+		return lineCount*24 + 8, ""
+	case "image":
+		return 200, ""
+	case "icon":
+		return 32, ""
+	case "webview":
+		return 320, "wechat_webview_stub"
+	case "button":
+		return 48, ""
+	case "input":
+		return 48, ""
+	case "textarea":
+		return 112, ""
+	case "picker":
+		return 48, ""
+	case "switch":
+		return 40, ""
+	case "slider":
+		return 44, ""
+	case "modal":
+		return 260, ""
+	case "video":
+		return 220, "wechat_video_stub"
+	case "canvas_stage":
+		return 220, "wechat_canvas_stub"
+	case "chart":
+		return 240, "wechat_canvas_chart_stub"
+	default:
+		return 64, ""
+	}
+}
+
 func sliceLength(value interface{}) int {
 	if value == nil {
 		return 0
@@ -1663,100 +1338,18 @@ func parsePixelValue(str string, fallback int) int {
 	return fallback
 }
 
-// resolveStyleMetrics 将协议工具令牌映射为 IR 使用的统一逻辑像素，保持预览与小程序端同构。
-func resolveStyleMetrics(style *models.BlockStyle, marginY, padding, radius int, glass bool) (int, int, int, bool) {
-	if style == nil {
-		return marginY, padding, radius, glass
-	}
-	if style.GlassBlur != nil {
-		glass = *style.GlassBlur
-	}
-	for _, token := range style.Utilities {
-		switch token {
-		case "layout/flat":
-			glass = false
-		case "layout/card":
-			glass = false
-		case "space/y-0":
-			marginY = 0
-		case "space/y-2":
-			marginY = 4
-		case "space/y-4":
-			marginY = 8
-		case "space/y-6":
-			marginY = 12
-		case "space/y-8":
-			marginY = 16
-		case "space/y-10":
-			marginY = 20
-		case "space/y-12":
-			marginY = 24
-		case "padding/none", "padding/0":
-			padding = 0
-		case "padding/2":
-			padding = 4
-		case "padding/4", "padding/x-4", "padding/y-4":
-			padding = 8
-		case "padding/5", "padding/x-5":
-			padding = 10
-		case "padding/6", "padding/y-6":
-			padding = 12
-		case "padding/8":
-			padding = 16
-		case "padding/x-6":
-			padding = 12
-		case "radius/none":
-			radius = 0
-		case "radius/sm":
-			radius = 4
-		case "radius/md":
-			radius = 8
-		case "radius/lg":
-			radius = 12
-		case "radius/xl":
-			radius = 14
-		case "radius/full":
-			radius = 499
-		}
-	}
-	return marginY, padding, radius, glass
-}
-
-// resolveStyleAccent 使用与前端工具类相同的强调色值。
-func resolveStyleAccent(style *models.BlockStyle, fallback string) string {
-	if style == nil {
-		return fallback
-	}
-	colors := map[string]string{"accent/blue": "#1769e0", "accent/ink": "#17191d", "accent/amber": "#c06a00", "accent/green": "#30d158"}
-	for _, token := range style.Utilities {
-		if color, ok := colors[token]; ok {
-			fallback = color
-		}
-	}
-	return fallback
-}
-
-// resolveStyleGap 读取容器的 gap 属性或对应工具令牌。
+// resolveStyleGap 读取容器的 gap 属性。
 func resolveStyleGap(parent *models.BlockItem, fallback int) int {
-	if parent == nil || parent.Style == nil {
-		return fallback
-	}
-	for _, token := range parent.Style.Utilities {
-		switch token {
-		case "gap/2":
-			return 4
-		case "gap/4":
-			return 8
-		case "gap/6":
-			return 12
-		case "gap/8":
-			return 16
+	if parent != nil && parent.Props != nil {
+		if raw, ok := parent.Props["gap"]; ok {
+			if n := int(toFloat64(raw)); n > 0 {
+				return n
+			}
 		}
 	}
 	return fallback
 }
 
-// 辅助工具: 通用安全转换为 float64
 func toFloat64(val interface{}) float64 {
 	if val == nil {
 		return 0

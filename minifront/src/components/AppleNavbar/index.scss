@@ -8,54 +8,118 @@
   backdrop-filter: blur(20px);
   -webkit-backdrop-filter: blur(20px);
   border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  box-sizing: border-box;
 
   .apple-navbar-content {
     display: flex;
     align-items: center;
-    padding-left: 32rpx;
-    padding-right: 180rpx;
+    padding-left: 28rpx;
+    padding-right: 196rpx;
     box-sizing: border-box;
 
-    /* 左侧返回/回首页按钮，保持 56rpx 触控区并让标题紧跟其后 */
-    .nav-back {
-      width: 56rpx;
-      height: 56rpx;
-      margin-right: 8rpx;
+    /* 仿微信原生左侧胶囊：与右侧微信胶囊等高且严格垂直居中对齐 */
+    .nav-capsule {
       display: flex;
       align-items: center;
       justify-content: center;
+      border-radius: 999rpx;
+      border: 1px solid rgba(255, 255, 255, 0.22);
+      background: rgba(255, 255, 255, 0.14);
+      margin-right: 18rpx;
       flex-shrink: 0;
+      box-sizing: border-box;
       color: #ffffff;
-      border-radius: 50%;
+      overflow: hidden;
+
+      &.is-single {
+        padding: 0 18rpx;
+      }
+
+      &.is-dual {
+        padding: 0 8rpx;
+      }
     }
 
-    .nav-back-hover {
+    .nav-capsule-btn {
+      height: 100%;
+      min-width: 56rpx;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      box-sizing: border-box;
+    }
+
+    .nav-capsule-btn-hover {
       opacity: 0.55;
     }
 
-    .nav-back-chevron {
-      width: 18rpx;
-      height: 18rpx;
-      border-left: 4rpx solid currentColor;
-      border-bottom: 4rpx solid currentColor;
-      transform: rotate(45deg);
-      margin-left: 6rpx;
+    .nav-capsule-divider {
+      width: 1px;
+      height: 28rpx;
+      background: rgba(255, 255, 255, 0.24);
+      flex-shrink: 0;
     }
 
-    .nav-back-home {
-      font-size: calc(24rpx * var(--sdui-font-scale, 1));
-      font-weight: 600;
-      color: currentColor;
+    /* 精致左返回箭头 icon */
+    .nav-icon-back {
+      width: 16rpx;
+      height: 16rpx;
+      border-left: 3.5rpx solid currentColor;
+      border-bottom: 3.5rpx solid currentColor;
+      transform: rotate(45deg);
+      margin-left: 6rpx;
+      box-sizing: border-box;
+    }
+
+    /* 纯 CSS 几何 Home 小房子 icon（零外部图片依赖，自动跟随主题色） */
+    .nav-icon-home {
+      width: 28rpx;
+      height: 26rpx;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      position: relative;
+      box-sizing: border-box;
+    }
+
+    .nav-icon-home-roof {
+      width: 18rpx;
+      height: 18rpx;
+      border-top: 3.5rpx solid currentColor;
+      border-left: 3.5rpx solid currentColor;
+      transform: rotate(45deg);
+      margin-bottom: -10rpx;
+      box-sizing: border-box;
+    }
+
+    .nav-icon-home-body {
+      width: 20rpx;
+      height: 14rpx;
+      border: 3rpx solid currentColor;
+      border-top: 0;
+      border-radius: 0 0 3rpx 3rpx;
+      display: flex;
+      align-items: flex-end;
+      justify-content: center;
+      box-sizing: border-box;
+    }
+
+    .nav-icon-home-door {
+      width: 6rpx;
+      height: 7rpx;
+      background: currentColor;
+      border-radius: 2rpx 2rpx 0 0;
     }
 
     .nav-title-group {
       display: flex;
       flex-direction: column;
+      justify-content: center;
       flex: 1;
       min-width: 0;
       overflow: hidden;
 
-      /* 带副标题时压缩主标题，避免大字号下撑出胶囊行 */
       &.has-subtitle .nav-title {
         font-size: calc(28rpx * var(--sdui-font-scale, 1));
       }
@@ -63,6 +127,7 @@
       .nav-title {
         font-size: calc(32rpx * var(--sdui-font-scale, 1));
         font-weight: 700;
+        line-height: 1.2;
         color: #ffffff;
         letter-spacing: 0;
         max-width: 100%;
@@ -73,6 +138,7 @@
 
       .nav-subtitle {
         font-size: 18rpx;
+        line-height: 1.2;
         color: rgba(235, 235, 245, 0.6);
         margin-top: 2rpx;
         max-width: 100%;
@@ -87,9 +153,26 @@
 .apple-navbar-container.theme-light_clean {
   background: rgba(249, 249, 249, 0.96);
   border-bottom-color: #e6e6e6;
-  .apple-navbar-content .nav-back { color: #1a1a1a; }
-  .apple-navbar-content .nav-title-group .nav-title { color: #1a1a1a !important; }
-  .apple-navbar-content .nav-title-group .nav-subtitle { color: #727680 !important; }
+
+  .apple-navbar-content {
+    .nav-capsule {
+      color: #1a1a1a;
+      background: rgba(255, 255, 255, 0.78);
+      border-color: rgba(0, 0, 0, 0.1);
+    }
+
+    .nav-capsule-divider {
+      background: rgba(0, 0, 0, 0.14);
+    }
+
+    .nav-title-group .nav-title {
+      color: #1a1a1a !important;
+    }
+
+    .nav-title-group .nav-subtitle {
+      color: #727680 !important;
+    }
+  }
 }
 
 .apple-navbar-placeholder {

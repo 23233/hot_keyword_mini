@@ -1,7 +1,11 @@
 // Package models platform_operation.go
 package models
 
-import "time"
+import (
+	"time"
+
+	"gorm.io/gorm"
+)
 
 // PlatformOperation 保存通用 SDUI 能力动作的幂等结果和状态。
 // 领域能力共用该模型，业务差异由 Kind、EntityID 和 Payload 表达。
@@ -22,10 +26,10 @@ type PlatformOperation struct {
 	IdempotencyKey string `gorm:"column:idempotency_key;size:128;not null;uniqueIndex:idx_platform_operation_idem" json:"idempotency_key"`
 	// 当前状态。
 	Status string `gorm:"column:status;size:32;not null;index" json:"status"`
-	// 请求载荷快照。
-	Payload string `gorm:"column:payload;type:text" json:"payload,omitempty"`
-	// 对外返回结果快照。
-	Result string `gorm:"column:result;type:text" json:"result,omitempty"`
+	// 请求载荷快照（PostgreSQL 原生 JSONB）。
+	Payload string `gorm:"column:payload;type:jsonb;default:'{}'" json:"payload,omitempty"`
+	// 对外返回结果快照（PostgreSQL 原生 JSONB）。
+	Result string `gorm:"column:result;type:jsonb;default:'{}'" json:"result,omitempty"`
 	// 创建时间。
 	CreatedAt time.Time `json:"created_at"`
 	// 更新时间。
@@ -34,6 +38,13 @@ type PlatformOperation struct {
 
 // TableName 返回通用能力动作表名。
 func (PlatformOperation) TableName() string { return "platform_operations" }
+
+// BeforeSave 在保存 PlatformOperation 前归一化 Payload 与 Result 为合法 JSONB 对象。
+func (p *PlatformOperation) BeforeSave(_ *gorm.DB) error {
+	p.Payload = NormalizeJSONBObject(p.Payload)
+	p.Result = NormalizeJSONBObject(p.Result)
+	return nil
+}
 
 // WalletAccount 保存本地虚拟账本余额，生产提现仍需接入真实资金服务。
 type WalletAccount struct {

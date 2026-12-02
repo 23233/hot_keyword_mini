@@ -26,12 +26,12 @@ func RegisterSDUIRoutes(party iris.Party) {
 // GetDynamicPageHandler 服务端驱动页面协议下发控制器 (统一响应信封、ETag 缓存、草稿隔离与登录鉴权隔离)
 func GetDynamicPageHandler(ctx iris.Context) {
 	clientVersion := strings.TrimSpace(ctx.GetHeader("X-SDUI-Version"))
-	if clientVersion != "" && clientVersion != "1.1" {
+	if !services.IsSupportedSDUIVersion(clientVersion) {
 		ctx.StatusCode(http.StatusUpgradeRequired)
 		_ = ctx.JSON(iris.Map{
 			"code":             http.StatusUpgradeRequired,
-			"msg":              "客户端 SDUI 协议版本不兼容，请升级至 1.1",
-			"protocol_version": "1.1",
+			"msg":              "客户端 SDUI 协议版本不兼容，请升级至 2.0",
+			"protocol_version": "2.0",
 		})
 		return
 	}
@@ -72,8 +72,10 @@ func GetDynamicPageHandler(ctx iris.Context) {
 	}
 
 	clientCaps := strings.TrimSpace(ctx.GetHeader("X-Client-Capabilities"))
+	includeIRParam := strings.ToLower(strings.TrimSpace(queryParams["include_ir"]))
+	includeIR := includeIRParam == "1" || includeIRParam == "true"
 	srv := services.NewSDUIService()
-	envelope, err := srv.GetPublishedDynamicPageEnvelopeWithCapabilitiesAndViewer(appID, pageID, queryParams, isAuthenticated, clientCaps, viewerUserID)
+	envelope, err := srv.GetPublishedDynamicPageEnvelopeWithOptions(appID, pageID, queryParams, isAuthenticated, clientCaps, viewerUserID, includeIR)
 	if err != nil {
 		logger.JM.Warnf("获取动态页面协议失败: %v", err)
 		ctx.Header("Cache-Control", "no-store")
@@ -87,7 +89,7 @@ func GetDynamicPageHandler(ctx iris.Context) {
 
 	// 个性化或受保页面必须先声明缓存策略，401/304 也不能被公共缓存复用。
 	privateCache := isAuthenticated || envelope.Page.RequireAuth ||
-		envelope.Page.BusinessType == "ai_breakthrough" || envelope.Page.BusinessType == "ai_article" ||
+		services.IsPersonalizedBusinessType(envelope.Page.BusinessType) ||
 		envelope.Page.PageID == "maintenance"
 	ctx.Header("ETag", envelope.Cache.ETag)
 	if privateCache {

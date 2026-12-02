@@ -15,7 +15,7 @@
   }
 
   &.theme-light_clean {
-    background: #f9f9f9;
+    background: #f5f5f7;
     color: #1d1d1f;
 
     .sdui-loading-skeleton {
@@ -40,7 +40,7 @@
     }
   }
 
-  &.theme-light_clean .apple-navbar-container { background: rgba(249,249,249,.96); border-bottom-color: #e6e6e6; }
+  &.theme-light_clean .apple-navbar-container { background: rgba(245,245,247,.96); border-bottom-color: #e6e6e6; }
 
   .page-scroll-body {
     box-sizing: border-box;
@@ -49,6 +49,19 @@
   // 弹层打开时禁止底层内容滚动（scrollY 已关闭，样式作为 H5 兜底）
   .page-scroll-body.is-overlay-locked {
     overflow: hidden;
+  }
+
+  // 固定悬浮层（解除 z-index 锁死，由子节点通过 tw 自主控制 z-index 与 pointer-events）
+  .sdui-fixed-layer {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    pointer-events: none;
+
+    .sdui-p {
+      pointer-events: auto;
+    }
   }
 
   // 骨架屏 / 加载中

@@ -10,7 +10,7 @@ import (
 
 // RegisterMCPTokenRoutes 注册管理后台 MCP Token 管理接口。
 func RegisterMCPTokenRoutes(adminParty iris.Party) {
-	adminParty.Get("/mcp-tokens", func(ctx iris.Context) {
+	adminParty.Get("/mcp-tokens", middleware.RequireAdminRole("super_admin", "admin"), func(ctx iris.Context) {
 		list, err := services.ListMCPAccessTokens()
 		if err != nil {
 			ctx.JSON(iris.Map{"code": 500, "msg": err.Error()})

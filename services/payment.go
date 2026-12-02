@@ -25,6 +25,7 @@ import (
 	"github.com/wechatpay-apiv3/wechatpay-go/services/payments"
 	"github.com/wechatpay-apiv3/wechatpay-go/services/payments/jsapi"
 	"github.com/wechatpay-apiv3/wechatpay-go/utils"
+	"golang.org/x/sync/singleflight"
 )
 
 // JSAPIPaymentParams 小程序 wx.requestPayment 所需参数。
@@ -45,6 +46,8 @@ var paymentClientCache = struct {
 	items map[string]paymentClientEntry
 }{items: make(map[string]paymentClientEntry)}
 
+var paymentClientFlight singleflight.Group
+
 type paymentClientEntry struct {
 	client *core.Client
 	mchID  string
@@ -59,6 +62,9 @@ func (s *PaymentService) CreateSandboxOrder(appID string, userID int64, openID, 
 }
 
 func (s *PaymentService) CreateSandboxOrderWithCoupon(appID string, userID int64, openID, productSKU, idempotencyKey, couponID string) (*models.PaymentOrder, error) {
+	if config.Cfg != nil && config.Cfg.IsProduction() {
+		return nil, domainError("FORBIDDEN", "生产环境禁止使用支付沙箱")
+	}
 	if db.DB == nil || appID == "" || userID <= 0 || openID == "" || strings.TrimSpace(productSKU) == "" {
 		return nil, errors.New("支付沙箱订单参数不完整")
 	}
@@ -94,6 +100,9 @@ func (s *PaymentService) CreateSandboxOrderWithCoupon(appID string, userID int64
 
 // ApplySandboxTransition 本地回调与正式回调共用事务和权益逻辑。
 func (s *PaymentService) ApplySandboxTransition(appID string, userID int64, outTradeNo, transition string) (*models.PaymentOrder, error) {
+	if config.Cfg != nil && config.Cfg.IsProduction() {
+		return nil, domainError("FORBIDDEN", "生产环境禁止使用支付沙箱")
+	}
 	if db.DB == nil || appID == "" || userID <= 0 || strings.TrimSpace(outTradeNo) == "" {
 		return nil, errors.New("支付沙箱参数不完整")
 	}
@@ -237,6 +246,9 @@ func nextSandboxPaymentStatus(current, transition string) (string, bool, error) 
 
 // ApplySandboxNotify 模拟微信支付回调，保持订单更新与正式回调相同的幂等语义。
 func (s *PaymentService) ApplySandboxNotify(appID, outTradeNo string, success bool) (*models.PaymentOrder, error) {
+	if config.Cfg != nil && config.Cfg.IsProduction() {
+		return nil, domainError("FORBIDDEN", "生产环境禁止使用支付沙箱")
+	}
 	var order models.PaymentOrder
 	if db.DB == nil || appID == "" || outTradeNo == "" {
 		return nil, errors.New("支付沙箱回调参数不完整")
@@ -250,7 +262,7 @@ func (s *PaymentService) ApplySandboxNotify(appID, outTradeNo string, success bo
 	return s.ApplySandboxTransition(appID, order.UserID, outTradeNo, "fail")
 }
 
-// clientForApp 按小程序 AppID 构造并缓存独立微信支付客户端。
+// clientForApp 按小程序 AppID 构造并缓存独立微信支付客户端（锁外按 appID singleflight 初始化，避免持全局锁阻塞全站支付）。
 func (s *PaymentService) clientForApp(ctx context.Context, app *models.MiniApp) (*core.Client, error) {
 	if app == nil || app.AppID == "" {
 		return nil, errors.New("小程序配置不能为空")
@@ -259,20 +271,52 @@ func (s *PaymentService) clientForApp(ctx context.Context, app *models.MiniApp) 
 		return nil, errors.New("当前小程序未完整配置微信支付商户参数")
 	}
 	paymentClientCache.Lock()
-	defer paymentClientCache.Unlock()
 	if entry := paymentClientCache.items[app.AppID]; entry.client != nil {
+		paymentClientCache.Unlock()
 		return entry.client, nil
 	}
-	privateKey, err := utils.LoadPrivateKey(app.PaymentPrivateKey)
-	if err != nil {
-		return nil, fmt.Errorf("加载微信支付商户私钥失败: %w", err)
+	paymentClientCache.Unlock()
+
+	ch := paymentClientFlight.DoChan(app.AppID, func() (interface{}, error) {
+		paymentClientCache.Lock()
+		if entry := paymentClientCache.items[app.AppID]; entry.client != nil {
+			paymentClientCache.Unlock()
+			return entry.client, nil
+		}
+		paymentClientCache.Unlock()
+
+		privateKey, err := utils.LoadPrivateKey(app.PaymentPrivateKey)
+		if err != nil {
+			return nil, fmt.Errorf("加载微信支付商户私钥失败: %w", err)
+		}
+		initCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		client, err := core.NewClient(initCtx, option.WithWechatPayAutoAuthCipher(app.PaymentMchID, app.PaymentMchSerialNo, privateKey, app.PaymentAPIv3Key))
+		if err != nil {
+			return nil, fmt.Errorf("初始化微信支付客户端失败: %w", err)
+		}
+		paymentClientCache.Lock()
+		paymentClientCache.items[app.AppID] = paymentClientEntry{client: client, mchID: app.PaymentMchID}
+		paymentClientCache.Unlock()
+		return client, nil
+	})
+
+	if ctx != nil {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case res := <-ch:
+			if res.Err != nil {
+				return nil, res.Err
+			}
+			return res.Val.(*core.Client), nil
+		}
 	}
-	client, err := core.NewClient(ctx, option.WithWechatPayAutoAuthCipher(app.PaymentMchID, app.PaymentMchSerialNo, privateKey, app.PaymentAPIv3Key))
-	if err != nil {
-		return nil, fmt.Errorf("初始化微信支付客户端失败: %w", err)
+	res := <-ch
+	if res.Err != nil {
+		return nil, res.Err
 	}
-	paymentClientCache.items[app.AppID] = paymentClientEntry{client: client, mchID: app.PaymentMchID}
-	return client, nil
+	return res.Val.(*core.Client), nil
 }
 
 // InvalidatePaymentClient 清除指定小程序支付客户端缓存。
@@ -359,6 +403,9 @@ func (s *PaymentService) CreateSandboxCartOrder(appID string, userID int64, open
 }
 
 func (s *PaymentService) CreateSandboxCartOrderWithCoupon(appID string, userID int64, openID string, items []map[string]interface{}, idempotencyKey, couponID string) (*models.PaymentOrder, error) {
+	if config.Cfg != nil && config.Cfg.IsProduction() {
+		return nil, domainError("FORBIDDEN", "生产环境禁止使用支付沙箱")
+	}
 	if db.DB == nil || appID == "" || userID <= 0 || openID == "" {
 		return nil, errors.New("支付沙箱订单参数不完整")
 	}
