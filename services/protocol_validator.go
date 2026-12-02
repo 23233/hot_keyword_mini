@@ -266,12 +266,19 @@ func validateActionTargetsForRelease(page *models.DynamicPage, blocks []models.B
 				} else if !isAllowedReleaseRelativeURL(rawURL) {
 					problems = append(problems, fmt.Sprintf("%s 的同源 url %q 不在发布白名单内", path, rawURL))
 				} else if rawURL == "/api/v1/data/query" {
-					upstreamName, _ := payload["upstream"].(string)
-					upstreamMethod, _ := payload["method"].(string)
+					queryBody, _ := payload["body"].(map[string]interface{})
+					if queryBody == nil {
+						queryBody, _ = payload["data"].(map[string]interface{})
+					}
+					if queryBody == nil {
+						queryBody = payload
+					}
+					upstreamName, _ := queryBody["upstream"].(string)
+					upstreamMethod, _ := queryBody["method"].(string)
 					if strings.TrimSpace(upstreamMethod) == "" {
 						upstreamMethod = "GET"
 					}
-					upstreamPath, _ := payload["path"].(string)
+					upstreamPath, _ := queryBody["path"].(string)
 					if hasPathTraversal(upstreamPath) {
 						problems = append(problems, fmt.Sprintf("%s 的 /api/v1/data/query 路径包含非法穿越字符", path))
 					} else if db.DB != nil {

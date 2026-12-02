@@ -50,7 +50,6 @@ func BuildGTTTenantPreset(appID, gttBaseURL string) *GTTTenantPreset {
 			"audio":             {State: "enabled"},
 			"webview":           {State: "enabled"},
 			"clipboard":         {State: "enabled"},
-			"membership":        {State: "enabled"},
 			"subscribe_message": {State: "enabled"},
 			"bind_phone":        {State: "enabled"},
 		},

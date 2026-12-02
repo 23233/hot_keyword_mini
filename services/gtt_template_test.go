@@ -40,6 +40,17 @@ func TestGTTAllPagesValidationAndRelease(t *testing.T) {
 		}
 	}
 
+	// 校验歌推推预置能力矩阵中的每一项都在全局能力注册表中合法登记
+	knownCaps := make(map[string]bool, len(registryCapabilities))
+	for _, def := range registryCapabilities {
+		knownCaps[def.Key] = true
+	}
+	for capKey := range preset.CapabilityMatrix {
+		if !knownCaps[capKey] {
+			t.Fatalf("歌推推租户预置能力 %q 未在 registryCapabilities 中登记", capKey)
+		}
+	}
+
 	// 构建租户 WebView 白名单索引与页面集合索引
 	webViewEnabled := make(map[string]bool, len(preset.WebViewRegistry))
 	for _, entry := range preset.WebViewRegistry {

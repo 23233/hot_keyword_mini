@@ -303,3 +303,22 @@ func TestProtocolValidation_ActionChainDepthLimit(t *testing.T) {
 		t.Fatalf("超过级联链深度上限的页面应当被拒绝发布")
 	}
 }
+
+// TestProtocolValidation_DataQueryBodyExtraction 验证 /api/v1/data/query 发布门禁从 payload.body 提取 path/upstream 并拦截穿越。
+func TestProtocolValidation_DataQueryBodyExtraction(t *testing.T) {
+	badPage := &models.DynamicPage{
+		AppID: "wx65fe7dea9481f691", PageID: "test_q", Title: "路径穿越拦截测试", BusinessType: "custom",
+		Blocks: `[{"id":"b1","type":"button","props":{"label":"查"},"action":{"type":"request","payload":{"url":"/api/v1/data/query","method":"POST","body":{"upstream":"gtt_analytics","path":"/mini/../admin","method":"GET"}}}}]`,
+	}
+	if rep := ValidateDynamicPageForRelease(badPage); rep.IsValid {
+		t.Fatalf("payload.body.path 包含 .. 路径穿越时应被发布门禁拦截")
+	}
+
+	okPage := &models.DynamicPage{
+		AppID: "wx65fe7dea9481f691", PageID: "test_q2", Title: "正常查询放行测试", BusinessType: "custom",
+		Blocks: `[{"id":"b1","type":"button","props":{"label":"查"},"action":{"type":"request","payload":{"url":"/api/v1/data/query","method":"POST","body":{"upstream":"gtt_analytics","path":"/mini/music/home","method":"GET"}}}}]`,
+	}
+	if rep := ValidateDynamicPageForRelease(okPage); !rep.IsValid {
+		t.Fatalf("合法 payload.body 查询应通过发布门禁，实际错误: %+v", rep.Errors)
+	}
+}
