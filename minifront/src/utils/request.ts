@@ -59,6 +59,8 @@ export interface RequestOptions {
   header?: Record<string, string>
   // 请求超时时间(毫秒)
   timeout?: number
+  // 静默模式：为 true 时不向控制台输出 console.error（供 optional 探测数据源使用）
+  silent?: boolean
   // 内部标记：是否为 401 重试请求 (严格限制单次重试防死循环)
   _isRetry?: boolean
 }
@@ -68,7 +70,7 @@ export interface RequestOptions {
  * 支持多租户请求头自动注入、双 Token 无感预刷新、401 并发刷新合并与单次自动重发
  */
 export async function request<T>(options: RequestOptions): Promise<T> {
-  const { url, method = 'GET', data, header = {}, timeout, _isRetry = false } = options
+  const { url, method = 'GET', data, header = {}, timeout, silent = false, _isRetry = false } = options
   const baseUrl = getBaseUrl()
 
   // 判断是否为同源受信任地址 (相对路径或与当前 baseUrl 严格同源，拒绝 userinfo @ 伪造)
@@ -214,7 +216,9 @@ export async function request<T>(options: RequestOptions): Promise<T> {
     // 5. 非 2xx 异常（保留后端 error_code 与原始响应）
     throw createRequestError(res.data?.msg || `网络响应异常: ${res.statusCode}`, res.data, res.statusCode)
   } catch (err: any) {
-    console.error(`Request Error [${method} ${url}]:`, err)
+    if (!silent) {
+      console.error(`Request Error [${method} ${url}]:`, err)
+    }
     throw err
   }
 }

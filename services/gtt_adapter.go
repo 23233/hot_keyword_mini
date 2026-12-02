@@ -617,8 +617,8 @@ func adaptGTTPlaylistTopIncrement(root map[string]interface{}) {
 	if playlists == nil {
 		return
 	}
-	unofficialCount := 0
-	officialCount := 0
+	unofficialList := make([]interface{}, 0, len(playlists))
+	officialList := make([]interface{}, 0)
 	for _, item := range playlists {
 		obj, ok := item.(map[string]interface{})
 		if !ok || obj == nil {
@@ -628,17 +628,18 @@ func adaptGTTPlaylistTopIncrement(root map[string]interface{}) {
 		if creator != "" {
 			setIfAbsent(obj, "createUserName", creator)
 		}
+		if cover := gttString(obj, "cover_img_url", "play_list_avatar", "cover_url", "coverImgUrl"); cover != "" {
+			setIfAbsent(obj, "cover_img_url", cover)
+		}
+		if name := gttString(obj, "name", "play_list_name", "playlist_name"); name != "" {
+			setIfAbsent(obj, "name", name)
+		}
 		if _, exists := obj["rank_type"]; !exists {
 			if isOfficialPlaylist(creator) {
 				obj["rank_type"] = "official"
 			} else {
 				obj["rank_type"] = "unofficial"
 			}
-		}
-		if gttString(obj, "rank_type") == "official" {
-			officialCount++
-		} else {
-			unofficialCount++
 		}
 		setIfAbsent(obj, "tagsText", joinStringSlice(obj["tags"]))
 		if _, exists := obj["metricFormatted"]; !exists {
@@ -648,13 +649,22 @@ func adaptGTTPlaylistTopIncrement(root map[string]interface{}) {
 				obj["metricFormatted"] = "0"
 			}
 		}
+		if gttString(obj, "rank_type") == "official" {
+			officialList = append(officialList, obj)
+		} else {
+			unofficialList = append(unofficialList, obj)
+		}
 	}
 	setIfAbsent(d, "playlists", playlists)
 	setIfAbsent(root, "playlists", playlists)
-	setIfAbsent(d, "unofficial_count", unofficialCount)
-	setIfAbsent(root, "unofficial_count", unofficialCount)
-	setIfAbsent(d, "official_count", officialCount)
-	setIfAbsent(root, "official_count", officialCount)
+	d["unofficial_playlists"] = unofficialList
+	root["unofficial_playlists"] = unofficialList
+	d["official_playlists"] = officialList
+	root["official_playlists"] = officialList
+	d["unofficial_count"] = len(unofficialList)
+	root["unofficial_count"] = len(unofficialList)
+	d["official_count"] = len(officialList)
+	root["official_count"] = len(officialList)
 }
 
 // adaptGTTCustomPlaylistRanksData 适配 /mini_analysis/u/custom_playlist_ranks/data：
@@ -1199,6 +1209,9 @@ func adaptGTTAnalyzeSong(root map[string]interface{}) {
 		formatted := formatGTTMetric(total)
 		setIfAbsent(d, "play_count_formatted", formatted)
 		setIfAbsent(root, "play_count_formatted", formatted)
+		exactStr := strconv.FormatFloat(math.Round(total*10)/10, 'f', -1, 64)
+		d["total_exact"] = exactStr
+		root["total_exact"] = exactStr
 	}
 
 	// 补齐 6 大数据来源明细（榜单/搜索/算法/主动/歌单/其他）。
@@ -1431,6 +1444,22 @@ func adaptGTTPlaylistDetailAnalyze(root map[string]interface{}) {
 		tracks = gttFirstSlice(snapshot, "tracks", "track_items", "songs")
 	}
 	if tracks != nil {
+		for idx, rawTrack := range tracks {
+			if tr, ok := rawTrack.(map[string]interface{}); ok && tr != nil {
+				setIfAbsent(tr, "rank", idx+1)
+				if sid := tr["id"]; sid != nil {
+					setIfAbsent(tr, "song_id", sid)
+				}
+				if sname := gttString(tr, "song_name", "name"); sname != "" {
+					setIfAbsent(tr, "song_name", sname)
+				}
+				if art := joinStringSlice(tr["creates"]); art != "" {
+					setIfAbsent(tr, "artists", art)
+				} else if art := joinStringSlice(tr["artist_names"]); art != "" {
+					setIfAbsent(tr, "artists", art)
+				}
+			}
+		}
 		setIfAbsent(d, "tracks", tracks)
 		setIfAbsent(root, "tracks", tracks)
 	}
@@ -1456,29 +1485,51 @@ func adaptGTTPlaylistDetailAnalyze(root map[string]interface{}) {
 	syncFieldPair(d, "playlist_name", "name")
 	syncFieldPair(d, "tracks", "songs")
 
-	// 补齐封面、简介、监听状态与较前一日 4 项增量（播放/订阅/分享/评论）。
-	cover := gttString(d, "cover_img_url", "coverImgUrl", "cover_url", "pic_url")
-	if cover == "" && realInfo != nil {
-		cover = gttString(realInfo, "cover_img_url", "coverImgUrl", "cover_url", "pic_url")
-	}
-	if cover == "" && snapshot != nil {
-		cover = gttString(snapshot, "cover_img_url", "coverImgUrl", "cover_url", "pic_url")
-	}
-	if cover != "" {
-		setIfAbsent(d, "cover_img_url", cover)
-		setIfAbsent(root, "cover_img_url", cover)
+	// 补齐封面、创建者头像、标签、简介、数据日期、监听状态、核心柱状图与较前一日 4 项带符号增量。
+	pickInfoStr := func(keys ...string) string {
+		if s := gttString(d, keys...); s != "" {
+			return s
+		}
+		if snapshot != nil {
+			if s := gttString(snapshot, keys...); s != "" {
+				return s
+			}
+		}
+		if realInfo != nil {
+			if s := gttString(realInfo, keys...); s != "" {
+				return s
+			}
+		}
+		return ""
 	}
 
-	desc := gttString(d, "description", "desc")
-	if desc == "" && realInfo != nil {
-		desc = gttString(realInfo, "description", "desc")
+	if cover := pickInfoStr("cover_img_url", "play_list_avatar", "coverImgUrl", "cover_url", "pic_url"); cover != "" {
+		d["cover_img_url"] = cover
+		root["cover_img_url"] = cover
 	}
-	if desc == "" && snapshot != nil {
-		desc = gttString(snapshot, "description", "desc")
+	if creatorAva := pickInfoStr("creator_avatar", "create_user_avatar"); creatorAva != "" {
+		d["creator_avatar"] = creatorAva
+		root["creator_avatar"] = creatorAva
 	}
-	if desc != "" {
-		setIfAbsent(d, "description", desc)
-		setIfAbsent(root, "description", desc)
+	if desc := pickInfoStr("description", "play_list_desc", "desc"); desc != "" {
+		d["description"] = desc
+		root["description"] = desc
+	}
+	if dataDate := pickInfoStr("data_date", "dt"); dataDate != "" {
+		d["data_date"] = dataDate
+		root["data_date"] = dataDate
+	}
+
+	tagsText := joinStringSlice(d["tags"])
+	if tagsText == "" && snapshot != nil {
+		tagsText = joinStringSlice(snapshot["tags"])
+	}
+	if tagsText == "" && realInfo != nil {
+		tagsText = joinStringSlice(realInfo["tags"])
+	}
+	if tagsText != "" {
+		d["tags_text"] = tagsText
+		root["tags_text"] = tagsText
 	}
 
 	isMonitored, _ := d["is_monitored"].(bool)
@@ -1487,33 +1538,87 @@ func adaptGTTPlaylistDetailAnalyze(root map[string]interface{}) {
 			isMonitored = m
 		}
 	}
+	if !isMonitored && snapshot != nil {
+		isMonitored = true
+	}
 	monitorText := "未监听"
 	if isMonitored {
 		monitorText = "已监听"
 	}
-	setIfAbsent(d, "is_monitored", isMonitored)
-	setIfAbsent(root, "is_monitored", isMonitored)
-	setIfAbsent(d, "monitor_status_text", monitorText)
-	setIfAbsent(root, "monitor_status_text", monitorText)
+	d["is_monitored"] = isMonitored
+	root["is_monitored"] = isMonitored
+	d["monitor_status_text"] = monitorText
+	root["monitor_status_text"] = monitorText
 
+	// 核心数据柱状图（播放/订阅/分享/评论）
+	pickInfoFloat := func(keys ...string) float64 {
+		if v, ok := gttFirstFloat(d, keys...); ok {
+			return v
+		}
+		if snapshot != nil {
+			if v, ok := gttFirstFloat(snapshot, keys...); ok {
+				return v
+			}
+		}
+		if realInfo != nil {
+			if v, ok := gttFirstFloat(realInfo, keys...); ok {
+				return v
+			}
+		}
+		return 0
+	}
+	pcVal := pickInfoFloat("play_count", "playCount")
+	scVal := pickInfoFloat("subscribed_count", "subscribedCount")
+	shVal := pickInfoFloat("share_count", "shareCount")
+	cmVal := pickInfoFloat("comment_count", "commentCount")
+	setIfAbsent(d, "share_count", shVal)
+	setIfAbsent(root, "share_count", shVal)
+	d["core_x_axis"] = []string{"播放", "订阅", "分享", "评论"}
+	root["core_x_axis"] = []string{"播放", "订阅", "分享", "评论"}
+	coreSeries := []map[string]interface{}{
+		{"name": "核心数据", "data": []float64{pcVal, scVal, shVal, cmVal}},
+	}
+	d["core_series"] = coreSeries
+	root["core_series"] = coreSeries
+
+	formatSignedInt := func(v float64) string {
+		iv := int64(math.Round(v))
+		if iv >= 0 {
+			return fmt.Sprintf("+%d", iv)
+		}
+		return strconv.FormatInt(iv, 10)
+	}
+
+	hasIncr := false
 	if incr != nil {
+		hasIncr = true
 		if v, ok := gttFirstFloat(incr, "play_count", "play_count_increment", "increment", "daily_increment"); ok {
 			setIfAbsent(d, "play_incr", v)
 			setIfAbsent(root, "play_incr", v)
+			d["play_incr_signed"] = formatSignedInt(v)
+			root["play_incr_signed"] = formatSignedInt(v)
 		}
 		if v, ok := gttFirstFloat(incr, "subscribed_count", "subscribed_incr", "sub_incr"); ok {
 			setIfAbsent(d, "subscribed_incr", v)
 			setIfAbsent(root, "subscribed_incr", v)
+			d["subscribed_incr_signed"] = formatSignedInt(v)
+			root["subscribed_incr_signed"] = formatSignedInt(v)
 		}
 		if v, ok := gttFirstFloat(incr, "share_count", "share_incr"); ok {
 			setIfAbsent(d, "share_incr", v)
 			setIfAbsent(root, "share_incr", v)
+			d["share_incr_signed"] = formatSignedInt(v)
+			root["share_incr_signed"] = formatSignedInt(v)
 		}
 		if v, ok := gttFirstFloat(incr, "comment_count", "comment_incr"); ok {
 			setIfAbsent(d, "comment_incr", v)
 			setIfAbsent(root, "comment_incr", v)
+			d["comment_incr_signed"] = formatSignedInt(v)
+			root["comment_incr_signed"] = formatSignedInt(v)
 		}
 	}
+	d["has_incr"] = hasIncr
+	root["has_incr"] = hasIncr
 }
 
 // adaptGTTPlaylistAnalyzeAdvancedSlice 将顶层数组 []PlayListSnapshot 包装为含 snapshots / dates / series / items 的规整对象。

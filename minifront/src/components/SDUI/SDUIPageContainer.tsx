@@ -279,74 +279,91 @@ export default function SDUIPageContainer({
       $storage: storageSnapshotRef.current
     }
 
-    await Promise.all(
-      sources.map(async (ds) => {
-        if (UNSAFE_DATA_KEYS.has(ds.key)) return
-        batchSetBlocks(ds.target_blocks, 'loading')
-        try {
-          if (ds.require_auth) {
-            const authed = await ensureSession()
-            if (!authed) {
-              batchSetBlocks(ds.target_blocks, 'error')
-              return
-            }
-          }
-          const resolvedQuery = ds.query ? resolveObjectBindings(ds.query, bindCtx) : undefined
-          const resolvedBody = ds.body ? resolveObjectBindings(ds.body, bindCtx) : undefined
-          const res = await request<any>({
-            url: '/api/v1/data/query',
-            method: 'POST',
-            data: {
-              upstream: ds.upstream,
-              path: ds.path,
-              method: (ds.method || 'GET').toUpperCase(),
-              ...(resolvedQuery ? { query: resolvedQuery } : {}),
-              ...(resolvedBody ? { body: resolvedBody } : {})
-            }
-          })
-          if (unmountedRef.current || dataFetchEpochRef.current !== epoch) return
-          const extracted = ds.response_path ? extractByResponsePath(res, ds.response_path) : res
-          setDataSourceValues((prev) => ({
-            ...prev,
-            [ds.key]: extracted
-          }))
-          batchSetBlocks(ds.target_blocks, 'normal')
-        } catch (err: any) {
-          if (unmountedRef.current || dataFetchEpochRef.current !== epoch) return
-          batchSetBlocks(ds.target_blocks, 'error')
-          const errCode = String(err?.errorCode || err?.raw?.error_code || '').trim()
-          const matched = errCode
-            ? interceptors.find((item) => item && item.error_code === errCode && item.action)
-            : undefined
-          if (matched) {
-            dispatchAction(matched.action, {
-              refresh: () => {
-                void fetchPageProtocolRef.current?.()
-              },
-              entity: env?.data,
-              data: mergedPageDataRef.current,
-              page: env?.page,
-              query: routerParams,
-              app: appStore.getSnapshot(),
-              env: envSnapshot,
-              $env: envSnapshot,
-              storage: storageSnapshotRef.current,
-              $storage: storageSnapshotRef.current,
-              state: pageStateRef.current,
-              updateState,
-              updateDataSource,
-              blockStates: blockStatesRef.current,
-              capabilities: env?.capabilities_required || [],
-              viewer: env?.viewer || {},
-              responseInterceptors: interceptors,
-              setBlockState,
-              error: err,
-              result: err
-            })
+    const wave1Data: Record<string, any> = {}
+    const runSingleSource = async (ds: PageDataSource, currentCtx: typeof bindCtx) => {
+      if (UNSAFE_DATA_KEYS.has(ds.key)) return
+      batchSetBlocks(ds.target_blocks, 'loading')
+      try {
+        if (ds.require_auth) {
+          const authed = await ensureSession()
+          if (!authed) {
+            batchSetBlocks(ds.target_blocks, 'error')
+            return
           }
         }
-      })
-    )
+        const resolvedQuery = ds.query ? resolveObjectBindings(ds.query, currentCtx) : undefined
+        const resolvedBody = ds.body ? resolveObjectBindings(ds.body, currentCtx) : undefined
+        const res = await request<any>({
+          url: '/api/v1/data/query',
+          method: 'POST',
+          silent: Boolean(ds.optional),
+          data: {
+            upstream: ds.upstream,
+            path: ds.path,
+            method: (ds.method || 'GET').toUpperCase(),
+            ...(resolvedQuery ? { query: resolvedQuery } : {}),
+            ...(resolvedBody ? { body: resolvedBody } : {})
+          }
+        })
+        if (unmountedRef.current || dataFetchEpochRef.current !== epoch) return
+        const extracted = ds.response_path ? extractByResponsePath(res, ds.response_path) : res
+        wave1Data[ds.key] = extracted
+        setDataSourceValues((prev) => ({
+          ...prev,
+          [ds.key]: extracted
+        }))
+        batchSetBlocks(ds.target_blocks, 'normal')
+      } catch (err: any) {
+        if (unmountedRef.current || dataFetchEpochRef.current !== epoch) return
+        batchSetBlocks(ds.target_blocks, 'error')
+        const errCode = String(err?.errorCode || err?.raw?.error_code || '').trim()
+        const matched = errCode
+          ? interceptors.find((item) => item && item.error_code === errCode && item.action)
+          : undefined
+        if (matched) {
+          dispatchAction(matched.action, {
+            refresh: () => {
+              void fetchPageProtocolRef.current?.()
+            },
+            entity: env?.data,
+            data: mergedPageDataRef.current,
+            page: env?.page,
+            query: routerParams,
+            app: appStore.getSnapshot(),
+            env: envSnapshot,
+            $env: envSnapshot,
+            storage: storageSnapshotRef.current,
+            $storage: storageSnapshotRef.current,
+            state: pageStateRef.current,
+            updateState,
+            updateDataSource,
+            blockStates: blockStatesRef.current,
+            capabilities: env?.capabilities_required || [],
+            viewer: env?.viewer || {},
+            responseInterceptors: interceptors,
+            setBlockState,
+            error: err,
+            result: err
+          })
+        }
+      }
+    }
+
+    const baseSources = sources.filter((ds) => !ds.when)
+    const gatedSources = sources.filter((ds) => Boolean(ds.when))
+
+    await Promise.all(baseSources.map((ds) => runSingleSource(ds, bindCtx)))
+
+    if (gatedSources.length > 0 && !unmountedRef.current && dataFetchEpochRef.current === epoch) {
+      const wave2Ctx = {
+        ...bindCtx,
+        data: { ...bindCtx.data, ...wave1Data }
+      }
+      const allowedGated = gatedSources.filter((ds) => evaluateCondition(ds.when, wave2Ctx))
+      if (allowedGated.length > 0) {
+        await Promise.all(allowedGated.map((ds) => runSingleSource(ds, wave2Ctx)))
+      }
+    }
   }, [envSnapshot, pageId, routerParams, setBlockState, updateDataSource, updateState])
 
   // 拉取服务端动态页面协议

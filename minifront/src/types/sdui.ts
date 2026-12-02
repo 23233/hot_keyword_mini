@@ -247,6 +247,8 @@ export interface PageDataSource {
   target_blocks?: string[]
   // 是否允许失败降级而不阻断页面
   optional?: boolean
+  // 前置条件规则：不满足时跳过请求（用于权限/VIP 门控接口）
+  when?: any
   // 是否要求登录态才发起请求
   require_auth?: boolean
   // 响应数据提取路径 (如 data.items)

@@ -174,6 +174,8 @@ type PageDataSource struct {
 	TargetBlocks []string `json:"target_blocks,omitempty"`
 	// 是否为可选数据源（失败时不阻断页面主渲染）
 	Optional bool `json:"optional,omitempty"`
+	// 前置条件规则：不满足时跳过请求（用于权限/VIP 门控接口，避免无权限用户触发 403）
+	When *ConditionRule `json:"when,omitempty"`
 	// 是否必须登录后才发起请求
 	RequireAuth bool `json:"require_auth,omitempty"`
 	// 响应数据提取路径（如 data.items）
