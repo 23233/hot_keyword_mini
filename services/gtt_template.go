@@ -501,13 +501,14 @@ func gttKPIGrid(idPrefix string, items [][2]string) models.BlockItem {
 
 // gttMenuItem 定义白底分组菜单单行项。
 type gttMenuItem struct {
-	Title     string
-	Subtitle  string
-	Icon      string
-	IconBG    string
-	IconColor string
-	Badge     string
-	Action    *models.BlockAction
+	Title       string
+	Subtitle    string
+	Icon        string
+	IconBG      string
+	IconColor   string
+	Badge       string
+	Action      *models.BlockAction
+	VisibleWhen map[string]interface{}
 }
 
 // gttMenuCard 构建白底分组菜单卡片（苹果设置列表风格）。
@@ -530,7 +531,7 @@ func gttMenuCard(idPrefix, title string, items []gttMenuItem) models.BlockItem {
 		}
 		rightChildren = append(rightChildren, S2Text(fmt.Sprintf("%s_m_arr_%d", idPrefix, idx), "›", "text-[32rpx] text-[#c7c7cc] leading-[1]").Build())
 
-		rows = append(rows, S2View(
+		rowBuilder := S2View(
 			fmt.Sprintf("%s_m_row_%d", idPrefix, idx),
 			"flex flex-row items-center justify-between py-[22rpx] px-[24rpx] "+borderTW,
 			S2View(
@@ -544,7 +545,11 @@ func gttMenuCard(idPrefix, title string, items []gttMenuItem) models.BlockItem {
 				S2View(fmt.Sprintf("%s_m_meta_%d", idPrefix, idx), "flex flex-col flex-1 overflow-hidden", metaChildren...).Build(),
 			).Build(),
 			S2View(fmt.Sprintf("%s_m_right_%d", idPrefix, idx), "flex flex-row items-center shrink-0", rightChildren...).Build(),
-		).WithActiveTW("opacity-80").WithAction(it.Action).Build())
+		).WithActiveTW("opacity-80").WithAction(it.Action)
+		if len(it.VisibleWhen) > 0 {
+			rowBuilder = rowBuilder.WithVisibleWhen(it.VisibleWhen)
+		}
+		rows = append(rows, rowBuilder.Build())
 	}
 
 	children := make([]models.BlockItem, 0, 2)
@@ -1524,23 +1529,45 @@ func buildGTTPageSpecs() []gttPageSpec {
 							}).Build(),
 					).Build(),
 				).Build(),
-				// 6A. 排行榜内容区：横向子 Tab 绿胶囊 + 紧致榜单白卡 + 老 VIP 柱状图 + 非 VIP 锁提示
+				// 6A. 排行榜内容区：动态横向子 Tab 绿胶囊（1:1 对齐原版全部真实榜单，默认选中飙升榜）+ 紧致榜单白卡 + 老 VIP 柱状图 + 非 VIP 锁提示
 				S2View(
 					"ah_sub_tabs",
-					"w-full",
-					gttChipRow("ah_sub", "active_ranking_tab", [][2]string{
-						{"飙升榜", "飙升榜"},
-						{"新歌榜", "新歌榜"},
-						{"热歌榜", "热歌榜"},
-						{"原创榜", "原创榜"},
-					}),
+					"w-full mb-[14rpx]",
+					S2Scroll(
+						"ah_sub_scroll",
+						"x",
+						"w-full",
+						S2For(
+							"ah_sub_for",
+							"{{$data.rankings.ranking_tabs}}",
+							"flex flex-row items-center",
+							S2View(
+								"ah_sub_pill",
+								"px-[24rpx] py-[10rpx] rounded-full bg-white border-[1rpx] border-[#e5e7eb] mr-[12rpx] shrink-0",
+								S2Text("ah_sub_pill_lbl", "{{$item.name}}", "text-[24rpx] font-medium text-[#4b5563] whitespace-nowrap").
+									WithCondTW(&models.ConditionRule{And: []models.ConditionRule{
+										{Path: "$state.active_ranking_tab", Exists: &boolFalse},
+										{Path: "$item.value", Eq: "飙升榜"},
+									}}, "text-white font-bold").
+									WithCondTW(&models.ConditionRule{Path: "$state.active_ranking_tab", Eq: "$item.value"}, "text-white font-bold").Build(),
+							).WithCondTW(&models.ConditionRule{And: []models.ConditionRule{
+								{Path: "$state.active_ranking_tab", Exists: &boolFalse},
+								{Path: "$item.value", Eq: "飙升榜"},
+							}}, "bg-[#07c160] border-[#07c160]").
+								WithCondTW(&models.ConditionRule{Path: "$state.active_ranking_tab", Eq: "$item.value"}, "bg-[#07c160] border-[#07c160]").
+								WithAction(&models.BlockAction{
+									Type:    "set_state",
+									Payload: map[string]interface{}{"key": "active_ranking_tab", "value": "$item.value"},
+								}).Build(),
+						).Build(),
+					).Build(),
 				).WithVisibleWhen(rankTabVisible).Build(),
 				S2View(
 					"ah_song_rank_list",
 					"w-full",
 					gttAnalysisSongList(
 						"ah_song", "预估昨日播放量",
-						"{{$data.rankings.rankings | pick_key:$state.active_ranking_tab | default:$data.rankings.rankings.飙升榜}}",
+						"{{$data.rankings.rankings | pick_key:$state.active_ranking_tab | default:$data.rankings.default_items}}",
 						"暂无榜单数据",
 						gttNavAction("search_result", map[string]interface{}{"song_id": "$item.song_id"}),
 					),
@@ -1556,7 +1583,7 @@ func buildGTTPageSpecs() []gttPageSpec {
 						S2Chart("ah_traffic_chart", "bar", "w-full").WithProps(map[string]interface{}{
 							"height": 180,
 							"x_axis": "{{$data.rankings.traffic_x_axis | default:$data.rankings.dates}}",
-							"series": "{{$data.rankings.traffic_series_by_board | pick_key:$state.active_ranking_tab | default:$data.rankings.traffic_series_by_board.飙升榜}}",
+							"series": "{{$data.rankings.traffic_series_by_board | pick_key:$state.active_ranking_tab | default:$data.rankings.default_traffic_series}}",
 						}).Build(),
 					).WithVisibleWhen(map[string]interface{}{"path": "$data.me.is_vip", "eq": true}).Build(),
 					// 非 VIP 锁提示
@@ -1695,7 +1722,13 @@ func buildGTTPageSpecs() []gttPageSpec {
 				S2View(
 					"ap_hdr",
 					"flex flex-row items-center gap-[20rpx] bg-white rounded-[24rpx] p-[24rpx] mb-[16rpx] border-[1rpx] border-[#eceef2] shadow-sm",
-					S2Image("ap_avatar", "{{$data.me.avatar_url}}", "w-[104rpx] h-[104rpx] rounded-full bg-[#eceef2] shrink-0").Build(),
+					S2Image("ap_avatar", "{{$data.me.avatar_url}}", "w-[104rpx] h-[104rpx] rounded-full bg-[#eceef2] shrink-0").
+						WithVisibleWhen(map[string]interface{}{"path": "$data.me.avatar_url", "neq": ""}).Build(),
+					S2View(
+						"ap_avatar_fallback",
+						"w-[104rpx] h-[104rpx] rounded-full bg-[#eef2ff] flex items-center justify-center shrink-0",
+						S2Icon("ap_avatar_ico", "user", "w-[52rpx] h-[52rpx] text-[#667eea]").Build(),
+					).WithVisibleWhen(map[string]interface{}{"path": "$data.me.avatar_url", "eq": ""}).Build(),
 					S2View(
 						"ap_info",
 						"flex flex-col flex-1",
@@ -1716,7 +1749,7 @@ func buildGTTPageSpecs() []gttPageSpec {
 					{Title: "我的收藏夹", Subtitle: "已收藏的歌曲与歌单数据监控", Icon: "star", IconBG: "bg-[#fff7e6]", IconColor: "text-[#ff9f0a]", Action: gttNavAction("my_favorites", nil)},
 					{Title: "每日数据战报", Subtitle: "每日播放增量与异动复盘", Icon: "chart", IconBG: "bg-[#eef4ff]", IconColor: "text-[#165dff]", Action: gttNavAction("daily_report", nil)},
 					{Title: "单曲传播追踪", Subtitle: "多平台扩散曲线与渠道归因", Icon: "chart", IconBG: "bg-[#f3efff]", IconColor: "text-[#5856d6]", Action: gttNavAction("song_trace", nil)},
-					{Title: "歌手盾监控", Subtitle: "异常波动监控与告警订阅", Icon: "shield", IconBG: "bg-[#eefbf3]", IconColor: "text-[#07c160]", Action: gttNavAction("artist_shield", nil)},
+					{Title: "歌手盾监控", Subtitle: "异常波动监控与告警订阅", Icon: "shield", IconBG: "bg-[#eefbf3]", IconColor: "text-[#07c160]", Action: gttNavAction("artist_shield", nil), VisibleWhen: map[string]interface{}{"path": "$data.me.has_artist_shield", "eq": true}},
 					{Title: "热歌推广中心", Subtitle: "多渠道达人歌单投放与效果追踪", Icon: "star", IconBG: "bg-[#fff0f3]", IconColor: "text-[#ff2d55]", Action: gttNavAction("promotion", nil)},
 					{Title: "联系专属客服 / 开通 VIP", Subtitle: "获取数据 VIP 与定制榜权限", Icon: "user", IconBG: "bg-[#fff0f3]", IconColor: "text-[#ff2d55]", Action: gttOpenVIPModalAction()},
 				}),

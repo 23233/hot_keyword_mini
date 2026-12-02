@@ -385,43 +385,98 @@ func adaptGTTRankList(root map[string]interface{}) {
 	}
 
 	// 1. 优先解析真实 gtt_bk 结构：rank_list 为 map[榜名][]item。
+	// 为避免 10 榜 × 100 首携带庞大 data.trend 对象导致响应体膨胀至 1.7MB+（触发小程序 1024KB setData 上限），
+	// 对每首歌曲构造精简投影，并移除冗余巨型原始键 rank_list。
 	rawRankList, ok := d["rank_list"].(map[string]interface{})
 	if !ok || rawRankList == nil {
 		rawRankList, _ = root["rank_list"].(map[string]interface{})
 	}
 	if rawRankList != nil {
 		rankingsMap := make(map[string]interface{}, len(rawRankList))
+		boardNames := make([]string, 0, len(rawRankList))
 		for boardName, rawItems := range rawRankList {
 			items, ok := rawItems.([]interface{})
 			if !ok {
 				continue
 			}
+			boardNames = append(boardNames, boardName)
+			compactItems := make([]interface{}, 0, len(items))
 			for idx, rawItem := range items {
 				obj, ok := rawItem.(map[string]interface{})
 				if !ok || obj == nil {
 					continue
 				}
-				setIfAbsent(obj, "rank", idx+1)
-				if artistsText := joinStringSlice(obj["artist_names"]); artistsText != "" {
-					obj["artists"] = artistsText
-					obj["formattedArtists"] = artistsText
-					setIfAbsent(obj, "artist_formats", artistsText)
+				rankNum := idx + 1
+				if r, okR := gttToInt(obj["rank"]); okR && r > 0 {
+					rankNum = r
 				}
+				artistsText := joinStringSlice(obj["artist_names"])
+				if artistsText == "" {
+					artistsText = gttString(obj, "artists", "formattedArtists", "artist_formats")
+				}
+				playText := "N/A"
 				if innerData, ok := obj["data"].(map[string]interface{}); ok && innerData != nil {
 					if total, ok := gttFirstFloat(innerData, "total", "yesterday_play_count", "play_count"); ok {
-						obj["yesterday_play_count"] = formatGTTMetric(total)
-						setIfAbsent(obj, "total_format", formatGTTMetric(total))
-					} else {
-						setIfAbsent(obj, "yesterday_play_count", "N/A")
+						playText = formatGTTMetric(total)
 					}
 				} else if total, ok := gttFirstFloat(obj, "yesterday_play_count", "yesterday_play", "total"); ok {
-					obj["yesterday_play_count"] = formatGTTMetric(total)
+					playText = formatGTTMetric(total)
+				} else if existing := gttString(obj, "yesterday_play_count", "total_format"); existing != "" {
+					playText = existing
 				}
+				compact := map[string]interface{}{
+					"rank":                 rankNum,
+					"song_id":              obj["song_id"],
+					"song_name":            obj["song_name"],
+					"artists":              artistsText,
+					"formattedArtists":     artistsText,
+					"artist_formats":       artistsText,
+					"yesterday_play_count": playText,
+					"total_format":         playText,
+				}
+				compactItems = append(compactItems, compact)
 			}
-			rankingsMap[boardName] = items
+			rankingsMap[boardName] = compactItems
 		}
-		setIfAbsent(d, "rankings", rankingsMap)
-		setIfAbsent(root, "rankings", rankingsMap)
+		// 生成有序榜单 Tab 列表（核心榜优先排前，其余按字典序排后）
+		priorityOrder := map[string]int{
+			"飙升榜": 1, "新歌榜": 2, "热歌榜": 3, "原创榜": 4,
+			"实时热度榜": 5, "赏音榜": 6, "AI歌曲榜": 7,
+			"黑胶VIP新歌榜": 8, "黑胶VIP热歌榜": 9, "黑胶VIP爱搜榜": 10, "黑胶VIP限免榜": 11,
+		}
+		sort.Slice(boardNames, func(i, j int) bool {
+			pi, oki := priorityOrder[boardNames[i]]
+			pj, okj := priorityOrder[boardNames[j]]
+			if oki && okj {
+				return pi < pj
+			}
+			if oki != okj {
+				return oki
+			}
+			return boardNames[i] < boardNames[j]
+		})
+		rankingTabs := make([]map[string]interface{}, 0, len(boardNames))
+		for _, name := range boardNames {
+			rankingTabs = append(rankingTabs, map[string]interface{}{
+				"name":  name,
+				"value": name,
+			})
+		}
+		d["rankings"] = rankingsMap
+		root["rankings"] = rankingsMap
+		d["ranking_tabs"] = rankingTabs
+		root["ranking_tabs"] = rankingTabs
+		// 提供纯 ASCII 键 default_items（默认指向飙升榜或首个榜单），避免前端路径解析器不支持中文点路径。
+		if len(boardNames) > 0 {
+			defaultBoard := boardNames[0]
+			if _, hasSoaring := rankingsMap["飙升榜"]; hasSoaring {
+				defaultBoard = "飙升榜"
+			}
+			d["default_items"] = rankingsMap[defaultBoard]
+			root["default_items"] = rankingsMap[defaultBoard]
+		}
+		delete(d, "rank_list")
+		delete(root, "rank_list")
 	} else {
 		// 兼容切片形式 rankings / list / items。
 		rankings := gttFirstSlice(d, "rankings", "list", "items")
@@ -453,6 +508,12 @@ func adaptGTTRankList(root map[string]interface{}) {
 		setIfAbsent(root, "traffic_series_by_board", byBoard)
 		setIfAbsent(root, "chart_x_axis", xAxis)
 		setIfAbsent(root, "chart_series", flatSeries)
+		if defSeries, okDef := byBoard["飙升榜"]; okDef {
+			d["default_traffic_series"] = defSeries
+			root["default_traffic_series"] = defSeries
+		}
+		delete(d, "traffic_distribution")
+		delete(root, "traffic_distribution")
 	}
 }
 
@@ -936,6 +997,18 @@ func adaptGTTUserInfo(root map[string]interface{}) {
 		}
 		d["is_vip"] = isVIP
 		setIfAbsent(root, "is_vip", isVIP)
+	}
+	// 规整 VIP 到期时间为简洁北京时间日期（如 2026-11-08），避免前端直出 ISO8601 字符串。
+	cst := time.FixedZone("CST", 8*3600)
+	for _, k := range []string{"vip_expire_time", "vip_expire"} {
+		if rawVal, exists := d[k]; exists && rawVal != nil {
+			if exp, ok := parseGTTTime(rawVal); ok {
+				dateStr := exp.In(cst).Format("2006-01-02")
+				d[k] = dateStr
+				setIfAbsent(d, "vip_expire_date", dateStr)
+				setIfAbsent(root, k, dateStr)
+			}
+		}
 	}
 }
 
