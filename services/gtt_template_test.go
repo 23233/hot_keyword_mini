@@ -501,14 +501,12 @@ func TestGTTSubscriptionTemplatesAndModals(t *testing.T) {
 		}
 	}
 
-	// 3. 验证 my_favorites 与 daily_report 收藏日报订阅闭环
+	// 3. 验证 my_favorites 与 daily_report 收藏日报订阅闭环（对齐原版 2 按钮精简布局）
 	mf := pageByID["my_favorites"]
 	for _, want := range []string{
 		gttTmplDailyReport,
 		"/mini_analysis/u/daily_report/subscribe",
-		"/mini_analysis/u/daily_report/add_auth",
 		"/mini_analysis/u/daily_report/unsubscribe",
-		`"open_setting"`,
 		"show_vip_service_modal",
 	} {
 		if !strings.Contains(mf.Blocks, want) {

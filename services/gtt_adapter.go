@@ -7,7 +7,66 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
+
+// defaultGTTRankDate 按北京时间（UTC+8）计算歌推推默认榜单日期：每日 10:00 前取前一天，否则取当天。
+func defaultGTTRankDate() string {
+	cst := time.FixedZone("CST", 8*3600)
+	now := time.Now().In(cst)
+	if now.Hour() < 10 {
+		now = now.AddDate(0, 0, -1)
+	}
+	return now.Format("2006-01-02")
+}
+
+// parseGTTTime 宽容解析上游返回的 RFC3339 / ISO8601 / 常规时间字符串或 Unix 时间戳。
+func parseGTTTime(raw interface{}) (time.Time, bool) {
+	switch v := raw.(type) {
+	case string:
+		s := strings.TrimSpace(v)
+		if s == "" {
+			return time.Time{}, false
+		}
+		layouts := []string{
+			time.RFC3339Nano,
+			time.RFC3339,
+			"2006-01-02T15:04:05",
+			"2006-01-02 15:04:05",
+			"2006-01-02",
+		}
+		for _, layout := range layouts {
+			if t, err := time.Parse(layout, s); err == nil {
+				return t, true
+			}
+		}
+		return time.Time{}, false
+	case float64, int, int64:
+		n, ok := gttToFloat64(v)
+		if !ok || n <= 0 {
+			return time.Time{}, false
+		}
+		if n > 1e12 {
+			return time.UnixMilli(int64(n)), true
+		}
+		return time.Unix(int64(n), 0), true
+	default:
+		return time.Time{}, false
+	}
+}
+
+// formatGTTBeijingTime 将上游时间统一格式化为北京时间 "2006-01-02 15:04:05"。
+func formatGTTBeijingTime(raw interface{}) string {
+	t, ok := parseGTTTime(raw)
+	if !ok {
+		if s, okStr := raw.(string); okStr {
+			return strings.TrimSpace(s)
+		}
+		return ""
+	}
+	cst := time.FixedZone("CST", 8*3600)
+	return t.In(cst).Format("2006-01-02 15:04:05")
+}
 
 const (
 	// gttDailyReportTmplID 歌推推每日报告订阅消息模板 ID。
@@ -311,6 +370,20 @@ func syncFieldPair(m map[string]interface{}, keyA, keyB string) {
 func adaptGTTRankList(root map[string]interface{}) {
 	d := gttDataObj(root)
 
+	// 补齐默认日期与更新时间，确保前端日期选择器始终显示真实日期（如 2026-12-01）。
+	if gttString(d, "date", "data_date") == "" {
+		defDate := defaultGTTRankDate()
+		setIfAbsent(d, "date", defDate)
+		setIfAbsent(root, "date", defDate)
+	} else {
+		syncFieldPair(d, "date", "data_date")
+		setIfAbsent(root, "date", d["date"])
+	}
+	if gttString(d, "update_time") == "" {
+		setIfAbsent(d, "update_time", "每日10点")
+		setIfAbsent(root, "update_time", "每日10点")
+	}
+
 	// 1. 优先解析真实 gtt_bk 结构：rank_list 为 map[榜名][]item。
 	rawRankList, ok := d["rank_list"].(map[string]interface{})
 	if !ok || rawRankList == nil {
@@ -323,18 +396,26 @@ func adaptGTTRankList(root map[string]interface{}) {
 			if !ok {
 				continue
 			}
-			for _, rawItem := range items {
+			for idx, rawItem := range items {
 				obj, ok := rawItem.(map[string]interface{})
 				if !ok || obj == nil {
 					continue
 				}
+				setIfAbsent(obj, "rank", idx+1)
 				if artistsText := joinStringSlice(obj["artist_names"]); artistsText != "" {
-					setIfAbsent(obj, "artists", artistsText)
+					obj["artists"] = artistsText
+					obj["formattedArtists"] = artistsText
+					setIfAbsent(obj, "artist_formats", artistsText)
 				}
 				if innerData, ok := obj["data"].(map[string]interface{}); ok && innerData != nil {
 					if total, ok := gttFirstFloat(innerData, "total", "yesterday_play_count", "play_count"); ok {
-						setIfAbsent(obj, "yesterday_play_count", total)
+						obj["yesterday_play_count"] = formatGTTMetric(total)
+						setIfAbsent(obj, "total_format", formatGTTMetric(total))
+					} else {
+						setIfAbsent(obj, "yesterday_play_count", "N/A")
 					}
+				} else if total, ok := gttFirstFloat(obj, "yesterday_play_count", "yesterday_play", "total"); ok {
+					obj["yesterday_play_count"] = formatGTTMetric(total)
 				}
 			}
 			rankingsMap[boardName] = items
@@ -710,7 +791,8 @@ func adaptGTTDailyReportData(root map[string]interface{}) {
 	}
 }
 
-// adaptGTTFavoriteList 适配 /mini_analysis/u/favorite/list：data[] -> items/songs/playlists/artists/user_playlists。
+// adaptGTTFavoriteList 适配 /mini_analysis/u/favorite/list：
+// 1:1 对齐原版 pages/myFavorites/index.js 规整歌曲歌手名/昨日播放、歌单封面/昨日增量、歌手与用户歌单及收藏时间。
 func adaptGTTFavoriteList(root map[string]interface{}) {
 	d := gttDataObj(root)
 	items := gttFirstSlice(d, "items", "list")
@@ -721,6 +803,61 @@ func adaptGTTFavoriteList(root map[string]interface{}) {
 	}
 	if items == nil {
 		return
+	}
+	for idx, rawItem := range items {
+		obj, ok := rawItem.(map[string]interface{})
+		if !ok || obj == nil {
+			continue
+		}
+		setIfAbsent(obj, "rank", idx+1)
+		// 1. 歌曲歌手名（artist_names: [{id, name}] -> "A / B"）
+		if artistsText := joinStringSlice(obj["artist_names"]); artistsText != "" {
+			obj["artist_formats"] = artistsText
+			obj["artists"] = artistsText
+			obj["artist"] = artistsText
+		}
+		// 2. 歌曲昨日播放（优先 data.total，按原版 toFixed(0) 格式化）
+		if innerData, ok := obj["data"].(map[string]interface{}); ok && innerData != nil {
+			if total, ok := gttFirstFloat(innerData, "total", "yesterday_play_count", "yesterday_play"); ok {
+				formatted := strconv.FormatInt(int64(math.Round(total)), 10)
+				obj["total_format"] = formatted
+				setIfAbsent(obj, "yesterday_play_count", formatted)
+				setIfAbsent(obj, "yesterday_play", formatted)
+			}
+		} else if total, ok := gttFirstFloat(obj, "total", "yesterday_play_count", "yesterday_play"); ok {
+			formatted := strconv.FormatInt(int64(math.Round(total)), 10)
+			setIfAbsent(obj, "total_format", formatted)
+			setIfAbsent(obj, "yesterday_play_count", formatted)
+		}
+		// 3. 歌单/歌手/用户歌单封面图（原版字段 cover_img_url / artist_avatar / user_avatar）
+		if cover := gttString(obj, "cover_img_url", "avatar", "cover_url", "artist_avatar", "user_avatar", "picUrl", "cover"); cover != "" {
+			setIfAbsent(obj, "cover_img_url", cover)
+			setIfAbsent(obj, "avatar", cover)
+			setIfAbsent(obj, "cover_url", cover)
+		}
+		// 4. 歌单/歌手/用户歌单昨日增量（保留真实非零值）
+		if inc, ok := gttFirstFloat(obj, "increment", "yesterday_increment", "yesterday_playlist_increment", "play_count_increment"); ok {
+			formatted := strconv.FormatInt(int64(math.Round(inc)), 10)
+			setIfAbsent(obj, "increment_format", formatted)
+			setIfAbsent(obj, "incrementFormatted", formatted)
+			setIfAbsent(obj, "metricFormatted", formatted)
+		} else if incStr := gttString(obj, "increment", "increment_format", "incrementFormatted"); incStr != "" {
+			setIfAbsent(obj, "increment_format", incStr)
+			setIfAbsent(obj, "incrementFormatted", incStr)
+			setIfAbsent(obj, "metricFormatted", incStr)
+		} else if innerData, ok := obj["data"].(map[string]interface{}); ok && innerData != nil {
+			if inc, ok := gttFirstFloat(innerData, "increment", "yesterday_increment", "play_count_increment"); ok {
+				formatted := strconv.FormatInt(int64(math.Round(inc)), 10)
+				obj["increment"] = formatted
+				setIfAbsent(obj, "increment_format", formatted)
+				setIfAbsent(obj, "incrementFormatted", formatted)
+				setIfAbsent(obj, "metricFormatted", formatted)
+			}
+		}
+		// 5. 收藏时间格式化（北京时间 YYYY-MM-DD HH:mm:ss）
+		if ft := formatGTTBeijingTime(obj["favorite_time"]); ft != "" {
+			setIfAbsent(obj, "favorite_time_format", ft)
+		}
 	}
 	for _, key := range []string{"items", "songs", "playlists", "artists", "user_playlists"} {
 		setIfAbsent(root, key, items)
@@ -738,7 +875,8 @@ func adaptGTTPromotionConfig(root map[string]interface{}) {
 	}
 }
 
-// adaptGTTUserInfo 适配 /mini/u/info：双向同步 nick_name / display_name <-> nickname。
+// adaptGTTUserInfo 适配 /mini/u/info：
+// 双向同步 nick_name / display_name <-> nickname，并按原版 access_list 时间有效期计算歌手盾与高级分析权限。
 func adaptGTTUserInfo(root map[string]interface{}) {
 	d := gttDataObj(root)
 	name := gttString(d, "nickname", "nick_name", "display_name")
@@ -752,6 +890,52 @@ func adaptGTTUserInfo(root map[string]interface{}) {
 		if gttString(d, "display_name") == "" {
 			d["display_name"] = name
 		}
+	}
+
+	// 按原版 pages/index/index.js:982-995 & pages/myFavorites/index.js:130-143 判定 access_list 权限。
+	now := time.Now()
+	hasAccess := func(target string) bool {
+		list := gttFirstSlice(d, "access_list")
+		if list == nil {
+			list = gttFirstSlice(root, "access_list")
+		}
+		for _, item := range list {
+			obj, ok := item.(map[string]interface{})
+			if !ok || obj == nil {
+				continue
+			}
+			if gttString(obj, "name") != target {
+				continue
+			}
+			if start, okStart := parseGTTTime(obj["start_time"]); okStart && start.After(now) {
+				continue
+			}
+			if exp, okExp := parseGTTTime(obj["expire_time"]); okExp && exp.Before(now) {
+				continue
+			}
+			return true
+		}
+		return false
+	}
+
+	hasShield := hasAccess("artist_shield")
+	hasArtist := hasAccess("artist_data_analysis")
+	hasUserPlaylist := hasAccess("user_playlist_data_analysis")
+
+	d["has_artist_shield"] = hasShield
+	d["has_artist_permission"] = hasArtist
+	d["has_user_playlist_permission"] = hasUserPlaylist
+	root["has_artist_shield"] = hasShield
+	root["has_artist_permission"] = hasArtist
+	root["has_user_playlist_permission"] = hasUserPlaylist
+
+	if _, hasVIP := d["is_vip"]; !hasVIP {
+		isVIP := false
+		if exp, ok := parseGTTTime(d["vip_expire_time"]); ok && exp.After(now) {
+			isVIP = true
+		}
+		d["is_vip"] = isVIP
+		setIfAbsent(root, "is_vip", isVIP)
 	}
 }
 

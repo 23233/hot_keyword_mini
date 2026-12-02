@@ -89,8 +89,11 @@ func TestGTTAdapter_RankListAndTrafficDistribution(t *testing.T) {
 	}
 	items := rankings["飙升榜"].([]interface{})
 	first := items[0].(map[string]interface{})
-	if first["artists"] != "黄霄雲 / 合作歌手" || first["yesterday_play_count"] != float64(256000) {
+	if first["artists"] != "黄霄雲 / 合作歌手" || first["yesterday_play_count"] != "25.6万" {
 		t.Fatalf("榜单歌曲规整字段不匹配: %#v", first)
+	}
+	if res["date"] == nil || res["date"] == "" {
+		t.Fatalf("rank_list 应自动补齐默认 date 字段")
 	}
 	xAxis := res["traffic_x_axis"].([]string)
 	trafficSeries := res["traffic_series"].([]map[string]interface{})

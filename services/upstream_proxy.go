@@ -958,6 +958,12 @@ func (t *GTTEncryptedV1Transport) Do(ctx context.Context, client *http.Client, c
 	for k, v := range req.Body {
 		mergedPayload[k] = v
 	}
+	// 对齐原版歌推推 pages/index/index.js:143-159：/mini_analysis/rank_list 缺省 date 时自动补北京时间默认榜单日期。
+	if strings.TrimRight(strings.TrimSpace(req.Path), "/") == "/mini_analysis/rank_list" {
+		if dateStr, ok := mergedPayload["date"].(string); !ok || strings.TrimSpace(dateStr) == "" {
+			mergedPayload["date"] = defaultGTTRankDate()
+		}
+	}
 	plainBytes, err := json.Marshal(mergedPayload)
 	if err != nil {
 		return nil, domainError("INVALID_ARGUMENT", fmt.Sprintf("序列化加密请求载荷失败: %v", err))
