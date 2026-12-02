@@ -378,7 +378,7 @@ func TestGTTNewSafePipesAndAnalysisHomeProtocol(t *testing.T) {
 		"/mini_analysis/rank_list",
 		"/mini_analysis/playlist/top_increment",
 		"/mini_analysis/u/custom_playlist_ranks",
-		"/mini_analysis/u/artist_shield/subscription_status",
+		"/mini_analysis/u/artist_shield/summary_report",
 		"/mini/u/info",
 	} {
 		if !strings.Contains(analysisPage.DataSources, token) {
@@ -451,7 +451,7 @@ func TestGTTNewSafePipesAndAnalysisHomeProtocol(t *testing.T) {
 	if strings.Contains(pageByID["music_player"].Blocks, "mp_toggle") || !strings.Contains(pageByID["music_player"].Blocks, "cover_color") {
 		t.Errorf("music_player 不应包含冗余 mp_toggle 且必须包含 cover_color")
 	}
-	for _, pid := range []string{"playlist_analysis", "song_trace", "artist_shield", "artist_search", "search_result"} {
+	for _, pid := range []string{"playlist_analysis", "artist_shield", "artist_search", "daily_report"} {
 		if !strings.Contains(pageByID[pid].Blocks, "_kpi_grid") {
 			t.Errorf("核心子页 %s 缺少 KPI 指标网格", pid)
 		}
@@ -678,8 +678,8 @@ func TestGTTRealBackendAlignment(t *testing.T) {
 		{"daily_report", "/mini_analysis/u/daily_report/send_now", "立即发送日报按钮"},
 		{"artist_shield_subscribe", "/mini_analysis/u/artist_shield/send_test_daily_report", "测试日报路径修复"},
 		{"artist_shield_subscribe", "/mini_analysis/u/artist_shield/send_test_alert", "测试告警路径修复"},
-		{"artist_shield_subscribe", `"start_hour"`, "通知时间改发 start_hour"},
-		{"artist_shield_subscribe", `"end_hour"`, "通知时间改发 end_hour"},
+		{"artist_shield_subscribe", `"notify_start_hour"`, "通知时间改发 notify_start_hour"},
+		{"artist_shield_subscribe", `"notify_end_hour"`, "通知时间改发 notify_end_hour"},
 		{"search_result", `"query"`, "analyze_song 改传 query"},
 		{"playlist_advanced_analysis", `"id"`, "analyze_advanced 改传 id"},
 		{"artist_search", `"start_date"`, "artist songs_data 传 start_date"},

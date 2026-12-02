@@ -119,6 +119,8 @@ func AdaptGTTAnalyticsResponse(reqPath string, raw interface{}) interface{} {
 		adaptGTTCustomPlaylistRanksData(root)
 	case p == "/mini_analysis/u/artist_shield/subscription_status":
 		adaptGTTArtistShieldSubscriptionStatus(root)
+	case p == "/mini_analysis/u/artist_shield/summary_report" || strings.HasSuffix(p, "/artist_shield/summary_report"):
+		adaptGTTArtistShieldSummaryReport(root)
 	case p == "/mini_analysis/u/daily_report/status":
 		adaptGTTDailyReportStatus(root)
 	case p == "/mini_analysis/u/daily_report/data":
@@ -151,6 +153,8 @@ func AdaptGTTAnalyticsResponse(reqPath string, raw interface{}) interface{} {
 		adaptGTTArtistSongsData(root)
 	case p == "/mini_analysis/u/user/playlists_data" || p == "/mini_analysis/user/playlists_data" || strings.HasSuffix(p, "/user/playlists_data"):
 		adaptGTTUserPlaylistsData(root)
+	case p == "/mini_analysis/u/song_trace_report/status" || strings.HasSuffix(p, "/song_trace_report/status"):
+		adaptGTTSongTraceReportStatus(root)
 	case p == "/mini_analysis/u/song_trace_report/detail" || p == "/mini_analysis/song_trace_report/detail" || strings.HasSuffix(p, "/song_trace_report/detail"):
 		adaptGTTSongTraceReportDetail(root)
 	case p == "/mini_analysis/u/playlist_export/status" || strings.HasSuffix(p, "/playlist_export/status"):
@@ -613,6 +617,8 @@ func adaptGTTPlaylistTopIncrement(root map[string]interface{}) {
 	if playlists == nil {
 		return
 	}
+	unofficialCount := 0
+	officialCount := 0
 	for _, item := range playlists {
 		obj, ok := item.(map[string]interface{})
 		if !ok || obj == nil {
@@ -629,6 +635,11 @@ func adaptGTTPlaylistTopIncrement(root map[string]interface{}) {
 				obj["rank_type"] = "unofficial"
 			}
 		}
+		if gttString(obj, "rank_type") == "official" {
+			officialCount++
+		} else {
+			unofficialCount++
+		}
 		setIfAbsent(obj, "tagsText", joinStringSlice(obj["tags"]))
 		if _, exists := obj["metricFormatted"]; !exists {
 			if val, ok := gttFirstFloat(obj, "increment", "play_count_increment", "metric_value", "play_count"); ok {
@@ -640,6 +651,10 @@ func adaptGTTPlaylistTopIncrement(root map[string]interface{}) {
 	}
 	setIfAbsent(d, "playlists", playlists)
 	setIfAbsent(root, "playlists", playlists)
+	setIfAbsent(d, "unofficial_count", unofficialCount)
+	setIfAbsent(root, "unofficial_count", unofficialCount)
+	setIfAbsent(d, "official_count", officialCount)
+	setIfAbsent(root, "official_count", officialCount)
 }
 
 // adaptGTTCustomPlaylistRanksData 适配 /mini_analysis/u/custom_playlist_ranks/data：
@@ -754,6 +769,68 @@ func adaptGTTArtistShieldSubscriptionStatus(root map[string]interface{}) {
 				}
 			}
 		}
+	}
+}
+
+// adaptGTTArtistShieldSummaryReport 适配 /mini_analysis/u/artist_shield/summary_report：
+// 根据 is_abnormal 输出 status（abnormal/normal），并展平 5 项概览指标与歌手列表字段。
+func adaptGTTArtistShieldSummaryReport(root map[string]interface{}) {
+	d := gttDataObj(root)
+	isAbnormal, _ := d["is_abnormal"].(bool)
+	if !isAbnormal {
+		if rootAb, ok := root["is_abnormal"].(bool); ok {
+			isAbnormal = rootAb
+		}
+	}
+	status := "normal"
+	if isAbnormal {
+		status = "abnormal"
+	}
+	setIfAbsent(d, "status", status)
+	setIfAbsent(root, "status", status)
+	setIfAbsent(d, "is_abnormal", isAbnormal)
+	setIfAbsent(root, "is_abnormal", isAbnormal)
+
+	// 展平 5 项核心概览指标：今日总开播 / 保护歌手 / 总歌曲数 / 上个小时 / 异常歌曲。
+	if v, ok := gttFirstFloat(d, "today_total_play", "total_daily_play", "daily_play", "today_play"); ok {
+		setIfAbsent(d, "today_total_play", v)
+		setIfAbsent(root, "today_total_play", v)
+	}
+	if v, ok := gttFirstFloat(d, "last_hour_play", "hourly_play", "last_hour_total_play"); ok {
+		setIfAbsent(d, "last_hour_play", v)
+		setIfAbsent(root, "last_hour_play", v)
+	}
+	if v, ok := gttFirstFloat(d, "total_songs", "song_count", "songs_count"); ok {
+		setIfAbsent(d, "total_songs", int(v))
+		setIfAbsent(root, "total_songs", int(v))
+	}
+	if v, ok := gttFirstFloat(d, "abnormal_songs_count", "abnormal_count", "abnormal_song_count"); ok {
+		setIfAbsent(d, "abnormal_songs_count", int(v))
+		setIfAbsent(root, "abnormal_songs_count", int(v))
+	}
+
+	if artists := gttFirstSlice(d, "artists", "artist_reports", "list", "items"); artists != nil {
+		for _, raw := range artists {
+			obj, ok := raw.(map[string]interface{})
+			if !ok || obj == nil {
+				continue
+			}
+			syncFieldPair(obj, "artist_name", "name")
+			if sc, ok := gttFirstFloat(obj, "songs_count", "song_count", "total_songs"); ok {
+				setIfAbsent(obj, "songs_count", int(sc))
+			}
+			if _, exists := obj["status_text"]; !exists {
+				if ab, ok := obj["is_abnormal"].(bool); ok && ab {
+					obj["status_text"] = "异常"
+				} else {
+					obj["status_text"] = "正常"
+				}
+			}
+		}
+		setIfAbsent(d, "artists", artists)
+		setIfAbsent(root, "artists", artists)
+		setIfAbsent(d, "artist_count", len(artists))
+		setIfAbsent(root, "artist_count", len(artists))
 	}
 }
 
@@ -928,11 +1005,31 @@ func adaptGTTFavoriteList(root map[string]interface{}) {
 	}
 }
 
-// adaptGTTPromotionConfig 适配 /mini/promotion/config：解包 data.tabs 至顶层 tabs。
+// adaptGTTPromotionConfig 适配 /mini/promotion/config：解包 data.tabs 至顶层 tabs，并补 default_tab 供首屏渲染。
 func adaptGTTPromotionConfig(root map[string]interface{}) {
 	d := gttDataObj(root)
 	if tabs, exists := d["tabs"]; exists && tabs != nil {
 		setIfAbsent(root, "tabs", tabs)
+		if tabSlice, ok := tabs.([]interface{}); ok && len(tabSlice) > 0 {
+			tabsByKey := make(map[string]interface{}, len(tabSlice))
+			for idx, rawTab := range tabSlice {
+				obj, ok := rawTab.(map[string]interface{})
+				if !ok || obj == nil {
+					continue
+				}
+				key := gttString(obj, "key", "id", "name", "title")
+				if key == "" {
+					key = strconv.Itoa(idx)
+				}
+				setIfAbsent(obj, "key", key)
+				setIfAbsent(obj, "label", gttString(obj, "name", "title", "label", "key"))
+				tabsByKey[key] = obj
+			}
+			setIfAbsent(d, "tabs_by_key", tabsByKey)
+			setIfAbsent(root, "tabs_by_key", tabsByKey)
+			setIfAbsent(d, "default_tab", tabSlice[0])
+			setIfAbsent(root, "default_tab", tabSlice[0])
+		}
 	}
 }
 
@@ -1099,7 +1196,32 @@ func adaptGTTAnalyzeSong(root map[string]interface{}) {
 		setIfAbsent(root, "total_play", total)
 		setIfAbsent(d, "yesterday_play", total)
 		setIfAbsent(d, "total_play", total)
-		setIfAbsent(d, "play_count_formatted", formatGTTMetric(total))
+		formatted := formatGTTMetric(total)
+		setIfAbsent(d, "play_count_formatted", formatted)
+		setIfAbsent(root, "play_count_formatted", formatted)
+	}
+
+	// 补齐 6 大数据来源明细（榜单/搜索/算法/主动/歌单/其他）。
+	sourceDefs := []struct {
+		outKey string
+		keys   []string
+	}{
+		{"source_top_list", []string{"top_list", "toplist", "rank"}},
+		{"source_search", []string{"search"}},
+		{"source_alg", []string{"alg", "algorithm", "recommend"}},
+		{"source_auto", []string{"auto", "autoplay", "active"}},
+		{"source_playlist", []string{"playlist", "play_list"}},
+		{"source_other", []string{"other", "others"}},
+	}
+	for _, sd := range sourceDefs {
+		if val, ok := gttFirstFloat(d, sd.keys...); ok {
+			formatted := formatGTTMetric(val)
+			setIfAbsent(d, sd.outKey, formatted)
+			setIfAbsent(root, sd.outKey, formatted)
+		} else {
+			setIfAbsent(d, sd.outKey, "0")
+			setIfAbsent(root, sd.outKey, "0")
+		}
 	}
 
 	if _, exists := root["songs"]; !exists {
@@ -1143,6 +1265,60 @@ func adaptGTTSongDetail(root map[string]interface{}) {
 		if len(values) > 0 {
 			setIfAbsent(root, "yesterday_play", values[len(values)-1])
 		}
+
+		// 计算 5 项统计（总播放/总到账/到账率/平均播放/平均到账率）及 6 大来源柱状图数据。
+		var sumPlay, sumSettled, sumRate float64
+		var rateCount int
+		sourceSums := make([]float64, 6)
+		sourceKeys := [][]string{
+			{"top_list", "toplist", "rank"},
+			{"search"},
+			{"alg", "algorithm", "recommend"},
+			{"auto", "autoplay", "active"},
+			{"playlist", "play_list"},
+			{"other", "others"},
+		}
+		for _, rawItem := range sortedArr {
+			obj, ok := rawItem.(map[string]interface{})
+			if !ok || obj == nil {
+				continue
+			}
+			dayPlay, _ := gttFirstFloat(obj, "total", "play_count", "value", "count")
+			daySettled, hasSettled := gttFirstFloat(obj, "settled", "income_play", "effective_play", "account_play")
+			sumPlay += dayPlay
+			if hasSettled {
+				sumSettled += daySettled
+				if dayPlay > 0 {
+					sumRate += (daySettled / dayPlay) * 100
+					rateCount++
+				}
+			}
+			for si, keys := range sourceKeys {
+				if sv, ok := gttFirstFloat(obj, keys...); ok {
+					sourceSums[si] += sv
+				}
+			}
+		}
+		setIfAbsent(root, "total_play", sumPlay)
+		setIfAbsent(root, "total_settled", sumSettled)
+		if sumPlay > 0 && sumSettled > 0 {
+			setIfAbsent(root, "settled_rate", fmt.Sprintf("%.1f%%", (sumSettled/sumPlay)*100))
+		} else {
+			setIfAbsent(root, "settled_rate", "0.0%")
+		}
+		if len(sortedArr) > 0 {
+			setIfAbsent(root, "avg_play", sumPlay/float64(len(sortedArr)))
+		} else {
+			setIfAbsent(root, "avg_play", 0)
+		}
+		if rateCount > 0 {
+			setIfAbsent(root, "avg_settled_rate", fmt.Sprintf("%.1f%%", sumRate/float64(rateCount)))
+		} else {
+			setIfAbsent(root, "avg_settled_rate", "0.0%")
+		}
+		setIfAbsent(root, "source_x_axis", []string{"榜单", "搜索", "算法", "主动", "歌单", "其他"})
+		setIfAbsent(root, "source_series", []map[string]interface{}{{"name": "来源分布", "data": sourceSums}})
+
 		if artistName == "" && len(arr) > 0 {
 			if first, ok := arr[0].(map[string]interface{}); ok && first != nil {
 				artistName = joinStringSlice(first["artist_names"])
@@ -1279,6 +1455,65 @@ func adaptGTTPlaylistDetailAnalyze(root map[string]interface{}) {
 
 	syncFieldPair(d, "playlist_name", "name")
 	syncFieldPair(d, "tracks", "songs")
+
+	// 补齐封面、简介、监听状态与较前一日 4 项增量（播放/订阅/分享/评论）。
+	cover := gttString(d, "cover_img_url", "coverImgUrl", "cover_url", "pic_url")
+	if cover == "" && realInfo != nil {
+		cover = gttString(realInfo, "cover_img_url", "coverImgUrl", "cover_url", "pic_url")
+	}
+	if cover == "" && snapshot != nil {
+		cover = gttString(snapshot, "cover_img_url", "coverImgUrl", "cover_url", "pic_url")
+	}
+	if cover != "" {
+		setIfAbsent(d, "cover_img_url", cover)
+		setIfAbsent(root, "cover_img_url", cover)
+	}
+
+	desc := gttString(d, "description", "desc")
+	if desc == "" && realInfo != nil {
+		desc = gttString(realInfo, "description", "desc")
+	}
+	if desc == "" && snapshot != nil {
+		desc = gttString(snapshot, "description", "desc")
+	}
+	if desc != "" {
+		setIfAbsent(d, "description", desc)
+		setIfAbsent(root, "description", desc)
+	}
+
+	isMonitored, _ := d["is_monitored"].(bool)
+	if !isMonitored {
+		if m, ok := root["is_monitored"].(bool); ok {
+			isMonitored = m
+		}
+	}
+	monitorText := "未监听"
+	if isMonitored {
+		monitorText = "已监听"
+	}
+	setIfAbsent(d, "is_monitored", isMonitored)
+	setIfAbsent(root, "is_monitored", isMonitored)
+	setIfAbsent(d, "monitor_status_text", monitorText)
+	setIfAbsent(root, "monitor_status_text", monitorText)
+
+	if incr != nil {
+		if v, ok := gttFirstFloat(incr, "play_count", "play_count_increment", "increment", "daily_increment"); ok {
+			setIfAbsent(d, "play_incr", v)
+			setIfAbsent(root, "play_incr", v)
+		}
+		if v, ok := gttFirstFloat(incr, "subscribed_count", "subscribed_incr", "sub_incr"); ok {
+			setIfAbsent(d, "subscribed_incr", v)
+			setIfAbsent(root, "subscribed_incr", v)
+		}
+		if v, ok := gttFirstFloat(incr, "share_count", "share_incr"); ok {
+			setIfAbsent(d, "share_incr", v)
+			setIfAbsent(root, "share_incr", v)
+		}
+		if v, ok := gttFirstFloat(incr, "comment_count", "comment_incr"); ok {
+			setIfAbsent(d, "comment_incr", v)
+			setIfAbsent(root, "comment_incr", v)
+		}
+	}
 }
 
 // adaptGTTPlaylistAnalyzeAdvancedSlice 将顶层数组 []PlayListSnapshot 包装为含 snapshots / dates / series / items 的规整对象。
@@ -1502,6 +1737,19 @@ func adaptGTTUserPlaylistsData(root map[string]interface{}) {
 	}
 }
 
+// adaptGTTSongTraceReportStatus 适配 /mini_analysis/u/song_trace_report/status：展平 available_report_count 与 reports。
+func adaptGTTSongTraceReportStatus(root map[string]interface{}) {
+	d := gttDataObj(root)
+	if cnt, ok := gttFirstFloat(d, "available_report_count", "remaining_count", "left_count"); ok {
+		setIfAbsent(d, "available_report_count", int(cnt))
+		setIfAbsent(root, "available_report_count", int(cnt))
+	}
+	if reports := gttFirstSlice(d, "reports", "list", "items"); reports != nil {
+		setIfAbsent(d, "reports", reports)
+		setIfAbsent(root, "reports", reports)
+	}
+}
+
 // adaptGTTSongTraceReportDetail 适配 /mini_analysis/u/song_trace_report/detail：
 // 提 song_info.song_name 与 playlist_sources -> records。
 func adaptGTTSongTraceReportDetail(root map[string]interface{}) {
@@ -1520,9 +1768,13 @@ func adaptGTTSongTraceReportDetail(root map[string]interface{}) {
 	syncFieldPair(d, "timeline", "records")
 }
 
-// adaptGTTPlaylistExportStatus 适配 /mini_analysis/u/playlist_export/status：reports -> tasks + latest_report_id。
+// adaptGTTPlaylistExportStatus 适配 /mini_analysis/u/playlist_export/status：reports -> tasks + latest_report_id + available_export_count。
 func adaptGTTPlaylistExportStatus(root map[string]interface{}) {
 	d := gttDataObj(root)
+	if cnt, ok := gttFirstFloat(d, "available_export_count", "remaining_count", "left_count"); ok {
+		setIfAbsent(d, "available_export_count", int(cnt))
+		setIfAbsent(root, "available_export_count", int(cnt))
+	}
 	reports := gttFirstSlice(d, "reports", "tasks", "list")
 	if reports != nil {
 		setIfAbsent(d, "tasks", reports)
@@ -1555,7 +1807,7 @@ func adaptGTTArtistShieldArtistReport(root map[string]interface{}) {
 	d := gttDataObj(root)
 	syncFieldPair(d, "artist_name", "name")
 	syncBoolPair(d, "is_monitored", "enabled")
-	for _, key := range []string{"song_count", "is_abnormal", "daily_play", "hourly_play", "abnormal_score"} {
+	for _, key := range []string{"song_count", "is_abnormal", "daily_play", "hourly_play", "abnormal_score", "artist_fans", "artist_fans_incr", "user_fans", "user_fans_incr", "today_total_play"} {
 		if v, exists := d[key]; exists {
 			setIfAbsent(root, key, v)
 		}
@@ -1568,6 +1820,17 @@ func adaptGTTArtistShieldArtistReport(root map[string]interface{}) {
 			}
 			syncFieldPair(obj, "artist_name", "name")
 			syncFieldPair(obj, "daily_play", "yesterday_play")
+			syncFieldPair(obj, "today_play", "daily_play")
+			syncFieldPair(obj, "last_hour_play", "hourly_play")
+			if _, exists := obj["status_text"]; !exists {
+				if ab, ok := obj["is_abnormal"].(bool); ok && ab {
+					obj["status_text"] = "异常"
+					setIfAbsent(obj, "status", "abnormal")
+				} else {
+					obj["status_text"] = "正常"
+					setIfAbsent(obj, "status", "normal")
+				}
+			}
 			if _, exists := obj["song_count"]; !exists {
 				if subSongs, ok := obj["songs"].([]interface{}); ok {
 					obj["song_count"] = len(subSongs)
