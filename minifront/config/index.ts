@@ -46,7 +46,10 @@ export default defineConfig(async (merge) => {
     },
     sourceRoot: 'src',
     outputRoot: 'dist',
-    plugins: ['@tarojs/plugin-framework-react'],
+    plugins: [
+      '@tarojs/plugin-framework-react',
+      path.resolve(__dirname, 'plugins/weapp-wxml-sanitize.cjs')
+    ],
     defineConstants: {
       'process.env.TARO_APP_API_BASE_URL': JSON.stringify(resolvedApiBaseUrl),
       'process.env.TARO_APP_CDN_BASE_URL': JSON.stringify(resolvedCdnBaseUrl),

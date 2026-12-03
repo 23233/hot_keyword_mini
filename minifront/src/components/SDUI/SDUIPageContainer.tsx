@@ -23,12 +23,49 @@ const UNSAFE_DATA_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 // 页面 ID 安全白名单正则，防止路径穿越或异常路由注入
 const SAFE_PAGE_ID_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/
 
-// 通用进程级 SWR 页面协议缓存：切 Tab 或回访页面 0ms 瞬开呈现结构，同时后台静默热更最新协议
+// 通用进程级 SWR 页面协议与数据源缓存：切 Tab 或回访页面 0ms 瞬开呈现完整内容，同时后台静默热更
 const PAGE_PROTOCOL_CACHE_MAX = 60
 const PAGE_PROTOCOL_CACHE_TTL_MS = 5 * 60 * 1000
+const PAGE_DATA_CACHE_TTL_MS = 2 * 60 * 1000
 const pageProtocolCache = new Map<string, { envelope: PageResponseEnvelope; cachedAt: number }>()
+const pageDataCache = new Map<string, { values: Record<string, any>; cachedAt: number }>()
+// 飞行中协议请求并发去重表：防止快速连点切页时重复并发拉取同一协议占满小程序连接池
+const inFlightProtocolRequests = new Map<string, Promise<PageResponseEnvelope>>()
+// 已完成本轮静默预热的同级页面集合，避免重复预热
+const prefetchedProtocolKeys = new Set<string>()
 // 记住当前租户最近主题（默认浅色 light_clean），加载期零黑屏闪烁且同样兼容深色租户
 let lastKnownTenantTheme = 'light_clean'
+
+function getCachedPageData(cacheKey: string): Record<string, any> | null {
+  const entry = pageDataCache.get(cacheKey)
+  if (!entry) return null
+  if (Date.now() - entry.cachedAt > PAGE_DATA_CACHE_TTL_MS) {
+    pageDataCache.delete(cacheKey)
+    return null
+  }
+  return entry.values
+}
+
+function setCachedPageData(cacheKey: string, key: string, value: any) {
+  const prev = getCachedPageData(cacheKey) || {}
+  if (pageDataCache.size >= PAGE_PROTOCOL_CACHE_MAX && !pageDataCache.has(cacheKey)) {
+    const oldestKey = pageDataCache.keys().next().value
+    if (oldestKey) pageDataCache.delete(oldestKey)
+  }
+  pageDataCache.set(cacheKey, {
+    values: { ...prev, [key]: value },
+    cachedAt: Date.now()
+  })
+}
+
+/** 构造带会话隔离前缀的页面协议缓存键（防止切换登录态时跨账号串数据） */
+function buildProtocolCacheKey(pageId: string, queryStr: string): string {
+  const session = getStoredSession()
+  const sessionScope = session?.user?.id
+    ? `u${session.user.id}`
+    : (session?.access_token ? `t${session.access_token.slice(-10)}` : 'anon')
+  return `${sessionScope}:${pageId}${queryStr}`
+}
 
 function getCachedPageEnvelope(cacheKey: string): PageResponseEnvelope | null {
   const entry = pageProtocolCache.get(cacheKey)
@@ -50,6 +87,97 @@ function setCachedPageEnvelope(cacheKey: string, env: PageResponseEnvelope) {
     if (oldestKey) pageProtocolCache.delete(oldestKey)
   }
   pageProtocolCache.set(cacheKey, { envelope: env, cachedAt: Date.now() })
+}
+
+/** 并发去重拉取页面协议，同一 cacheKey 在飞行中复用同一 Promise，设置 8 秒超时防止真机长时间卡死 */
+function fetchProtocolDedup(cacheKey: string, protocolUrl: string, silent: boolean): Promise<PageResponseEnvelope> {
+  const existing = inFlightProtocolRequests.get(cacheKey)
+  if (existing) return existing
+  const clearInFlight = (p: Promise<PageResponseEnvelope>) => {
+    if (inFlightProtocolRequests.get(cacheKey) === p) {
+      inFlightProtocolRequests.delete(cacheKey)
+    }
+  }
+  const reqPromise = request<PageResponseEnvelope>({
+    url: protocolUrl,
+    method: 'GET',
+    timeout: 8000,
+    silent
+  })
+  const trackedPromise = reqPromise.then(
+    (res) => {
+      clearInFlight(trackedPromise)
+      return res
+    },
+    (err) => {
+      clearInFlight(trackedPromise)
+      throw err
+    }
+  )
+  inFlightProtocolRequests.set(cacheKey, trackedPromise)
+  return trackedPromise
+}
+
+/** 从通用固定底栏积木树中自动提取同级 redirect 目标 page_id（纯协议驱动，零业务硬编码） */
+function extractSiblingRedirectPageIds(env: PageResponseEnvelope | null | undefined, currentPageId: string): string[] {
+  const blocks = env?.page?.blocks
+  if (!Array.isArray(blocks) || blocks.length === 0) return []
+  const found = new Set<string>()
+  const collectActions = (node: any) => {
+    if (!node || typeof node !== 'object') return
+    const actionCandidates: any[] = []
+    if (node.action) actionCandidates.push(node.action)
+    if (node.events && typeof node.events === 'object') {
+      Object.values(node.events).forEach((ev: any) => {
+        if (Array.isArray(ev)) actionCandidates.push(...ev)
+        else if (ev) actionCandidates.push(ev)
+      })
+    }
+    for (const act of actionCandidates) {
+      if (!act || typeof act !== 'object') continue
+      const t = String(act.type || '').toLowerCase()
+      const openType = String(act.payload?.open_type || act.payload?.type || '').toLowerCase()
+      if (t === 'redirect' || (t === 'navigate' && openType === 'redirect')) {
+        const pid = String(act.payload?.page_id || '').trim()
+        if (pid && pid !== currentPageId && SAFE_PAGE_ID_PATTERN.test(pid) && !act.payload?.query && !act.payload?.id) {
+          found.add(pid)
+        }
+      }
+    }
+    const children = Array.isArray(node.children) ? node.children : (Array.isArray(node.props?.children) ? node.props.children : [])
+    for (const child of children) {
+      collectActions(child)
+    }
+  }
+  for (const b of blocks) {
+    const tw = String((b as any)?.tw || '')
+    if (hasTWToken(tw, 'fixed') && hasTWToken(tw, 'bottom-0')) {
+      collectActions(b)
+    }
+  }
+  return Array.from(found).slice(0, 5)
+}
+
+/** 后台空闲静默预热同级 Tab 协议进内存缓存，使首次切 Tab 也能 0ms 首帧直出零骨架屏 */
+function prefetchSiblingTabProtocols(env: PageResponseEnvelope | null | undefined, currentPageId: string): void {
+  const targetIds = extractSiblingRedirectPageIds(env, currentPageId)
+  if (targetIds.length === 0) return
+  setTimeout(() => {
+    targetIds.forEach((pid) => {
+      const cacheKey = buildProtocolCacheKey(pid, '')
+      if (getCachedPageEnvelope(cacheKey) || prefetchedProtocolKeys.has(cacheKey)) return
+      prefetchedProtocolKeys.add(cacheKey)
+      fetchProtocolDedup(cacheKey, `/api/v1/page/${encodeURIComponent(pid)}`, true)
+        .then((res) => {
+          if (res?.page && (!res.page.require_auth || (Array.isArray(res.page.blocks) && res.page.blocks.length > 0))) {
+            setCachedPageEnvelope(cacheKey, res)
+          }
+        })
+        .catch(() => {
+          prefetchedProtocolKeys.delete(cacheKey)
+        })
+    })
+  }, 800)
 }
 
 // 进程级只读 $env 缓存，优先使用新版拆分 API 替代已废弃的 getSystemInfoSync
@@ -163,18 +291,48 @@ export default function SDUIPageContainer({
   shareBasePath,
   defaultTimelineQuery
 }: SDUIPageContainerProps) {
-  // 当前动态承载页统一响应信封
-  const [envelope, setEnvelope] = useState<PageResponseEnvelope | null>(null)
+  // 首次挂载提前锁定当前页路由参数（自动安全解码 URL 百分号编码），用于首帧同步命中 SWR 缓存消除骨架屏闪烁
+  const router = useRouter()
+  const lockedRouterParamsRef = useRef<Record<string, any> | null>(null)
+  if (lockedRouterParamsRef.current === null) {
+    lockedRouterParamsRef.current = decodeRouterParams(router?.params || Taro.getCurrentInstance().router?.params || {})
+  }
+  const routerParams = lockedRouterParamsRef.current
+  const rawPageId = String(pageIdOverride || routerParams.page_id || 'home').trim()
+  const pageId = SAFE_PAGE_ID_PATTERN.test(rawPageId) ? rawPageId : 'home'
+  const initialQueryStr = useMemo(() => {
+    const entries = Object.entries(routerParams)
+      .filter(([k]) => k !== 'page_id')
+      .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`)
+    return entries.length > 0 ? `?${entries.join('&')}` : ''
+  }, [routerParams])
+  const initialCacheKey = buildProtocolCacheKey(pageId, initialQueryStr)
+  const initialCachedRef = useRef<PageResponseEnvelope | null | undefined>(undefined)
+  const initialCachedDataRef = useRef<Record<string, any> | undefined>(undefined)
+  if (initialCachedRef.current === undefined) {
+    const rawCached = getCachedPageEnvelope(initialCacheKey)
+    initialCachedRef.current = rawCached && (!rawCached.page?.require_auth || Boolean(getStoredSession()?.access_token))
+      ? rawCached
+      : null
+    initialCachedDataRef.current = initialCachedRef.current
+      ? (getCachedPageData(initialCacheKey) || {})
+      : {}
+  }
+  // 标记首帧是否已同步完成缓存水合，避免首次 useEffect 重复触发全页 setData 重绘
+  const hydratedFirstFrameRef = useRef<boolean>(Boolean(initialCachedRef.current))
+
+  // 当前动态承载页统一响应信封（命中进程缓存时首帧 0ms 同步渲染真实内容与 TabBar）
+  const [envelope, setEnvelope] = useState<PageResponseEnvelope | null>(initialCachedRef.current)
   // 加载中状态
-  const [loading, setLoading] = useState<boolean>(true)
+  const [loading, setLoading] = useState<boolean>(!initialCachedRef.current)
   // 错误提示文案
   const [errorMsg, setErrorMsg] = useState<string>('')
   // 是否需要登录授权阻断
   const [authRequired, setAuthRequired] = useState<boolean>(false)
   // 页面响应式状态空间 ($state.* 真实闭环)
   const [pageState, setPageState] = useState<Record<string, any>>({})
-  // 页面声明式数据源结果空间 ($data.*)
-  const [dataSourceValues, setDataSourceValues] = useState<Record<string, any>>({})
+  // 页面声明式数据源结果空间 ($data.*)，命中缓存时首帧直出历史数据消除布局跳动
+  const [dataSourceValues, setDataSourceValues] = useState<Record<string, any>>(initialCachedDataRef.current || {})
   // 跨页全局响应式状态快照 ($app.*)
   const [appState, setAppState] = useState<AppStoreState>(() => appStore.getSnapshot())
   // 租户本地存储版本号（由 storage_set / storage_remove 变更驱动，避免高频状态变化触发同步扫盘）
@@ -191,6 +349,14 @@ export default function SDUIPageContainer({
   const unmountedRef = useRef<boolean>(false)
   // 页面可见性守卫：切入后台时暂停响应 $app 高频推送，切回前台时立即同步最新快照
   const isPageVisibleRef = useRef<boolean>(true)
+  // 最新渲染态引用，供 useDidShow 极端竞态自愈检查使用
+  const renderStateRef = useRef({ hasEnvelope: Boolean(initialCachedRef.current), loading: !initialCachedRef.current, hasError: false, authRequired: false })
+  renderStateRef.current = {
+    hasEnvelope: Boolean(envelope),
+    loading,
+    hasError: Boolean(errorMsg),
+    authRequired
+  }
 
   useEffect(() => {
     unmountedRef.current = false
@@ -206,6 +372,11 @@ export default function SDUIPageContainer({
   useDidShow(() => {
     isPageVisibleRef.current = true
     setAppState(appStore.getSnapshot())
+    // 极端快速切页竞态自愈：若页面可见但协议为空且未处于加载/报错/鉴权阻断态，自动补拉协议
+    const st = renderStateRef.current
+    if (!st.hasEnvelope && !st.loading && !st.hasError && !st.authRequired) {
+      void fetchPageProtocolRef.current?.()
+    }
   })
 
   // 订阅跨页全局状态中心 ($app)，仅前台可见页响应高频推送
@@ -259,16 +430,6 @@ export default function SDUIPageContainer({
       return next
     })
   }, [])
-
-  // 首次挂载锁定当前页路由参数（自动安全解码 URL 百分号编码），彻底解决切页后后台页被 $app 更新覆盖污染
-  const router = useRouter()
-  const lockedRouterParamsRef = useRef<Record<string, any> | null>(null)
-  if (lockedRouterParamsRef.current === null) {
-    lockedRouterParamsRef.current = decodeRouterParams(router?.params || Taro.getCurrentInstance().router?.params || {})
-  }
-  const routerParams = lockedRouterParamsRef.current
-  const rawPageId = String(pageIdOverride || routerParams.page_id || 'home').trim()
-  const pageId = SAFE_PAGE_ID_PATTERN.test(rawPageId) ? rawPageId : 'home'
 
   const fetchPageProtocolRef = useRef<(() => Promise<void>) | null>(null)
   const pageStateRef = useRef<Record<string, any>>(pageState)
@@ -327,14 +488,19 @@ export default function SDUIPageContainer({
     }
 
     const wave1Data: Record<string, any> = {}
+    const dsCacheKey = buildProtocolCacheKey(pageId, initialQueryStr)
+    const cachedDataSnapshot = getCachedPageData(dsCacheKey) || {}
     const runSingleSource = async (ds: PageDataSource, currentCtx: typeof bindCtx) => {
       if (UNSAFE_DATA_KEYS.has(ds.key)) return
-      batchSetBlocks(ds.target_blocks, 'loading')
+      const hasCachedForKey = Object.prototype.hasOwnProperty.call(cachedDataSnapshot, ds.key)
+      if (!hasCachedForKey) {
+        batchSetBlocks(ds.target_blocks, 'loading')
+      }
       try {
         if (ds.require_auth) {
           const authed = await ensureSession()
           if (!authed) {
-            batchSetBlocks(ds.target_blocks, 'error')
+            if (!hasCachedForKey) batchSetBlocks(ds.target_blocks, 'error')
             return
           }
         }
@@ -343,7 +509,7 @@ export default function SDUIPageContainer({
         const res = await request<any>({
           url: '/api/v1/data/query',
           method: 'POST',
-          silent: Boolean(ds.optional),
+          silent: Boolean(ds.optional) || hasCachedForKey,
           data: {
             upstream: ds.upstream,
             path: ds.path,
@@ -355,6 +521,7 @@ export default function SDUIPageContainer({
         if (unmountedRef.current || dataFetchEpochRef.current !== epoch) return
         const extracted = ds.response_path ? extractByResponsePath(res, ds.response_path) : res
         wave1Data[ds.key] = extracted
+        setCachedPageData(dsCacheKey, ds.key, extracted)
         setDataSourceValues((prev) => ({
           ...prev,
           [ds.key]: extracted
@@ -362,7 +529,9 @@ export default function SDUIPageContainer({
         batchSetBlocks(ds.target_blocks, 'normal')
       } catch (err: any) {
         if (unmountedRef.current || dataFetchEpochRef.current !== epoch) return
-        batchSetBlocks(ds.target_blocks, 'error')
+        if (!hasCachedForKey) {
+          batchSetBlocks(ds.target_blocks, 'error')
+        }
         const errCode = String(err?.errorCode || err?.raw?.error_code || '').trim()
         const matched = errCode
           ? interceptors.find((item) => item && item.error_code === errCode && item.action)
@@ -416,17 +585,18 @@ export default function SDUIPageContainer({
   // 拉取服务端动态页面协议（支持 SWR 进程缓存瞬开 + 后台无感热更）
   const fetchPageProtocol = useCallback(async (forceRefresh = false) => {
     const protocolEpoch = ++protocolEpochRef.current
-    // 重拉协议前递增数据源世代号并重置局部状态，避免旧请求回写污染
+    // 重拉协议前递增数据源世代号，避免旧请求回写污染
     dataFetchEpochRef.current += 1
-    setPageState({})
-    setBlockStates({})
+    const isInitialHydratedSWR = !forceRefresh && hydratedFirstFrameRef.current
+    hydratedFirstFrameRef.current = false
+    if (!isInitialHydratedSWR) {
+      setPageState({})
+      setBlockStates({})
+    }
 
-    const queryEntries = Object.entries(routerParams)
-      .filter(([k]) => k !== 'page_id')
-      .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`)
-    const queryStr = queryEntries.length > 0 ? `?${queryEntries.join('&')}` : ''
+    const queryStr = initialQueryStr
     const protocolUrl = `/api/v1/page/${encodeURIComponent(pageId)}${queryStr}`
-    const cacheKey = `${pageId}${queryStr}`
+    const cacheKey = buildProtocolCacheKey(pageId, queryStr)
     const cachedEnv = !forceRefresh ? getCachedPageEnvelope(cacheKey) : null
 
     const applyNavBarFromEnvelope = (env: PageResponseEnvelope) => {
@@ -447,16 +617,20 @@ export default function SDUIPageContainer({
     }
 
     let servedFromCache = false
-    if (cachedEnv && !cachedEnv.page?.require_auth) {
-      // 命中有效协议缓存：0ms 立即渲染页面结构与导航栏，并立即并发拉取最新数据源，消除切页/切 Tab 停顿
+    const canServeCached = Boolean(cachedEnv) && (!cachedEnv?.page?.require_auth || Boolean(getStoredSession()?.access_token))
+    if (canServeCached && cachedEnv) {
+      // 命中有效协议缓存：0ms 保持首帧已呈现内容不重绘，静默在后台刷新最新数据源与协议版本
       servedFromCache = true
-      setEnvelope(cachedEnv)
-      setDataSourceValues({})
-      setErrorMsg('')
-      setAuthRequired(false)
-      setLoading(false)
+      if (!isInitialHydratedSWR) {
+        setEnvelope(cachedEnv)
+        setDataSourceValues(getCachedPageData(cacheKey) || {})
+        setErrorMsg('')
+        setAuthRequired(false)
+        setLoading(false)
+      }
       applyNavBarFromEnvelope(cachedEnv)
       void fetchOnLoadDataSources(cachedEnv)
+      prefetchSiblingTabProtocols(cachedEnv, pageId)
     }
 
     try {
@@ -467,11 +641,7 @@ export default function SDUIPageContainer({
       }
 
       const beforeToken = getStoredSession()?.access_token || ''
-      let res = await request<PageResponseEnvelope>({
-        url: protocolUrl,
-        method: 'GET',
-        silent: servedFromCache
-      })
+      let res = await fetchProtocolDedup(cacheKey, protocolUrl, servedFromCache)
       if (unmountedRef.current || protocolEpochRef.current !== protocolEpoch) return
 
       // 若页面要求登录且尚未完成认证，先触发会话校验；静默登录成功后带新 Token 自动重拉一次协议（单次防递归）
@@ -488,14 +658,17 @@ export default function SDUIPageContainer({
         if (beforeToken !== afterToken || blocksEmpty) {
           const retriedRes = await request<PageResponseEnvelope>({
             url: protocolUrl,
-            method: 'GET'
+            method: 'GET',
+            timeout: 8000
           })
           if (unmountedRef.current || protocolEpochRef.current !== protocolEpoch) return
           res = retriedRes
         }
       }
 
-      setCachedPageEnvelope(cacheKey, res)
+      const finalCacheKey = buildProtocolCacheKey(pageId, queryStr)
+      setCachedPageEnvelope(finalCacheKey, res)
+      prefetchSiblingTabProtocols(res, pageId)
 
       if (servedFromCache) {
         // 后台 SWR 校验：若协议版本或内容已更新则无感热更新，未变化时不打断正在展示的数据

@@ -38,6 +38,152 @@ export function resetSafeLoadingCount(): void {
   activeLoadingCount = 0
 }
 
+// 通用路由首击节流锁（Leading-Edge Throttle）：
+// 第 1 次点击 0ms 即时响应；路由过渡期内及 300ms 冷却窗内的后续连点直接丢弃（不排队补跳），杜绝二次闪跳与真机 WebView 撕裂
+const NAV_THROTTLE_MS = 300
+let navInFlight = false
+let navUnlockTimer: ReturnType<typeof setTimeout> | null = null
+let lastAsyncNavAt = 0
+
+/** 将小程序路由路径及查询参数规范化为可比对字符串（忽略参数顺序差异） */
+function normalizeMiniRoute(rawUrl: string): string {
+  const trimmed = String(rawUrl || '').trim()
+  if (!trimmed) return ''
+  const [rawPath, rawQuery = ''] = trimmed.split('?')
+  const path = rawPath.startsWith('/') ? rawPath : `/${rawPath}`
+  if (!rawQuery) return path
+  const pairs = rawQuery
+    .split('&')
+    .filter(Boolean)
+    .map((part) => {
+      const idx = part.indexOf('=')
+      if (idx < 0) return [part, '']
+      const k = part.slice(0, idx)
+      const v = part.slice(idx + 1)
+      try {
+        return [decodeURIComponent(k), decodeURIComponent(v)]
+      } catch {
+        return [k, v]
+      }
+    })
+    .sort((a, b) => (a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0])))
+  return pairs.length > 0
+    ? `${path}?${pairs.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join('&')}`
+    : path
+}
+
+/** 读取当前栈顶页面规范化路由；单测或异常场景下安全返回空串 */
+function getCurrentNormalizedRoute(): string {
+  try {
+    if (typeof Taro.getCurrentPages !== 'function') return ''
+    const pages = Taro.getCurrentPages()
+    if (!Array.isArray(pages) || pages.length === 0) return ''
+    const top: any = pages[pages.length - 1]
+    const route = String(top?.route || top?.$taroPath || '').trim()
+    if (!route) return ''
+    const [basePath, existingQuery] = route.split('?')
+    if (existingQuery) {
+      return normalizeMiniRoute(`/${basePath.replace(/^\/+/, '')}?${existingQuery}`)
+    }
+    const opts = top?.options && typeof top.options === 'object' ? top.options : null
+    const entries = opts
+      ? Object.entries(opts).filter(([k, v]) => k !== '$taroTimestamp' && v !== undefined && v !== null)
+      : []
+    const qs = entries
+      .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`)
+      .join('&')
+    return normalizeMiniRoute(`/${basePath.replace(/^\/+/, '')}${qs ? `?${qs}` : ''}`)
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * 通用安全路由跳转（首击即时响应原则）：
+ * 1) redirect/reLaunch 目标与当前栈顶页面完全一致时直接忽略，零重建零闪烁；
+ * 2) 第 1 次点击 0ms 立即发起跳转；路由执行中或 300ms 冷却窗内的后续连点直接丢弃，不排队补跳。
+ */
+function safeMiniProgramNavigate(
+  openType: 'reLaunch' | 'redirect' | 'navigate',
+  targetUrl: string,
+  fallbackLabel = '页面'
+): void {
+  const normalizedTarget = normalizeMiniRoute(targetUrl)
+  const currentRoute = getCurrentNormalizedRoute()
+  // 同页点击（例如点击当前已高亮的底部 Tab）直接忽略
+  if ((openType === 'redirect' || openType === 'reLaunch') && currentRoute && normalizedTarget === currentRoute) {
+    return
+  }
+
+  const now = Date.now()
+  if (navInFlight || (lastAsyncNavAt > 0 && now - lastAsyncNavAt < NAV_THROTTLE_MS)) {
+    // 路由过渡期或防连点冷却窗内：直接丢弃后续连点，保持首击即时响应手感
+    return
+  }
+
+  // 先置飞行锁再调用微信路由，避免 complete 同步触发造成竞态
+  navInFlight = true
+  let released = false
+  const releaseLock = () => {
+    if (released) return
+    released = true
+    if (navUnlockTimer) {
+      if (typeof clearTimeout === 'function') {
+        clearTimeout(navUnlockTimer)
+      }
+      navUnlockTimer = null
+    }
+    navInFlight = false
+  }
+
+  let maybePromise: any
+  try {
+    if (openType === 'reLaunch') {
+      maybePromise = Taro.reLaunch({
+        url: targetUrl,
+        complete: releaseLock
+      })
+    } else if (openType === 'redirect') {
+      maybePromise = Taro.redirectTo({
+        url: targetUrl,
+        complete: releaseLock
+      })
+    } else {
+      maybePromise = Taro.navigateTo({
+        url: targetUrl,
+        fail: (err) => {
+          console.warn(`${fallbackLabel} navigateTo 失败，尝试以 redirectTo 打开:`, err)
+          Taro.redirectTo({
+            url: targetUrl,
+            fail: (reErr) => {
+              console.error(`${fallbackLabel} redirectTo 亦失败:`, reErr)
+            },
+            complete: releaseLock
+          })
+        },
+        success: releaseLock
+      })
+    }
+  } catch (err) {
+    releaseLock()
+    console.error(`${fallbackLabel}路由调用异常:`, err)
+    return
+  }
+
+  // 非 Promise（同步单测桩）直接释放不设冷却；真机异步路由记录时间戳并设 300ms 兜底解锁
+  if (!maybePromise || typeof maybePromise.then !== 'function') {
+    releaseLock()
+    return
+  }
+  lastAsyncNavAt = now
+  if (!released) {
+    if (typeof setTimeout === 'function') {
+      navUnlockTimer = setTimeout(releaseLock, NAV_THROTTLE_MS)
+    }
+    Promise.resolve(maybePromise).then(releaseLock, releaseLock)
+  }
+}
+
 /**
  * 统一万能交互动作执行上下文
  */
@@ -1344,12 +1490,24 @@ export async function dispatchAction(action?: BlockAction | BlockAction[], conte
       if (payload.title && typeof Taro.setNavigationBarTitle === 'function') {
         await Taro.setNavigationBarTitle({ title: String(payload.title) })
       }
-      const frontColor = payload.front_color || payload.frontColor
-      const backgroundColor = payload.background_color || payload.backgroundColor
+      const rawFront = String(payload.front_color || payload.frontColor || '').trim().toLowerCase()
+      const rawBg = String(payload.background_color || payload.backgroundColor || '').trim().toLowerCase()
+      // 微信小程序严格要求 frontColor 仅支持 #ffffff / #000000，backgroundColor 必须为 6 位 #rrggbb
+      const frontColor = (rawFront === '#ffffff' || rawFront === '#fff' || rawFront === 'white')
+        ? '#ffffff'
+        : ((rawFront === '#000000' || rawFront === '#000' || rawFront === 'black') ? '#000000' : '')
+      const expandHex = (hex: string): string => {
+        if (/^#[0-9a-f]{6}$/.test(hex)) return hex
+        if (/^#[0-9a-f]{3}$/.test(hex)) {
+          return `#${hex[1]}${hex[1]}${hex[2]}${hex[2]}${hex[3]}${hex[3]}`
+        }
+        return ''
+      }
+      const backgroundColor = expandHex(rawBg)
       if (frontColor && backgroundColor && typeof Taro.setNavigationBarColor === 'function') {
         await Taro.setNavigationBarColor({
-          frontColor: String(frontColor),
-          backgroundColor: String(backgroundColor),
+          frontColor,
+          backgroundColor,
           animation: payload.animation
         } as any)
       }
@@ -1424,17 +1582,11 @@ export async function dispatchAction(action?: BlockAction | BlockAction[], conte
           }
         }
         if (openType === 'reLaunch') {
-          Taro.reLaunch({ url: targetUrl })
+          safeMiniProgramNavigate('reLaunch', targetUrl, '分包页面')
         } else if (openType === 'redirect') {
-          Taro.redirectTo({ url: targetUrl })
+          safeMiniProgramNavigate('redirect', targetUrl, '分包页面')
         } else {
-          Taro.navigateTo({
-            url: targetUrl,
-            fail: (err) => {
-              console.warn('分包页面 navigateTo 失败，尝试以 redirectTo 打开:', err)
-              Taro.redirectTo({ url: targetUrl })
-            }
-          })
+          safeMiniProgramNavigate('navigate', targetUrl, '分包页面')
         }
         break
       }
@@ -1475,22 +1627,11 @@ export async function dispatchAction(action?: BlockAction | BlockAction[], conte
         : `/pages/dynamic/index?${queryParts.join('&')}`
 
       if (openType === 'reLaunch') {
-        Taro.reLaunch({ url: targetUrl })
+        safeMiniProgramNavigate('reLaunch', targetUrl, '动态页面')
       } else if (openType === 'redirect') {
-        Taro.redirectTo({ url: targetUrl })
+        safeMiniProgramNavigate('redirect', targetUrl, '动态页面')
       } else {
-        Taro.navigateTo({
-          url: targetUrl,
-          fail: (err) => {
-            console.warn('动态页面 navigateTo 失败，尝试以 redirectTo 打开:', err)
-            Taro.redirectTo({
-              url: targetUrl,
-              fail: (reErr) => {
-                console.error('动态页面 redirectTo 亦失败:', reErr)
-              }
-            })
-          }
-        })
+        safeMiniProgramNavigate('navigate', targetUrl, '动态页面')
       }
       break
     }

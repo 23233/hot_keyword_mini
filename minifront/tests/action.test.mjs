@@ -1030,3 +1030,54 @@ test('纯 2.0 回归：appStore.patch 高频增量更新保留未变化 queue/cu
   assert.equal(emitCount, 1)
   unsub()
 })
+
+test('通用路由首击节流：同页重复点击跳过，首击即时响应且冷却期内连点直接丢弃不二次补跳', async () => {
+  const redirectHistory = []
+  let resolveFirst = null
+  let currentTop = { route: 'pages/dynamic/index', options: { page_id: 'profile' } }
+
+  const { dispatchAction } = loadActions({
+    taro: {
+      getCurrentPages: () => [currentTop],
+      redirectTo: (opts) => {
+        redirectHistory.push(opts.url)
+        return new Promise((resolve) => {
+          if (redirectHistory.length === 1) {
+            resolveFirst = () => {
+              currentTop = { route: 'pages/dynamic/index', options: { page_id: 'game_hub' } }
+              opts.complete?.()
+              resolve()
+            }
+          } else {
+            currentTop = { route: 'pages/dynamic/index', options: { page_id: 'music_home' } }
+            opts.complete?.()
+            resolve()
+          }
+        })
+      }
+    }
+  })
+
+  // 1. 当前已在 profile，再点 profile 应直接忽略，不触发无意义重建
+  await dispatchAction({ type: 'redirect', payload: { page_id: 'profile' } }, {})
+  assert.equal(redirectHistory.length, 0, '同页重复 redirect 不得触发 redirectTo')
+
+  // 2. 快速连点 3 个 Tab：第 1 下 game_hub 立即响应，后续 2 下在过渡/冷却期内直接丢弃
+  await dispatchAction({ type: 'redirect', payload: { page_id: 'game_hub' } }, {})
+  await dispatchAction({ type: 'redirect', payload: { page_id: 'profile' } }, {})
+  await dispatchAction({ type: 'redirect', payload: { page_id: 'music_home' } }, {})
+  assert.deepEqual(redirectHistory, ['/pages/dynamic/index?page_id=game_hub'], '首击立即响应，后续连点直接丢弃')
+
+  // 首个跳转完成后也不会触发任何多余的二次补跳
+  resolveFirst()
+  await new Promise((r) => setTimeout(r, 20))
+  assert.deepEqual(redirectHistory, ['/pages/dynamic/index?page_id=game_hub'], '不得排队二次补跳')
+
+  // 3. 冷却期（300ms）结束后，下一次正常点击立即响应
+  await new Promise((r) => setTimeout(r, 310))
+  await dispatchAction({ type: 'redirect', payload: { page_id: 'music_home' } }, {})
+  assert.deepEqual(redirectHistory, [
+    '/pages/dynamic/index?page_id=game_hub',
+    '/pages/dynamic/index?page_id=music_home'
+  ])
+})
