@@ -8,6 +8,7 @@ const appConfig: Record<string, any> = {
     'pages/dynamic/index',
     'pages/webview/index'
   ],
+  lazyCodeLoading: 'requiredComponents',
   __usePrivacyCheck__: true,
   window: {
     backgroundColor: '#f5f5f7',
