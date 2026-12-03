@@ -23,6 +23,35 @@ const UNSAFE_DATA_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 // 页面 ID 安全白名单正则，防止路径穿越或异常路由注入
 const SAFE_PAGE_ID_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/
 
+// 通用进程级 SWR 页面协议缓存：切 Tab 或回访页面 0ms 瞬开呈现结构，同时后台静默热更最新协议
+const PAGE_PROTOCOL_CACHE_MAX = 60
+const PAGE_PROTOCOL_CACHE_TTL_MS = 5 * 60 * 1000
+const pageProtocolCache = new Map<string, { envelope: PageResponseEnvelope; cachedAt: number }>()
+// 记住当前租户最近主题（默认浅色 light_clean），加载期零黑屏闪烁且同样兼容深色租户
+let lastKnownTenantTheme = 'light_clean'
+
+function getCachedPageEnvelope(cacheKey: string): PageResponseEnvelope | null {
+  const entry = pageProtocolCache.get(cacheKey)
+  if (!entry) return null
+  if (Date.now() - entry.cachedAt > PAGE_PROTOCOL_CACHE_TTL_MS) {
+    pageProtocolCache.delete(cacheKey)
+    return null
+  }
+  return entry.envelope
+}
+
+function setCachedPageEnvelope(cacheKey: string, env: PageResponseEnvelope) {
+  if (!env?.page) return
+  if (env.page.theme) {
+    lastKnownTenantTheme = env.page.theme
+  }
+  if (pageProtocolCache.size >= PAGE_PROTOCOL_CACHE_MAX) {
+    const oldestKey = pageProtocolCache.keys().next().value
+    if (oldestKey) pageProtocolCache.delete(oldestKey)
+  }
+  pageProtocolCache.set(cacheKey, { envelope: env, cachedAt: Date.now() })
+}
+
 // 进程级只读 $env 缓存，优先使用新版拆分 API 替代已废弃的 getSystemInfoSync
 interface ReadonlyEnvSnapshot {
   platform: string
@@ -384,28 +413,64 @@ export default function SDUIPageContainer({
     }
   }, [envSnapshot, pageId, routerParams, setBlockState, updateDataSource, updateState])
 
-  // 拉取服务端动态页面协议
-  const fetchPageProtocol = useCallback(async () => {
+  // 拉取服务端动态页面协议（支持 SWR 进程缓存瞬开 + 后台无感热更）
+  const fetchPageProtocol = useCallback(async (forceRefresh = false) => {
     const protocolEpoch = ++protocolEpochRef.current
     // 重拉协议前递增数据源世代号并重置局部状态，避免旧请求回写污染
     dataFetchEpochRef.current += 1
     setPageState({})
     setBlockStates({})
-    try {
-      setLoading(true)
+
+    const queryEntries = Object.entries(routerParams)
+      .filter(([k]) => k !== 'page_id')
+      .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`)
+    const queryStr = queryEntries.length > 0 ? `?${queryEntries.join('&')}` : ''
+    const protocolUrl = `/api/v1/page/${encodeURIComponent(pageId)}${queryStr}`
+    const cacheKey = `${pageId}${queryStr}`
+    const cachedEnv = !forceRefresh ? getCachedPageEnvelope(cacheKey) : null
+
+    const applyNavBarFromEnvelope = (env: PageResponseEnvelope) => {
+      if (env?.page?.title) {
+        Promise.resolve(Taro.setNavigationBarTitle({ title: env.page.title })).catch(() => {})
+      }
+      try {
+        const isLightTheme = (env?.page?.theme || lastKnownTenantTheme) === 'light_clean'
+        Promise.resolve(
+          Taro.setNavigationBarColor({
+            frontColor: isLightTheme ? '#000000' : '#ffffff',
+            backgroundColor: isLightTheme ? '#ffffff' : '#0b0b0e'
+          })
+        ).catch(() => {})
+      } catch {
+        // 个别运行端不支持动态修改状态栏前景色时静默降级
+      }
+    }
+
+    let servedFromCache = false
+    if (cachedEnv && !cachedEnv.page?.require_auth) {
+      // 命中有效协议缓存：0ms 立即渲染页面结构与导航栏，并立即并发拉取最新数据源，消除切页/切 Tab 停顿
+      servedFromCache = true
+      setEnvelope(cachedEnv)
+      setDataSourceValues({})
       setErrorMsg('')
       setAuthRequired(false)
+      setLoading(false)
+      applyNavBarFromEnvelope(cachedEnv)
+      void fetchOnLoadDataSources(cachedEnv)
+    }
 
-      const queryEntries = Object.entries(routerParams)
-        .filter(([k]) => k !== 'page_id')
-        .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`)
-      const queryStr = queryEntries.length > 0 ? `?${queryEntries.join('&')}` : ''
+    try {
+      if (!servedFromCache) {
+        setLoading(true)
+        setErrorMsg('')
+        setAuthRequired(false)
+      }
 
       const beforeToken = getStoredSession()?.access_token || ''
-      const protocolUrl = `/api/v1/page/${encodeURIComponent(pageId)}${queryStr}`
       let res = await request<PageResponseEnvelope>({
         url: protocolUrl,
-        method: 'GET'
+        method: 'GET',
+        silent: servedFromCache
       })
       if (unmountedRef.current || protocolEpochRef.current !== protocolEpoch) return
 
@@ -430,33 +495,35 @@ export default function SDUIPageContainer({
         }
       }
 
+      setCachedPageEnvelope(cacheKey, res)
+
+      if (servedFromCache) {
+        // 后台 SWR 校验：若协议版本或内容已更新则无感热更新，未变化时不打断正在展示的数据
+        const cachedPageAny = cachedEnv?.page as any
+        const nextPageAny = res?.page as any
+        const sameRev =
+          cachedPageAny?.revision !== undefined &&
+          nextPageAny?.revision !== undefined &&
+          cachedPageAny.revision === nextPageAny.revision &&
+          cachedPageAny?.updated_at === nextPageAny?.updated_at &&
+          JSON.stringify(cachedEnv?.page?.blocks || []) === JSON.stringify(res?.page?.blocks || [])
+        if (!sameRev) {
+          setEnvelope(res)
+          applyNavBarFromEnvelope(res)
+          void fetchOnLoadDataSources(res)
+        }
+        return
+      }
+
       setEnvelope(res)
       setDataSourceValues({})
-
-      // 动态设置小程序导航栏标题与状态栏前景色（白底主题确保状态栏文字为黑色清晰可读）
-      if (res?.page?.title) {
-        Promise.resolve(
-          Taro.setNavigationBarTitle({
-            title: res.page.title
-          })
-        ).catch(() => {})
-      }
-      try {
-        const isLightTheme = res?.page?.theme === 'light_clean'
-        Promise.resolve(
-          Taro.setNavigationBarColor({
-            frontColor: isLightTheme ? '#000000' : '#ffffff',
-            backgroundColor: isLightTheme ? '#ffffff' : '#0b0b0e'
-          })
-        ).catch(() => {})
-      } catch {
-        // 个别运行端不支持动态修改状态栏前景色时静默降级
-      }
+      applyNavBarFromEnvelope(res)
 
       // 页面协议加载完成后并行拉取 on_load 声明式数据源
       void fetchOnLoadDataSources(res)
     } catch (err: any) {
       if (unmountedRef.current || protocolEpochRef.current !== protocolEpoch) return
+      if (servedFromCache) return
       console.error(`获取 SDUI 动态页面 ${pageId} 失败:`, err)
       if (err?.statusCode === 401 || (err?.message && String(err.message).includes('401'))) {
         setAuthRequired(true)
@@ -507,7 +574,7 @@ export default function SDUIPageContainer({
   // 支持微信小程序原生下拉刷新
   usePullDownRefresh(async () => {
     try {
-      await fetchPageProtocol()
+      await fetchPageProtocol(true)
     } finally {
       Taro.stopPullDownRefresh()
     }
@@ -556,7 +623,7 @@ export default function SDUIPageContainer({
   // 处理积木交互点击 (通过 Ref 读取最新 pageState / blockStates / mergedPageData，消除异步过期闭包脏读)
   const handleBlockAction = (action?: any, extraContext?: Record<string, any>) => {
     dispatchAction(action, {
-      refresh: fetchPageProtocol,
+      refresh: () => fetchPageProtocol(true),
       entity: envelope?.data,
       data: mergedPageDataRef.current,
       app: appStore.getSnapshot(),
@@ -587,7 +654,8 @@ export default function SDUIPageContainer({
     }
   }
 
-  const pageThemeClass = `theme-${envelope?.page?.theme || 'dark_glass'}`
+  const activeTheme = envelope?.page?.theme || lastKnownTenantTheme || 'light_clean'
+  const pageThemeClass = `theme-${activeTheme}`
   const themeClass = `dynamic-page-container ${pageThemeClass}`
   const pageTitle = envelope?.page?.title || defaultTitle
 
@@ -704,7 +772,7 @@ export default function SDUIPageContainer({
         backMode={pageLayout.navbar.backMode}
         isTabRoot={hasFixedBottomNav}
         loading={loading}
-        theme={envelope?.page?.theme || 'dark_glass'}
+        theme={activeTheme}
         fontScale={fontScale}
       />
 
@@ -757,7 +825,7 @@ export default function SDUIPageContainer({
             <Text className="error-emoji">⚠️</Text>
             <Text className="error-title">页面加载失败</Text>
             <Text className="error-desc">{errorMsg}</Text>
-            <View className="retry-btn" onClick={fetchPageProtocol}>
+            <View className="retry-btn" onClick={() => fetchPageProtocol(true)}>
               <Text>重新加载</Text>
             </View>
           </View>

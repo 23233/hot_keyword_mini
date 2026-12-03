@@ -782,7 +782,10 @@ async function consumeSubscribeRequest(
 
     if (acceptedCount > 0) {
       if (onAcceptActions.length > 0) {
-        if ((await dispatchEvents({ tap: onAcceptActions }, 'tap', finalContext)) === false) {
+        if (isSilent && onCompleteActions.length > 0) {
+          // 搭便车静默累次模式：不让后台 HTTP 累次上报阻塞主业务跳转，彻底消除点击后停留 1~2 秒才翻页的卡顿
+          void dispatchEvents({ tap: onAcceptActions }, 'tap', finalContext).catch(() => {})
+        } else if ((await dispatchEvents({ tap: onAcceptActions }, 'tap', finalContext)) === false) {
           actionSuccess = false
         }
       } else if (onSuccessActions.length > 0) {

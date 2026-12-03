@@ -10,10 +10,11 @@ const appConfig: Record<string, any> = {
   ],
   __usePrivacyCheck__: true,
   window: {
+    backgroundColor: '#f5f5f7',
     backgroundTextStyle: 'dark',
-    navigationBarBackgroundColor: '#000000',
+    navigationBarBackgroundColor: '#ffffff',
     navigationBarTitleText: '',
-    navigationBarTextStyle: 'white',
+    navigationBarTextStyle: 'black',
     navigationStyle: 'custom'
   }
 }

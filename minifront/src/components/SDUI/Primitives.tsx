@@ -737,11 +737,19 @@ export const IconPrimitive: React.FC<PrimitiveProps> = ({ block, onAction, conte
   }
 
   const glyph = BUILTIN_ICONS[name] || '✦'
+  const glyphStyle: React.CSSProperties = { ...style }
+  if (!glyphStyle.fontSize && typeof glyphStyle.width === 'string') {
+    const m = glyphStyle.width.match(/^(\d+(?:\.\d+)?)(rpx|px)$/i)
+    if (m) {
+      const scaled = Math.round(Number(m[1]) * 0.88)
+      if (scaled > 0) glyphStyle.fontSize = `${scaled}${m[2]}`
+    }
+  }
   return (
     <View
       id={block.id}
       className="sdui-p sdui-p-icon sdui-ico-glyph"
-      style={style}
+      style={glyphStyle}
       onClick={clickable ? (e) => { e.stopPropagation(); onAction?.(block.action) } : undefined}
     >
       <Text className="sdui-ico-char">{glyph}</Text>
@@ -962,6 +970,51 @@ function colorWithAlpha(rawColor: string, alpha: number): string {
   return c
 }
 
+/** 将主色向白色混合提亮，用于柱状图顶浅底深竖向渐变 */
+function lightenHexColor(rawColor: string, ratio = 0.42): string {
+  const c = String(rawColor || '#188df0').trim()
+  if (!c.startsWith('#')) return c
+  const hex = c.slice(1)
+  let r = 24
+  let g = 141
+  let b = 240
+  if (hex.length === 3) {
+    r = parseInt(hex[0] + hex[0], 16)
+    g = parseInt(hex[1] + hex[1], 16)
+    b = parseInt(hex[2] + hex[2], 16)
+  } else if (hex.length >= 6) {
+    r = parseInt(hex.slice(0, 2), 16)
+    g = parseInt(hex.slice(2, 4), 16)
+    b = parseInt(hex.slice(4, 6), 16)
+  }
+  if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) return c
+  const nr = Math.min(255, Math.round(r + (255 - r) * ratio))
+  const ng = Math.min(255, Math.round(g + (255 - g) * ratio))
+  const nb = Math.min(255, Math.round(b + (255 - b) * ratio))
+  return `rgb(${nr}, ${ng}, ${nb})`
+}
+
+/** 格式化图表 Tooltip 数值（保留万/亿可读精度，小整数完整展示） */
+function formatTooltipValue(val: number): string {
+  if (!Number.isFinite(val)) return '0'
+  const abs = Math.abs(val)
+  const trim = (n: number, digits = 2): string => n.toFixed(digits).replace(/\.?0+$/, '')
+  if (abs >= 100000000) return `${trim(val / 100000000, 2)}亿`
+  if (abs >= 10000) return `${trim(val / 10000, 1)}万`
+  return Number.isInteger(val) ? String(val) : trim(val, 1)
+}
+
+interface ChartGeometryMeta {
+  width: number
+  height: number
+  padLeft: number
+  padTop: number
+  plotW: number
+  plotH: number
+  count: number
+  isBarLike: boolean
+}
+
 /** 将图表高度配置解析为安全 px 数值（兼容数字、"240px"、"200rpx"，杜绝 NaN） */
 function resolveChartHeightPx(rawHeight: any, fallbackPx = 180): number {
   if (typeof rawHeight === 'number' && Number.isFinite(rawHeight) && rawHeight > 0) {
@@ -1007,13 +1060,17 @@ export const ChartPrimitive: React.FC<PrimitiveProps> = ({ block, context }) => 
   const allSeries = useMemo(() => normalizeChartSeries(props.series, palette), [props.series, palette])
   const [hiddenIndices, setHiddenIndices] = useState<Record<number, boolean>>({})
   const [chartImgUrl, setChartImgUrl] = useState<string>('')
+  const [activeTipIdx, setActiveTipIdx] = useState<number | null>(null)
+  const [chartMeta, setChartMeta] = useState<ChartGeometryMeta | null>(null)
+  const chartMetaRef = useRef<ChartGeometryMeta | null>(null)
   const seriesResetSignature = useMemo(
     () => JSON.stringify(allSeries.map((s) => s.name)),
     [allSeries]
   )
-  // 切换数据源/系列结构时重置图例隐藏状态，避免新数据源被旧索引误隐藏
+  // 切换数据源/系列结构时重置图例隐藏状态与 Tooltip 选中态，避免新数据源被旧索引误隐藏
   useEffect(() => {
     setHiddenIndices({})
+    setActiveTipIdx(null)
   }, [seriesResetSignature])
   const activeSeries = useMemo(() => allSeries.filter((_, idx) => !hiddenIndices[idx]), [allSeries, hiddenIndices])
   const hasData = allSeries.some((s) => s.data.length > 0)
@@ -1022,6 +1079,7 @@ export const ChartPrimitive: React.FC<PrimitiveProps> = ({ block, context }) => 
     () => `sdui_chart_${`${loopPrefix}${String(block.id || 'c')}`.replace(/[^a-zA-Z0-9_-]/g, '_')}`,
     [block.id, loopPrefix]
   )
+  const stageId = `${canvasId}_stage`
   const pageTheme = String(context?.page?.theme || '')
   const chartTitle = props.title ? String(props.title).trim() : ''
   const yAxisName = props.y_axis_name ? String(props.y_axis_name).trim() : ''
@@ -1129,21 +1187,40 @@ export const ChartPrimitive: React.FC<PrimitiveProps> = ({ block, context }) => 
       let logMinExp = 1
       let logMaxExp = 5
       if (isLogScale) {
+        let minPos = Number.POSITIVE_INFINITY
+        activeSeries.forEach((s) => {
+          s.data.forEach((v) => {
+            if (v > 0 && v < minPos) minPos = v
+          })
+        })
         const rawMaxVal = Math.max(10, maxLeft)
-        logMaxExp = Math.max(2, Math.ceil(Math.log10(rawMaxVal)))
-        logMinExp = 1
+        logMinExp = minPos > 0 && minPos < 10 ? 0 : 1
+        logMaxExp = Math.max(logMinExp + 2, Math.ceil(Math.log10(rawMaxVal)))
       }
       const valueToRatio = (rawVal: number, axisMax: number): number => {
         const v = Math.max(0, rawVal)
         if (isLogScale) {
           if (v <= 0) return 0
-          const exp = Math.log10(Math.max(10, v))
-          return Math.max(0, Math.min(1, (exp - logMinExp) / Math.max(1, logMaxExp - logMinExp)))
+          const baseMin = Math.pow(10, logMinExp)
+          const exp = Math.log10(Math.max(baseMin, v))
+          return Math.max(0.03, Math.min(1, (exp - logMinExp) / Math.max(1, logMaxExp - logMinExp)))
         }
         return axisMax > 0 ? Math.max(0, Math.min(1, v / axisMax)) : 0
       }
 
-      const gridSteps = isLogScale ? Math.max(1, logMaxExp - logMinExp) : 4
+      const expSpan = Math.max(1, logMaxExp - logMinExp)
+      // 对数坐标跨度超过 4 阶时按步长 2 智能抽稀刻度（每 100 倍标一格），防止纵轴挤满 8 行标签
+      const logTickStep = isLogScale && expSpan > 4 ? 2 : 1
+      const logTicks: number[] = []
+      if (isLogScale) {
+        for (let e = logMinExp; e <= logMaxExp; e += logTickStep) {
+          logTicks.push(e)
+        }
+        if (logTicks[logTicks.length - 1] !== logMaxExp) {
+          logTicks.push(logMaxExp)
+        }
+      }
+      const gridSteps = 4
       maxLeft = computeNiceAxisMax(maxLeft, 4)
       maxRight = computeNiceAxisMax(maxRight, 4)
       ctx.strokeStyle = gridColor
@@ -1151,24 +1228,50 @@ export const ChartPrimitive: React.FC<PrimitiveProps> = ({ block, context }) => 
       ctx.font = '10px sans-serif'
       ctx.fillStyle = labelColor
       ctx.textBaseline = 'middle'
-      for (let step = 0; step <= gridSteps; step++) {
-        const ratio = step / gridSteps
-        const y = padTop + plotH * (1 - ratio)
-        ctx.beginPath()
-        ctx.moveTo(padLeft, y)
-        ctx.lineTo(padLeft + plotW, y)
-        ctx.stroke()
-        ctx.textAlign = 'right'
-        const tickVal = isLogScale ? Math.pow(10, logMinExp + step) : maxLeft * ratio
-        ctx.fillText(formatAxisTick(tickVal), padLeft - 6, y)
-        if (chartType === 'dual_axis') {
-          ctx.textAlign = 'left'
-          ctx.fillText(formatAxisTick(maxRight * ratio), padLeft + plotW + 6, y)
+      if (isLogScale) {
+        logTicks.forEach((expVal) => {
+          const ratio = (expVal - logMinExp) / expSpan
+          const y = padTop + plotH * (1 - ratio)
+          ctx.beginPath()
+          ctx.moveTo(padLeft, y)
+          ctx.lineTo(padLeft + plotW, y)
+          ctx.stroke()
+          ctx.textAlign = 'right'
+          ctx.fillText(formatAxisTick(Math.pow(10, expVal)), padLeft - 6, y)
+        })
+      } else {
+        for (let step = 0; step <= gridSteps; step++) {
+          const ratio = step / gridSteps
+          const y = padTop + plotH * (1 - ratio)
+          ctx.beginPath()
+          ctx.moveTo(padLeft, y)
+          ctx.lineTo(padLeft + plotW, y)
+          ctx.stroke()
+          ctx.textAlign = 'right'
+          ctx.fillText(formatAxisTick(maxLeft * ratio), padLeft - 6, y)
+          if (chartType === 'dual_axis') {
+            ctx.textAlign = 'left'
+            ctx.fillText(formatAxisTick(maxRight * ratio), padLeft + plotW + 6, y)
+          }
         }
       }
 
       const maxLabels = Math.max(2, Math.floor(plotW / 44))
       const isBarLike = chartType === 'bar' || chartType === 'stacked_bar'
+      const nextMeta: ChartGeometryMeta = {
+        width,
+        height: drawHeight,
+        padLeft,
+        padTop,
+        plotW,
+        plotH,
+        count,
+        isBarLike
+      }
+      chartMetaRef.current = nextMeta
+      if (!cancelled) {
+        setChartMeta(nextMeta)
+      }
       const labelStep = isBarLike && count <= 8 ? 1 : Math.max(1, Math.ceil(count / maxLabels))
       const labelSlotW = plotW / count
       ctx.textAlign = 'center'
@@ -1182,7 +1285,7 @@ export const ChartPrimitive: React.FC<PrimitiveProps> = ({ block, context }) => 
 
       if (chartType === 'stacked_bar') {
         const slotW = plotW / count
-        const barW = Math.max(6, Math.min(28, slotW * 0.56))
+        const barW = Math.max(6, Math.min(36, slotW * 0.58))
         for (let i = 0; i < count; i++) {
           let accH = 0
           activeSeries.forEach((s, sIdx) => {
@@ -1199,15 +1302,34 @@ export const ChartPrimitive: React.FC<PrimitiveProps> = ({ block, context }) => 
       const barSeries = activeSeries.filter((s) => chartType === 'bar' || (chartType === 'dual_axis' && s.type === 'bar'))
       if (barSeries.length > 0) {
         const slotW = plotW / count
-        const groupW = Math.min(36, slotW * 0.68)
-        const singleW = Math.max(4, groupW / barSeries.length - 2)
+        // 单系列柱宽对齐 ECharts barWidth 60% 视觉饱满度，多系列自动分组防拥挤
+        const groupW = barSeries.length === 1
+          ? Math.min(60, slotW * 0.62)
+          : Math.min(48, slotW * 0.72)
+        const singleW = Math.max(4, barSeries.length === 1 ? groupW : groupW / barSeries.length - 2)
         barSeries.forEach((s, bIdx) => {
           const axisMax = chartType === 'dual_axis' && s.y_axis_index === 1 ? maxRight : maxLeft
-          ctx.fillStyle = s.color || palette[bIdx % palette.length]
+          const baseColor = s.color || palette[bIdx % palette.length]
           for (let i = 0; i < count; i++) {
             const h = valueToRatio(s.data[i] ?? 0, axisMax) * plotH
+            if (h <= 0) continue
             const x = padLeft + i * slotW + (slotW - groupW) / 2 + bIdx * (singleW + 2)
-            ctx.fillRect(x, padTop + plotH - h, singleW, h)
+            const yTop = padTop + plotH - h
+            const barGrad = ctx.createLinearGradient(0, yTop, 0, padTop + plotH)
+            barGrad.addColorStop(0, lightenHexColor(baseColor, 0.38))
+            barGrad.addColorStop(0.55, baseColor)
+            barGrad.addColorStop(1, baseColor)
+            ctx.fillStyle = barGrad
+            const r = Math.min(4, singleW / 3, h / 2)
+            ctx.beginPath()
+            ctx.moveTo(x, padTop + plotH)
+            ctx.lineTo(x, yTop + r)
+            ctx.quadraticCurveTo(x, yTop, x + r, yTop)
+            ctx.lineTo(x + singleW - r, yTop)
+            ctx.quadraticCurveTo(x + singleW, yTop, x + singleW, yTop + r)
+            ctx.lineTo(x + singleW, padTop + plotH)
+            ctx.closePath()
+            ctx.fill()
           }
         })
       }
@@ -1324,6 +1446,34 @@ export const ChartPrimitive: React.FC<PrimitiveProps> = ({ block, context }) => 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [chartType, canvasId, hasData, height, pageTheme, dataSignature])
 
+  const tooltipMeta = useMemo(() => {
+    if (activeTipIdx === null || chartType === 'pie') return null
+    const meta = chartMeta || chartMetaRef.current
+    if (!meta || activeTipIdx < 0 || activeTipIdx >= meta.count) return null
+    const guideX = meta.isBarLike
+      ? meta.padLeft + (activeTipIdx + 0.5) * (meta.plotW / meta.count)
+      : (meta.count === 1 ? meta.padLeft + meta.plotW / 2 : meta.padLeft + (activeTipIdx / (meta.count - 1)) * meta.plotW)
+    const placeRight = guideX < meta.width * 0.55
+    return {
+      label: xAxis[activeTipIdx] || `${activeTipIdx + 1}`,
+      guideX,
+      padTop: meta.padTop,
+      plotH: meta.plotH,
+      width: meta.width,
+      placeRight,
+      items: activeSeries.map((s) => ({
+        name: s.name,
+        color: s.color,
+        valueText: formatTooltipValue(s.data[activeTipIdx] ?? 0)
+      }))
+    }
+  }, [activeTipIdx, activeSeries, chartMeta, chartType, xAxis])
+
+  const hitIndices = useMemo(() => {
+    if (chartType === 'pie' || !chartMeta || chartMeta.count <= 0) return [] as number[]
+    return Array.from({ length: chartMeta.count }, (_, idx) => idx)
+  }, [chartMeta, chartType])
+
   const shouldShowLegend = props.show_legend === true || (props.show_legend !== false && allSeries.length > 1)
   const wrapperStyle: React.CSSProperties = {
     display: 'flex',
@@ -1352,7 +1502,11 @@ export const ChartPrimitive: React.FC<PrimitiveProps> = ({ block, context }) => 
               ))}
             </View>
           )}
-          <View style={{ width: '100%', height: heightStyle, position: 'relative', flexShrink: 0, overflow: 'hidden' }}>
+          <View
+            id={stageId}
+            className="sdui-chart-stage"
+            style={{ width: '100%', height: heightStyle }}
+          >
             {chartImgUrl ? (
               <Image
                 src={chartImgUrl}
@@ -1370,6 +1524,64 @@ export const ChartPrimitive: React.FC<PrimitiveProps> = ({ block, context }) => 
                   : { width: '100%', height: '100%', display: 'block' }
               }
             />
+            {/* 精准分列透明交互热区：0ms 同步命中任意柱子/折线节点/X轴标签，不依赖平台坐标差异 */}
+            {chartMeta && hitIndices.length > 0 ? (
+              <View
+                style={{
+                  position: 'absolute',
+                  left: `${chartMeta.padLeft}px`,
+                  top: `${chartMeta.padTop}px`,
+                  width: `${chartMeta.plotW}px`,
+                  height: `${chartMeta.plotH + 24}px`,
+                  display: 'flex',
+                  flexDirection: 'row',
+                  zIndex: 6
+                }}
+              >
+                {hitIndices.map((idx) => (
+                  <View
+                    key={`hit_${idx}`}
+                    id={`${stageId}_col_${idx}`}
+                    style={{ flex: 1, height: '100%' }}
+                    onClick={(ev) => {
+                      ev?.stopPropagation?.()
+                      setActiveTipIdx((prev) => (prev === idx ? null : idx))
+                    }}
+                  />
+                ))}
+              </View>
+            ) : null}
+            {tooltipMeta ? (
+              <>
+                <View
+                  className="sdui-chart-guide-line"
+                  style={{
+                    left: `${tooltipMeta.guideX}px`,
+                    top: `${tooltipMeta.padTop}px`,
+                    height: `${tooltipMeta.plotH}px`
+                  }}
+                />
+                <View
+                  className="sdui-chart-tooltip"
+                  style={
+                    tooltipMeta.placeRight
+                      ? { left: `${Math.min(tooltipMeta.guideX + 10, tooltipMeta.width - 130)}px` }
+                      : { right: `${Math.max(8, tooltipMeta.width - tooltipMeta.guideX + 10)}px` }
+                  }
+                >
+                  <Text className="sdui-chart-tooltip-title">{tooltipMeta.label}</Text>
+                  {tooltipMeta.items.map((item, i) => (
+                    <View key={`${item.name}_${i}`} className="sdui-chart-tooltip-row">
+                      <View className="sdui-chart-tooltip-left">
+                        <View className="sdui-chart-tooltip-dot" style={{ backgroundColor: item.color }} />
+                        <Text className="sdui-chart-tooltip-name">{item.name}</Text>
+                      </View>
+                      <Text className="sdui-chart-tooltip-val">{item.valueText}</Text>
+                    </View>
+                  ))}
+                </View>
+              </>
+            ) : null}
           </View>
         </>
       )}

@@ -62,13 +62,13 @@
   align-self: flex-end; margin-bottom: 4rpx;
 }
 .sdui-ico-user::before {
-  content: ''; position: absolute; top: 3rpx; width: 10rpx; height: 10rpx;
-  border: 2.5rpx solid currentColor; border-radius: 50%; box-sizing: border-box;
+  content: ''; position: absolute; top: 14%; width: 36%; height: 36%;
+  border: 3rpx solid currentColor; border-radius: 50%; box-sizing: border-box;
 }
 .sdui-ico-user::after {
-  content: ''; position: absolute; bottom: 2rpx; width: 18rpx; height: 9rpx;
-  border: 2.5rpx solid currentColor; border-bottom: none;
-  border-radius: 12rpx 12rpx 0 0; box-sizing: border-box;
+  content: ''; position: absolute; bottom: 12%; width: 68%; height: 34%;
+  border: 3rpx solid currentColor; border-bottom: none;
+  border-radius: 20rpx 20rpx 0 0; box-sizing: border-box;
 }
 
 // 弹层原语（基于 RootPortal，支持 center / bottom / top 三种定位与底部安全区）
@@ -104,7 +104,7 @@
   to { transform: rotate(360deg); }
 }
 
-// 图表原语图例与空态
+// 图表原语图例、交互 Tooltip 与空态
 .sdui-p-chart { display: flex; flex-direction: column; width: 100%; }
 .sdui-chart-title { display: block; text-align: center; font-size: 26rpx; font-weight: 500; color: #333333; margin-bottom: 10rpx; }
 .sdui-chart-legend { display: flex; flex-wrap: wrap; justify-content: center; gap: 16rpx; margin-bottom: 12rpx; }
@@ -113,6 +113,29 @@
   &.is-muted { opacity: 0.35; }
 }
 .sdui-chart-legend-dot { width: 14rpx; height: 14rpx; border-radius: 50%; }
+.sdui-chart-stage { position: relative; width: 100%; flex-shrink: 0; overflow: hidden; }
+.sdui-chart-guide-line {
+  position: absolute; width: 2rpx; background: rgba(24, 141, 240, 0.45);
+  pointer-events: none; z-index: 4;
+}
+.sdui-chart-tooltip {
+  position: absolute; top: 12rpx; z-index: 8; min-width: 180rpx; max-width: 340rpx;
+  padding: 14rpx 18rpx; border-radius: 14rpx;
+  background: rgba(20, 22, 28, 0.9); color: #ffffff;
+  box-shadow: 0 8rpx 24rpx rgba(0, 0, 0, 0.18); pointer-events: none;
+}
+.sdui-chart-tooltip-title {
+  display: block; font-size: 22rpx; font-weight: 600; color: rgba(255, 255, 255, 0.92);
+  margin-bottom: 8rpx; padding-bottom: 6rpx; border-bottom: 1rpx solid rgba(255, 255, 255, 0.16);
+}
+.sdui-chart-tooltip-row {
+  display: flex; flex-direction: row; align-items: center; justify-content: space-between;
+  gap: 14rpx; margin-top: 4rpx;
+}
+.sdui-chart-tooltip-left { display: flex; flex-direction: row; align-items: center; gap: 8rpx; min-width: 0; }
+.sdui-chart-tooltip-dot { width: 12rpx; height: 12rpx; border-radius: 50%; flex-shrink: 0; }
+.sdui-chart-tooltip-name { font-size: 21rpx; color: rgba(255, 255, 255, 0.82); }
+.sdui-chart-tooltip-val { font-size: 22rpx; font-weight: 700; color: #ffffff; flex-shrink: 0; }
 .sdui-chart-empty { display: block; text-align: center; padding: 40rpx 0; font-size: 24rpx; color: #999999; }
 
 // 未知原语 / 深度熔断 / 错误边界兜底提示

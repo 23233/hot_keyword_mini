@@ -314,9 +314,9 @@ func gttBottomNavBlock(idPrefix, activeKey string) models.BlockItem {
 		}
 		children = append(children, S2View(
 			idPrefix+"_tab_"+tab.Key,
-			"flex-1 flex flex-col items-center justify-center gap-[4rpx] py-[6rpx]",
-			S2Icon(idPrefix+"_tab_ico_"+tab.Key, tab.Icon, "w-[36rpx] h-[36rpx] "+colorTW).Build(),
-			S2Text(idPrefix+"_tab_lbl_"+tab.Key, tab.Label, "text-[20rpx] leading-[1.2] "+colorTW+" "+fontTW).Build(),
+			"flex-1 flex flex-col items-center justify-center gap-[6rpx] py-[6rpx]",
+			S2Icon(idPrefix+"_tab_ico_"+tab.Key, tab.Icon, "w-[48rpx] h-[48rpx] text-[44rpx] "+colorTW).Build(),
+			S2Text(idPrefix+"_tab_lbl_"+tab.Key, tab.Label, "text-[24rpx] leading-[1.2] "+colorTW+" "+fontTW).Build(),
 		).WithActiveTW("opacity-80").WithAction(&models.BlockAction{
 			Type:    "redirect",
 			Payload: map[string]interface{}{"page_id": tab.Key},
@@ -324,7 +324,7 @@ func gttBottomNavBlock(idPrefix, activeKey string) models.BlockItem {
 	}
 	return S2View(
 		idPrefix+"_bottom_nav",
-		"fixed bottom-[0] left-[0] right-[0] z-[50] flex flex-row items-center justify-around bg-white border-t-[1rpx] border-[#eceef2] pt-[12rpx] pb-[28rpx]",
+		"fixed bottom-[0] left-[0] right-[0] z-[50] flex flex-row items-center justify-around bg-white border-t-[1rpx] border-[#eceef2] pt-[14rpx] pb-[34rpx]",
 		children...,
 	).WithProps(map[string]interface{}{
 		"fixed":         true,
@@ -2389,7 +2389,7 @@ func buildGTTPageSpecs() []gttPageSpec {
 			DataSources: []models.PageDataSource{
 				{Key: "results", Upstream: "gtt_analytics", Path: "/mini_analysis/u/analyze_song", Method: "GET", Trigger: "on_load", Query: map[string]interface{}{"query": "{{$query.q | default:$query.song_id | default:$query.query}}"}},
 				{Key: "me", Upstream: "gtt_analytics", Path: "/mini/u/info", Method: "GET", Trigger: "on_load", Optional: true},
-				{Key: "fav_check", Upstream: "gtt_analytics", Path: "/mini_analysis/u/favorite/check", Method: "GET", Trigger: "on_load", Optional: true, Query: map[string]interface{}{
+				{Key: "fav_check", Upstream: "gtt_analytics", Path: "/mini_analysis/u/favorite/is", Method: "GET", Trigger: "on_load", Optional: true, Query: map[string]interface{}{
 					"type":      "song",
 					"target_id": "{{$query.q | default:$query.song_id | default:$query.query}}",
 				}},
@@ -2410,7 +2410,7 @@ func buildGTTPageSpecs() []gttPageSpec {
 							"type":      "song",
 							"target_id": "{{$data.results.song_id | default:$query.song_id | default:$query.q}}",
 						}, "", false,
-							*gttQueryAction("/mini_analysis/u/favorite/check", "GET", map[string]interface{}{
+							*gttQueryAction("/mini_analysis/u/favorite/is", "GET", map[string]interface{}{
 								"type":      "song",
 								"target_id": "{{$data.results.song_id | default:$query.song_id | default:$query.q}}",
 							}, "fav_check", true),
@@ -2427,7 +2427,7 @@ func buildGTTPageSpecs() []gttPageSpec {
 							"type":      "song",
 							"target_id": "{{$data.results.song_id | default:$query.song_id | default:$query.q}}",
 						}, "", false,
-							*gttQueryAction("/mini_analysis/u/favorite/check", "GET", map[string]interface{}{
+							*gttQueryAction("/mini_analysis/u/favorite/is", "GET", map[string]interface{}{
 								"type":      "song",
 								"target_id": "{{$data.results.song_id | default:$query.song_id | default:$query.q}}",
 							}, "fav_check", true),
@@ -2688,7 +2688,7 @@ func buildGTTPageSpecs() []gttPageSpec {
 				{Key: "pl_stat", Upstream: "gtt_analytics", Path: "/mini_analysis/u/playlist/detail_analyze", Method: "GET", Trigger: "on_load", Query: map[string]interface{}{"playlist_id": "{{$query.playlist_id | default:$query.id | default:$query.q}}", "q": "{{$query.q}}"}},
 				{Key: "me", Upstream: "gtt_analytics", Path: "/mini/u/info", Method: "GET", Trigger: "on_load", Optional: true},
 				{Key: "export_status", Upstream: "gtt_analytics", Path: "/mini_analysis/u/playlist_export/status", Method: "GET", Trigger: "on_load", Optional: true},
-				{Key: "fav_check", Upstream: "gtt_analytics", Path: "/mini_analysis/u/favorite/check", Method: "GET", Trigger: "on_load", Optional: true, Query: map[string]interface{}{
+				{Key: "fav_check", Upstream: "gtt_analytics", Path: "/mini_analysis/u/favorite/is", Method: "GET", Trigger: "on_load", Optional: true, Query: map[string]interface{}{
 					"type":      "playlist",
 					"target_id": "{{$query.playlist_id | default:$query.id | default:$query.q}}",
 				}},
@@ -2712,7 +2712,7 @@ func buildGTTPageSpecs() []gttPageSpec {
 								"type":      "playlist",
 								"target_id": "{{$data.pl_stat.playlist_id | default:$query.playlist_id | default:$query.id}}",
 							}, "", false,
-								*gttQueryAction("/mini_analysis/u/favorite/check", "GET", map[string]interface{}{
+								*gttQueryAction("/mini_analysis/u/favorite/is", "GET", map[string]interface{}{
 									"type":      "playlist",
 									"target_id": "{{$data.pl_stat.playlist_id | default:$query.playlist_id | default:$query.id}}",
 								}, "fav_check", true),
@@ -2729,7 +2729,7 @@ func buildGTTPageSpecs() []gttPageSpec {
 								"type":      "playlist",
 								"target_id": "{{$data.pl_stat.playlist_id | default:$query.playlist_id | default:$query.id}}",
 							}, "", false,
-								*gttQueryAction("/mini_analysis/u/favorite/check", "GET", map[string]interface{}{
+								*gttQueryAction("/mini_analysis/u/favorite/is", "GET", map[string]interface{}{
 									"type":      "playlist",
 									"target_id": "{{$data.pl_stat.playlist_id | default:$query.playlist_id | default:$query.id}}",
 								}, "fav_check", true),
@@ -2768,7 +2768,7 @@ func buildGTTPageSpecs() []gttPageSpec {
 						S2Button("pa_contact_btn", "获取联系方式", "w-full h-[68rpx] rounded-full bg-[#07c160] text-white text-[25rpx] font-semibold flex items-center justify-center mt-[6rpx]").
 							WithActiveTW("opacity-85").
 							WithAction(gttPostAction("/mini_analysis/u/playlist/contact", map[string]interface{}{
-								"playlist_id": "{{$data.pl_stat.playlist_id | default:$query.playlist_id | default:$query.id}}",
+								"id": "{{$data.pl_stat.playlist_id | default:$query.playlist_id | default:$query.id}}",
 							}, "", false, models.BlockAction{Type: "toast", Payload: map[string]interface{}{"text": "已发送需求"}})).Build(),
 					).Build(),
 				).Build(),
@@ -2791,11 +2791,11 @@ func buildGTTPageSpecs() []gttPageSpec {
 					}).Build(),
 					S2View(
 						"pa_core_nums",
-						"grid grid-cols-4 gap-[8rpx] pt-[10rpx] border-t-[1rpx] border-[#f2f3f5]",
-						S2View("pa_cn_1", "flex flex-col items-center", S2Text("pa_cn_1k", "总播放量", "text-[20rpx] text-[#8e8e93]").Build(), S2Text("pa_cn_1v", "{{$data.pl_stat.play_count | format_wan}}", "text-[24rpx] font-bold text-[#101114]").Build()).Build(),
-						S2View("pa_cn_2", "flex flex-col items-center", S2Text("pa_cn_2k", "订阅数", "text-[20rpx] text-[#8e8e93]").Build(), S2Text("pa_cn_2v", "{{$data.pl_stat.subscribed_count | format_wan}}", "text-[24rpx] font-bold text-[#101114]").Build()).Build(),
-						S2View("pa_cn_3", "flex flex-col items-center", S2Text("pa_cn_3k", "分享数", "text-[20rpx] text-[#8e8e93]").Build(), S2Text("pa_cn_3v", "{{$data.pl_stat.share_count | default:'0'}}", "text-[24rpx] font-bold text-[#101114]").Build()).Build(),
-						S2View("pa_cn_4", "flex flex-col items-center", S2Text("pa_cn_4k", "评论数", "text-[20rpx] text-[#8e8e93]").Build(), S2Text("pa_cn_4v", "{{$data.pl_stat.comment_count | default:'0'}}", "text-[24rpx] font-bold text-[#101114]").Build()).Build(),
+						"w-full grid grid-cols-4 gap-[8rpx] pt-[14rpx] border-t-[1rpx] border-[#f2f3f5]",
+						S2View("pa_cn_1", "w-full flex flex-col items-center justify-center text-center gap-[4rpx]", S2Text("pa_cn_1k", "总播放量", "text-[20rpx] text-[#8e8e93] text-center").Build(), S2Text("pa_cn_1v", "{{$data.pl_stat.play_count | format_wan}}", "text-[24rpx] font-bold text-[#101114] text-center").Build()).Build(),
+						S2View("pa_cn_2", "w-full flex flex-col items-center justify-center text-center gap-[4rpx]", S2Text("pa_cn_2k", "订阅数", "text-[20rpx] text-[#8e8e93] text-center").Build(), S2Text("pa_cn_2v", "{{$data.pl_stat.subscribed_count | format_wan}}", "text-[24rpx] font-bold text-[#101114] text-center").Build()).Build(),
+						S2View("pa_cn_3", "w-full flex flex-col items-center justify-center text-center gap-[4rpx]", S2Text("pa_cn_3k", "分享数", "text-[20rpx] text-[#8e8e93] text-center").Build(), S2Text("pa_cn_3v", "{{$data.pl_stat.share_count | default:'0'}}", "text-[24rpx] font-bold text-[#101114] text-center").Build()).Build(),
+						S2View("pa_cn_4", "w-full flex flex-col items-center justify-center text-center gap-[4rpx]", S2Text("pa_cn_4k", "评论数", "text-[20rpx] text-[#8e8e93] text-center").Build(), S2Text("pa_cn_4v", "{{$data.pl_stat.comment_count | default:'0'}}", "text-[24rpx] font-bold text-[#101114] text-center").Build()).Build(),
 					).Build(),
 				).Build(),
 				// 4. 增量数据（较前一日）2x2 淡绿网格卡
