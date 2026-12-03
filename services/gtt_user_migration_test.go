@@ -61,6 +61,41 @@ func TestLoadGTTLegacyUsersFromFile(t *testing.T) {
 	}
 }
 
+// TestFilterAndPreviewGTTLegacyUsers 验证 -phone-only（覆盖全部绑定手机号用户、不局限 VIP）筛选与预演统计。
+func TestFilterAndPreviewGTTLegacyUsers(t *testing.T) {
+	records := []GTTLegacyUserRecord{
+		{UID: "u1", OpenID: "ox_1", TelPhone: "13800000001", IsVIP: true},
+		{UID: "u2", OpenID: "ox_2", TelPhone: "13800000002", IsVIP: false},
+		{UID: "u3", OpenID: "", TelPhone: "13800000003", IsVIP: false},
+		{UID: "u4", OpenID: "ox_4", TelPhone: "", IsVIP: true},
+		{UID: "u5", OpenID: "ox_5", TelPhone: "   ", IsVIP: false},
+		{UID: "", OpenID: "", TelPhone: "13800000006", IsVIP: false},
+	}
+
+	phoneOnly := FilterGTTLegacyUsers(records, GTTLegacyFetchOptions{PhoneOnly: true})
+	if len(phoneOnly) != 4 {
+		t.Fatalf("PhoneOnly 应保留 4 条绑定手机号记录（含 1 条缺 uid 待预演识别），实际=%d", len(phoneOnly))
+	}
+
+	preview := BuildGTTLegacyMigrationPreview("wx65fe7dea9481f691", "gtt_analytics", phoneOnly)
+	if preview.Total != 4 || preview.ValidCount != 3 || preview.PhoneBoundCount != 3 ||
+		preview.VIPCount != 1 || preview.NonVIPCount != 2 ||
+		preview.WithOpenIDCount != 2 || preview.PhonePlaceholderCount != 1 ||
+		preview.InvalidSkippedCount != 1 {
+		t.Fatalf("预演统计不符合预期: %+v", preview)
+	}
+
+	vipAndPhone := FilterGTTLegacyUsers(records, GTTLegacyFetchOptions{PhoneOnly: true, VIPOnly: true})
+	if len(vipAndPhone) != 1 || vipAndPhone[0].UID != "u1" {
+		t.Fatalf("PhoneOnly+VIPOnly 应只保留 u1，实际=%+v", vipAndPhone)
+	}
+
+	specific := FilterGTTLegacyUsers(records, GTTLegacyFetchOptions{Phones: []string{" 13800000002 "}})
+	if len(specific) != 1 || specific[0].UID != "u2" {
+		t.Fatalf("按指定手机号筛选应只保留 u2，实际=%+v", specific)
+	}
+}
+
 // TestGTTUserMigrationPG 在真实 PostgreSQL 临时库上验证：
 // 1) 导入 3 个线上老 VIP 用户（含仅手机号记录）幂等写入 PG；
 // 2) 重复导入幂等更新不重号；

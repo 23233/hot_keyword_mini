@@ -53,7 +53,41 @@ type GTTLegacyUserRecord struct {
 	UserType string `json:"user_type,omitempty" bson:"-"`
 }
 
-// GTTUserMigrationReport 汇总一次老 VIP 用户批量幂等迁移的结果。
+// GTTLegacyFetchOptions 描述拉取或筛选歌推推老用户时的过滤条件。
+type GTTLegacyFetchOptions struct {
+	// 是否仅筛选已绑定手机号（tel_phone 非空）的用户（不局限 VIP）。
+	PhoneOnly bool `json:"phone_only"`
+	// 是否仅筛选 VIP 用户。
+	VIPOnly bool `json:"vip_only"`
+	// 可选：仅筛选指定手机号列表。
+	Phones []string `json:"phones,omitempty"`
+}
+
+// GTTLegacyMigrationPreview 汇总老用户迁移演练（dry-run）的分类统计。
+type GTTLegacyMigrationPreview struct {
+	// 目标小程序 AppID。
+	AppID string `json:"app_id"`
+	// 目标上游别名。
+	Upstream string `json:"upstream"`
+	// 符合筛选条件的总记录数。
+	Total int `json:"total"`
+	// 具备合法 uid 且至少有 open_id 或手机号的可导入记录数。
+	ValidCount int `json:"valid_count"`
+	// 已绑定手机号的合法记录数。
+	PhoneBoundCount int `json:"phone_bound_count"`
+	// 其中 VIP 用户数。
+	VIPCount int `json:"vip_count"`
+	// 其中非 VIP 用户数。
+	NonVIPCount int `json:"non_vip_count"`
+	// 具备原 open_id（同 AppID 下可零感知静默恢复）的记录数。
+	WithOpenIDCount int `json:"with_open_id_count"`
+	// 缺少 open_id、将以 phone:<手机号> 占位等待绑定认领的记录数。
+	PhonePlaceholderCount int `json:"phone_placeholder_count"`
+	// 缺少 uid 或同时缺少 open_id/tel_phone 预计跳过的记录数。
+	InvalidSkippedCount int `json:"invalid_skipped_count"`
+}
+
+// GTTUserMigrationReport 汇总一次老用户批量幂等迁移的结果。
 type GTTUserMigrationReport struct {
 	// 目标小程序 AppID。
 	AppID string `json:"app_id"`
@@ -67,6 +101,8 @@ type GTTUserMigrationReport struct {
 	Updated int `json:"updated"`
 	// 跳过无效记录数。
 	Skipped int `json:"skipped"`
+	// 迁移成功记录中已绑定手机号用户数。
+	PhoneBoundCount int `json:"phone_bound_count"`
 	// 迁移记录中 VIP 用户数。
 	VIPCount int `json:"vip_count"`
 	// 跳过的明细原因。
@@ -229,6 +265,11 @@ func ImportGTTLegacyUsers(appID, upstream string, records []GTTLegacyUserRecord)
 				if userType == "" {
 					userType = "analysis"
 				}
+				// 清洗 MongoDB 非指针 time.Time 可能写入的零值时间，避免落库为 0001-01-01
+				vipExpireAt := rec.VIPExpireTime
+				if vipExpireAt != nil && vipExpireAt.IsZero() {
+					vipExpireAt = nil
+				}
 
 				if !hasByUID && !hasByOpenID {
 					link := models.UpstreamUserLink{
@@ -241,7 +282,7 @@ func ImportGTTLegacyUsers(appID, upstream string, records []GTTLegacyUserRecord)
 						UpstreamUserType: userType,
 						NickName:         strings.TrimSpace(rec.NickName),
 						IsVIP:            rec.IsVIP,
-						VIPExpireAt:      rec.VIPExpireTime,
+						VIPExpireAt:      vipExpireAt,
 						AccessSummary:    string(summaryJSON),
 						CreatedAt:        now,
 						UpdatedAt:        now,
@@ -270,7 +311,7 @@ func ImportGTTLegacyUsers(appID, upstream string, records []GTTLegacyUserRecord)
 						existing.NickName = strings.TrimSpace(rec.NickName)
 					}
 					existing.IsVIP = rec.IsVIP
-					existing.VIPExpireAt = rec.VIPExpireTime
+					existing.VIPExpireAt = vipExpireAt
 					existing.AccessSummary = string(summaryJSON)
 					existing.UpdatedAt = now
 					if err := tx.Save(&existing).Error; err != nil {
@@ -279,6 +320,9 @@ func ImportGTTLegacyUsers(appID, upstream string, records []GTTLegacyUserRecord)
 					report.Updated++
 				}
 
+				if phone != "" {
+					report.PhoneBoundCount++
+				}
 				if rec.IsVIP {
 					report.VIPCount++
 				}
@@ -476,8 +520,82 @@ func LoadGTTLegacyUsersFromFile(filePath string) ([]GTTLegacyUserRecord, error) 
 	return list, nil
 }
 
-// FetchGTTLegacyUsersFromMongo 只读连接歌推推 MongoDB gtt_user 集合拉取老用户（支持仅拉 VIP 或指定手机号）。
+// FilterGTTLegacyUsers 按给定选项在内存中筛选歌推推老用户记录（支持仅已绑手机号、仅 VIP 及指定手机号列表）。
+func FilterGTTLegacyUsers(records []GTTLegacyUserRecord, opts GTTLegacyFetchOptions) []GTTLegacyUserRecord {
+	phoneSet := make(map[string]struct{}, len(opts.Phones))
+	for _, p := range opts.Phones {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			phoneSet[trimmed] = struct{}{}
+		}
+	}
+	if !opts.PhoneOnly && !opts.VIPOnly && len(phoneSet) == 0 {
+		return records
+	}
+	filtered := make([]GTTLegacyUserRecord, 0, len(records))
+	for _, rec := range records {
+		phone := strings.TrimSpace(rec.TelPhone)
+		if opts.PhoneOnly && phone == "" {
+			continue
+		}
+		if opts.VIPOnly && !rec.IsVIP {
+			continue
+		}
+		if len(phoneSet) > 0 {
+			if _, ok := phoneSet[phone]; !ok {
+				continue
+			}
+		}
+		filtered = append(filtered, rec)
+	}
+	return filtered
+}
+
+// BuildGTTLegacyMigrationPreview 生成老用户迁移预演统计，不读写 PostgreSQL。
+func BuildGTTLegacyMigrationPreview(appID, upstream string, records []GTTLegacyUserRecord) GTTLegacyMigrationPreview {
+	preview := GTTLegacyMigrationPreview{
+		AppID:    strings.TrimSpace(appID),
+		Upstream: strings.TrimSpace(upstream),
+		Total:    len(records),
+	}
+	if preview.Upstream == "" {
+		preview.Upstream = "gtt_analytics"
+	}
+	for _, rec := range records {
+		uid := strings.TrimSpace(rec.UID)
+		openID := strings.TrimSpace(rec.OpenID)
+		phone := strings.TrimSpace(rec.TelPhone)
+		if uid == "" || (openID == "" && phone == "") {
+			preview.InvalidSkippedCount++
+			continue
+		}
+		preview.ValidCount++
+		if phone != "" {
+			preview.PhoneBoundCount++
+		}
+		if rec.IsVIP {
+			preview.VIPCount++
+		} else {
+			preview.NonVIPCount++
+		}
+		if openID != "" {
+			preview.WithOpenIDCount++
+		} else {
+			preview.PhonePlaceholderCount++
+		}
+	}
+	return preview
+}
+
+// FetchGTTLegacyUsersFromMongo 只读连接歌推推 MongoDB gtt_user 集合拉取老用户（兼容旧签名）。
 func FetchGTTLegacyUsersFromMongo(ctx context.Context, mongoURI, dbName string, vipOnly bool, phones []string) ([]GTTLegacyUserRecord, error) {
+	return FetchGTTLegacyUsersFromMongoWithOptions(ctx, mongoURI, dbName, GTTLegacyFetchOptions{
+		VIPOnly: vipOnly,
+		Phones:  phones,
+	})
+}
+
+// FetchGTTLegacyUsersFromMongoWithOptions 只读连接歌推推 MongoDB gtt_user 集合按选项拉取老用户（支持仅已绑手机号、仅 VIP、指定手机号）。
+func FetchGTTLegacyUsersFromMongoWithOptions(ctx context.Context, mongoURI, dbName string, opts GTTLegacyFetchOptions) ([]GTTLegacyUserRecord, error) {
 	if strings.TrimSpace(mongoURI) == "" || strings.TrimSpace(dbName) == "" {
 		return nil, errors.New("mongo_uri 与 mongo_db 不能为空")
 	}
@@ -492,22 +610,38 @@ func FetchGTTLegacyUsersFromMongo(ctx context.Context, mongoURI, dbName string, 
 	}()
 
 	filter := bson.M{}
-	if vipOnly {
+	if opts.VIPOnly {
 		filter["is_vip"] = true
 	}
-	if len(phones) > 0 {
-		cleanPhones := make([]string, 0, len(phones))
-		for _, p := range phones {
-			if t := strings.TrimSpace(p); t != "" {
-				cleanPhones = append(cleanPhones, t)
-			}
-		}
-		if len(cleanPhones) > 0 {
-			filter["tel_phone"] = bson.M{"$in": cleanPhones}
+	cleanPhones := make([]string, 0, len(opts.Phones))
+	for _, p := range opts.Phones {
+		if t := strings.TrimSpace(p); t != "" {
+			cleanPhones = append(cleanPhones, t)
 		}
 	}
+	if len(cleanPhones) > 0 {
+		filter["tel_phone"] = bson.M{"$in": cleanPhones}
+	} else if opts.PhoneOnly {
+		// 仅筛选已绑定手机号的老用户（不局限 VIP）
+		filter["tel_phone"] = bson.M{"$exists": true, "$nin": []interface{}{"", nil}}
+	}
 
-	cursor, err := client.Database(dbName).Collection("gtt_user").Find(ctx, filter)
+	// 只投影迁移需要的非敏感字段，避免拉取不必要的历史大字段
+	findOpts := options.Find().SetProjection(bson.M{
+		"uid":                    1,
+		"open_id":                1,
+		"union_id":               1,
+		"tel_phone":              1,
+		"nick_name":              1,
+		"avatar_url":             1,
+		"is_vip":                 1,
+		"vip_expire_time":        1,
+		"access_list.name":       1,
+		"access_list.start_time": 1,
+		"access_list.expire_time": 1,
+	})
+
+	cursor, err := client.Database(dbName).Collection("gtt_user").Find(ctx, filter, findOpts)
 	if err != nil {
 		return nil, fmt.Errorf("查询 MongoDB gtt_user 失败: %w", err)
 	}
@@ -524,5 +658,6 @@ func FetchGTTLegacyUsersFromMongo(ctx context.Context, mongoURI, dbName string, 
 	if err := cursor.Err(); err != nil {
 		return nil, fmt.Errorf("遍历 MongoDB gtt_user 游标失败: %w", err)
 	}
-	return records, nil
+	// Go 侧二次清洗（例如剔除仅包含空白字符的 tel_phone）
+	return FilterGTTLegacyUsers(records, opts), nil
 }
