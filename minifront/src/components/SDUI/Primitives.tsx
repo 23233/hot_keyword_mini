@@ -687,7 +687,8 @@ const BUILTIN_ICONS: Record<string, string> = {
   upload: '⇪',
   chart: '▮',
   user: '◉',
-  heart: '♥',
+  heart: '♡',
+  'heart-filled': '♥',
   close: '✕',
   check: '✓',
   music: '♪',
@@ -722,8 +723,8 @@ export const IconPrimitive: React.FC<PrimitiveProps> = ({ block, onAction, conte
 
   const name = String(props.name || 'sparkle').toLowerCase()
 
-  // 纯 CSS 锐利几何图标：caret-down / chevron-right / back / close / check / play / pause / search
-  const cssGeometric = new Set(['caret-down', 'chevron-right', 'back', 'close', 'check', 'play', 'pause', 'search'])
+  // 纯 CSS 锐利几何图标：caret-down / chevron-right / back / close / check / play / pause / search / chart / user
+  const cssGeometric = new Set(['caret-down', 'chevron-right', 'back', 'close', 'check', 'play', 'pause', 'search', 'chart', 'user'])
   if (cssGeometric.has(name)) {
     return (
       <View
@@ -911,12 +912,54 @@ function normalizeChartSeries(rawSeries: any, palette: string[]): ChartSeriesIte
     }))
 }
 
+/** 计算整洁的坐标轴上限刻度（对齐 1/2/2.5/5/10 步进，杜绝出现 196.9万 这类毛刺刻度） */
+function computeNiceAxisMax(rawMax: number, steps = 4): number {
+  if (!Number.isFinite(rawMax) || rawMax <= 0) return 10
+  const roughStep = rawMax / steps
+  const mag = Math.pow(10, Math.floor(Math.log10(roughStep)))
+  const norm = roughStep / mag
+  let niceNorm = 10
+  if (norm <= 1) niceNorm = 1
+  else if (norm <= 2) niceNorm = 2
+  else if (norm <= 2.5) niceNorm = 2.5
+  else if (norm <= 5) niceNorm = 5
+  return niceNorm * mag * steps
+}
+
 function formatAxisTick(val: number): string {
   const abs = Math.abs(val)
-  if (abs >= 100000000) return `${(val / 100000000).toFixed(1)}亿`
-  if (abs >= 10000) return `${(val / 10000).toFixed(1)}万`
-  if (abs >= 1000) return `${(val / 1000).toFixed(1)}k`
-  return Number.isInteger(val) ? String(val) : val.toFixed(1)
+  const trimZero = (n: number, digits = 1): string => {
+    const s = n.toFixed(digits)
+    return s.replace(/\.0+$/, '')
+  }
+  if (abs >= 100000000) return `${trimZero(val / 100000000)}亿`
+  if (abs >= 10000) return `${trimZero(val / 10000)}万`
+  if (abs >= 1000) return `${trimZero(val / 1000)}k`
+  return Number.isInteger(val) ? String(val) : trimZero(val)
+}
+
+/** 将 #RGB / #RRGGBB 转为微信 Canvas 2D 100% 兼容的 rgba(r,g,b,a) */
+function colorWithAlpha(rawColor: string, alpha: number): string {
+  const c = String(rawColor || '#0A84FF').trim()
+  if (c.startsWith('#')) {
+    const hex = c.slice(1)
+    if (hex.length === 3) {
+      const r = parseInt(hex[0] + hex[0], 16)
+      const g = parseInt(hex[1] + hex[1], 16)
+      const b = parseInt(hex[2] + hex[2], 16)
+      if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) {
+        return `rgba(${r}, ${g}, ${b}, ${alpha})`
+      }
+    } else if (hex.length >= 6) {
+      const r = parseInt(hex.slice(0, 2), 16)
+      const g = parseInt(hex.slice(2, 4), 16)
+      const b = parseInt(hex.slice(4, 6), 16)
+      if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) {
+        return `rgba(${r}, ${g}, ${b}, ${alpha})`
+      }
+    }
+  }
+  return c
 }
 
 /** 将图表高度配置解析为安全 px 数值（兼容数字、"240px"、"200rpx"，杜绝 NaN） */
@@ -963,6 +1006,7 @@ export const ChartPrimitive: React.FC<PrimitiveProps> = ({ block, context }) => 
 
   const allSeries = useMemo(() => normalizeChartSeries(props.series, palette), [props.series, palette])
   const [hiddenIndices, setHiddenIndices] = useState<Record<number, boolean>>({})
+  const [chartImgUrl, setChartImgUrl] = useState<string>('')
   const seriesResetSignature = useMemo(
     () => JSON.stringify(allSeries.map((s) => s.name)),
     [allSeries]
@@ -979,13 +1023,21 @@ export const ChartPrimitive: React.FC<PrimitiveProps> = ({ block, context }) => 
     [block.id, loopPrefix]
   )
   const pageTheme = String(context?.page?.theme || '')
+  const chartTitle = props.title ? String(props.title).trim() : ''
+  const yAxisName = props.y_axis_name ? String(props.y_axis_name).trim() : ''
+  const fillArea = Boolean(props.area)
+  const yScale = String(props.y_scale || 'linear').toLowerCase() === 'log' ? 'log' : 'linear'
   const dataSignature = useMemo(
     () => JSON.stringify({
       x: xAxis,
       p: palette,
+      t: chartTitle,
+      yn: yAxisName,
+      a: fillArea,
+      ys: yScale,
       s: activeSeries.map((s) => ({ n: s.name, d: s.data, c: s.color, t: s.type, y: s.y_axis_index }))
     }),
-    [xAxis, palette, activeSeries]
+    [xAxis, palette, chartTitle, yAxisName, fillArea, yScale, activeSeries]
   )
 
   useEffect(() => {
@@ -998,14 +1050,24 @@ export const ChartPrimitive: React.FC<PrimitiveProps> = ({ block, context }) => 
       const isLight = pageTheme === 'light_clean'
       const gridColor = isLight ? 'rgba(29, 33, 41, 0.10)' : 'rgba(255, 255, 255, 0.14)'
       const labelColor = isLight ? '#4E5969' : 'rgba(255, 255, 255, 0.72)'
+      const titleColor = isLight ? '#333333' : '#FFFFFF'
+
+      if (chartTitle) {
+        ctx.fillStyle = titleColor
+        ctx.font = 'bold 13px sans-serif'
+        ctx.textAlign = 'center'
+        ctx.textBaseline = 'top'
+        ctx.fillText(chartTitle, width / 2, 6)
+      }
 
       if (chartType === 'pie') {
         const values = activeSeries.map((s) => Math.max(0, s.data[0] ?? 0))
         const total = values.reduce((acc, v) => acc + v, 0)
         if (total <= 0) return
+        const topOffset = chartTitle ? 24 : 0
         const cx = width / 2
-        const cy = drawHeight / 2
-        const outerR = Math.min(cx, cy) - 18
+        const cy = topOffset + (drawHeight - topOffset) / 2
+        const outerR = Math.min(cx, (drawHeight - topOffset) / 2) - 18
         const innerR = outerR * 0.56
         let startAngle = -Math.PI / 2
         activeSeries.forEach((s, i) => {
@@ -1030,13 +1092,21 @@ export const ChartPrimitive: React.FC<PrimitiveProps> = ({ block, context }) => 
         return
       }
 
-      const padLeft = 42
-      const padRight = chartType === 'dual_axis' ? 42 : 16
-      const padTop = 16
+      const padLeft = 52
+      const padRight = chartType === 'dual_axis' ? 52 : 16
+      const padTop = chartTitle ? (yAxisName ? 46 : 34) : (yAxisName ? 28 : 16)
       const padBottom = 28
       const plotW = Math.max(40, width - padLeft - padRight)
       const plotH = Math.max(40, drawHeight - padTop - padBottom)
       const count = Math.max(xAxis.length, ...activeSeries.map((s) => s.data.length), 1)
+
+      if (yAxisName) {
+        ctx.fillStyle = labelColor
+        ctx.font = '10px sans-serif'
+        ctx.textAlign = 'left'
+        ctx.textBaseline = 'top'
+        ctx.fillText(yAxisName, padLeft - 12, chartTitle ? 26 : 6)
+      }
 
       let maxLeft = 0
       let maxRight = 0
@@ -1055,10 +1125,27 @@ export const ChartPrimitive: React.FC<PrimitiveProps> = ({ block, context }) => 
           }
         })
       }
-      if (maxLeft <= 0) maxLeft = 10
-      if (maxRight <= 0) maxRight = 10
+      const isLogScale = yScale === 'log' && chartType !== 'stacked_bar' && chartType !== 'dual_axis'
+      let logMinExp = 1
+      let logMaxExp = 5
+      if (isLogScale) {
+        const rawMaxVal = Math.max(10, maxLeft)
+        logMaxExp = Math.max(2, Math.ceil(Math.log10(rawMaxVal)))
+        logMinExp = 1
+      }
+      const valueToRatio = (rawVal: number, axisMax: number): number => {
+        const v = Math.max(0, rawVal)
+        if (isLogScale) {
+          if (v <= 0) return 0
+          const exp = Math.log10(Math.max(10, v))
+          return Math.max(0, Math.min(1, (exp - logMinExp) / Math.max(1, logMaxExp - logMinExp)))
+        }
+        return axisMax > 0 ? Math.max(0, Math.min(1, v / axisMax)) : 0
+      }
 
-      const gridSteps = 4
+      const gridSteps = isLogScale ? Math.max(1, logMaxExp - logMinExp) : 4
+      maxLeft = computeNiceAxisMax(maxLeft, 4)
+      maxRight = computeNiceAxisMax(maxRight, 4)
       ctx.strokeStyle = gridColor
       ctx.lineWidth = 1
       ctx.font = '10px sans-serif'
@@ -1072,16 +1159,17 @@ export const ChartPrimitive: React.FC<PrimitiveProps> = ({ block, context }) => 
         ctx.lineTo(padLeft + plotW, y)
         ctx.stroke()
         ctx.textAlign = 'right'
-        ctx.fillText(formatAxisTick(maxLeft * ratio), padLeft - 6, y)
+        const tickVal = isLogScale ? Math.pow(10, logMinExp + step) : maxLeft * ratio
+        ctx.fillText(formatAxisTick(tickVal), padLeft - 6, y)
         if (chartType === 'dual_axis') {
           ctx.textAlign = 'left'
           ctx.fillText(formatAxisTick(maxRight * ratio), padLeft + plotW + 6, y)
         }
       }
 
-      const maxLabels = Math.max(2, Math.floor(plotW / 48))
-      const labelStep = Math.max(1, Math.ceil(count / maxLabels))
+      const maxLabels = Math.max(2, Math.floor(plotW / 44))
       const isBarLike = chartType === 'bar' || chartType === 'stacked_bar'
+      const labelStep = isBarLike && count <= 8 ? 1 : Math.max(1, Math.ceil(count / maxLabels))
       const labelSlotW = plotW / count
       ctx.textAlign = 'center'
       ctx.textBaseline = 'top'
@@ -1117,7 +1205,7 @@ export const ChartPrimitive: React.FC<PrimitiveProps> = ({ block, context }) => 
           const axisMax = chartType === 'dual_axis' && s.y_axis_index === 1 ? maxRight : maxLeft
           ctx.fillStyle = s.color || palette[bIdx % palette.length]
           for (let i = 0; i < count; i++) {
-            const h = (Math.max(0, s.data[i] ?? 0) / axisMax) * plotH
+            const h = valueToRatio(s.data[i] ?? 0, axisMax) * plotH
             const x = padLeft + i * slotW + (slotW - groupW) / 2 + bIdx * (singleW + 2)
             ctx.fillRect(x, padTop + plotH - h, singleW, h)
           }
@@ -1128,24 +1216,43 @@ export const ChartPrimitive: React.FC<PrimitiveProps> = ({ block, context }) => 
       lineSeries.forEach((s, lIdx) => {
         const axisMax = chartType === 'dual_axis' && s.y_axis_index === 1 ? maxRight : maxLeft
         const color = s.color || palette[lIdx % palette.length]
+        const pts: Array<{ x: number; y: number }> = []
+        for (let i = 0; i < count; i++) {
+          const x = count === 1 ? padLeft + plotW / 2 : padLeft + (i / (count - 1)) * plotW
+          const y = padTop + plotH - valueToRatio(s.data[i] ?? 0, axisMax) * plotH
+          pts.push({ x, y })
+        }
+        if (fillArea && pts.length > 1) {
+          ctx.save()
+          ctx.beginPath()
+          ctx.moveTo(pts[0].x, padTop + plotH)
+          pts.forEach((p) => ctx.lineTo(p.x, p.y))
+          ctx.lineTo(pts[pts.length - 1].x, padTop + plotH)
+          ctx.closePath()
+          const grad = ctx.createLinearGradient(0, padTop, 0, padTop + plotH)
+          grad.addColorStop(0, colorWithAlpha(color, 0.26))
+          grad.addColorStop(1, colorWithAlpha(color, 0.02))
+          ctx.fillStyle = grad
+          ctx.fill()
+          ctx.restore()
+        }
         ctx.strokeStyle = color
         ctx.lineWidth = 2
         ctx.beginPath()
-        for (let i = 0; i < count; i++) {
-          const x = count === 1 ? padLeft + plotW / 2 : padLeft + (i / (count - 1)) * plotW
-          const y = padTop + plotH - (Math.max(0, s.data[i] ?? 0) / axisMax) * plotH
-          if (i === 0) ctx.moveTo(x, y)
-          else ctx.lineTo(x, y)
-        }
+        pts.forEach((p, i) => {
+          if (i === 0) ctx.moveTo(p.x, p.y)
+          else ctx.lineTo(p.x, p.y)
+        })
         ctx.stroke()
-        ctx.fillStyle = color
-        for (let i = 0; i < count; i++) {
-          const x = count === 1 ? padLeft + plotW / 2 : padLeft + (i / (count - 1)) * plotW
-          const y = padTop + plotH - (Math.max(0, s.data[i] ?? 0) / axisMax) * plotH
+        pts.forEach((p) => {
           ctx.beginPath()
-          ctx.arc(x, y, 2.8, 0, Math.PI * 2)
+          ctx.arc(p.x, p.y, 3, 0, Math.PI * 2)
+          ctx.fillStyle = isLight ? '#FFFFFF' : '#1C1C1E'
           ctx.fill()
-        }
+          ctx.lineWidth = 1.8
+          ctx.strokeStyle = color
+          ctx.stroke()
+        })
       })
     }
 
@@ -1174,6 +1281,17 @@ export const ChartPrimitive: React.FC<PrimitiveProps> = ({ block, context }) => 
                 ctx.setTransform?.(1, 0, 0, 1, 0, 0)
                 ctx.scale(dpr, dpr)
                 drawOnContext(ctx, w, h)
+                // 将 Canvas 2D 绘制结果导出为标准图片展示，彻底杜绝微信小程序原生 Canvas 同层错位、弹窗穿透与离屏飘移
+                try {
+                  if (typeof canvas.toDataURL === 'function') {
+                    const dataUrl = String(canvas.toDataURL('image/png') || '')
+                    if (dataUrl.startsWith('data:image/') && !cancelled) {
+                      setChartImgUrl(dataUrl)
+                    }
+                  }
+                } catch {
+                  // 极老基础库不支持 toDataURL 时优雅降级继续显示原生 Canvas
+                }
                 return
               }
               // 低端机首帧 Canvas 节点尚未就绪时最多退避重试 3 次防白板
@@ -1206,14 +1324,22 @@ export const ChartPrimitive: React.FC<PrimitiveProps> = ({ block, context }) => 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [chartType, canvasId, hasData, height, pageTheme, dataSignature])
 
+  const shouldShowLegend = props.show_legend === true || (props.show_legend !== false && allSeries.length > 1)
+  const wrapperStyle: React.CSSProperties = {
+    display: 'flex',
+    flexDirection: 'column',
+    width: '100%',
+    ...containerStyle
+  }
+
   return (
-    <View id={block.id} className="sdui-p sdui-p-chart" style={containerStyle}>
+    <View id={block.id} className="sdui-p sdui-p-chart" style={wrapperStyle}>
       {!hasData ? (
         <Text className="sdui-chart-empty">{String(props.empty_text || '暂无图表数据')}</Text>
       ) : (
         <>
-          {props.show_legend !== false && allSeries.length > 0 && (
-            <View className="sdui-chart-legend">
+          {shouldShowLegend && allSeries.length > 0 && (
+            <View className="sdui-chart-legend" style={{ flexShrink: 0 }}>
               {allSeries.map((s, idx) => (
                 <View
                   key={`${s.name}_${idx}`}
@@ -1226,7 +1352,25 @@ export const ChartPrimitive: React.FC<PrimitiveProps> = ({ block, context }) => 
               ))}
             </View>
           )}
-          <Canvas id={canvasId} canvasId={canvasId} type="2d" style={{ width: '100%', height: heightStyle }} />
+          <View style={{ width: '100%', height: heightStyle, position: 'relative', flexShrink: 0, overflow: 'hidden' }}>
+            {chartImgUrl ? (
+              <Image
+                src={chartImgUrl}
+                mode="scaleToFill"
+                style={{ width: '100%', height: '100%', display: 'block' }}
+              />
+            ) : null}
+            <Canvas
+              id={canvasId}
+              canvasId={canvasId}
+              type="2d"
+              style={
+                chartImgUrl
+                  ? { position: 'fixed', left: '-9999px', top: '-9999px', width: '100%', height: heightStyle, opacity: 0, pointerEvents: 'none' }
+                  : { width: '100%', height: '100%', display: 'block' }
+              }
+            />
+          </View>
         </>
       )}
     </View>

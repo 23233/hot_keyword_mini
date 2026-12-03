@@ -53,6 +53,23 @@
   content: ''; position: absolute; width: 8rpx; height: 3rpx; background: currentColor;
   border-radius: 2rpx; transform: rotate(45deg); right: 2rpx; bottom: 4rpx;
 }
+.sdui-ico-chart::before {
+  content: ''; width: 5rpx; height: 10rpx; background: currentColor; border-radius: 2rpx;
+  align-self: flex-end; margin-bottom: 4rpx; margin-right: 3rpx; opacity: 0.55;
+}
+.sdui-ico-chart::after {
+  content: ''; width: 5rpx; height: 16rpx; background: currentColor; border-radius: 2rpx;
+  align-self: flex-end; margin-bottom: 4rpx;
+}
+.sdui-ico-user::before {
+  content: ''; position: absolute; top: 3rpx; width: 10rpx; height: 10rpx;
+  border: 2.5rpx solid currentColor; border-radius: 50%; box-sizing: border-box;
+}
+.sdui-ico-user::after {
+  content: ''; position: absolute; bottom: 2rpx; width: 18rpx; height: 9rpx;
+  border: 2.5rpx solid currentColor; border-bottom: none;
+  border-radius: 12rpx 12rpx 0 0; box-sizing: border-box;
+}
 
 // 弹层原语（基于 RootPortal，支持 center / bottom / top 三种定位与底部安全区）
 .sdui-p-modal-mask {
@@ -88,7 +105,9 @@
 }
 
 // 图表原语图例与空态
-.sdui-chart-legend { display: flex; flex-wrap: wrap; gap: 16rpx; margin-bottom: 12rpx; }
+.sdui-p-chart { display: flex; flex-direction: column; width: 100%; }
+.sdui-chart-title { display: block; text-align: center; font-size: 26rpx; font-weight: 500; color: #333333; margin-bottom: 10rpx; }
+.sdui-chart-legend { display: flex; flex-wrap: wrap; justify-content: center; gap: 16rpx; margin-bottom: 12rpx; }
 .sdui-chart-legend-item {
   display: inline-flex; align-items: center; gap: 6rpx; font-size: 22rpx;
   &.is-muted { opacity: 0.35; }

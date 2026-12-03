@@ -95,7 +95,7 @@ export function findActiveLyricIndex(lines: LyricLine[], currentTime: number): n
   return active
 }
 
-/** 归一化音频作品对象（兼容原版 gtt_bk 与 SDUI 多种字段命名，无音频流地址时也允许更新 UI 播放态） */
+/** 归一化音频作品对象（兼容常见上游音频接口与 SDUI 多种字段命名，无音频流地址时也允许更新 UI 播放态） */
 function normalizeWork(raw: any): AudioWork | null {
   if (!raw || typeof raw !== 'object') return null
   const rawAudioUrl = String(

@@ -454,18 +454,35 @@ func BootstrapGTTTenant(actor, appID, gttBaseURL string, overwrite bool) (*GTTBo
 		cleanActor = "admin"
 	}
 
-	preset := BuildGTTTenantPreset(cleanAppID, gttBaseURL)
-	sduiService := NewSDUIService()
-
-	// 1. 幂等初始化或补齐租户基础信息，保留已有密钥与 CDN 配置
+	// 1. 幂等初始化或补齐租户基础信息，保留已有密钥、真实上游地址与 CDN 配置
 	var existingApp models.MiniApp
 	tenantCreated := false
-	err := db.DB.Where("app_id = ?", preset.AppID).First(&existingApp).Error
+	err := db.DB.Where("app_id = ?", cleanAppID).First(&existingApp).Error
 	if err != nil {
 		if !errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, err
 		}
 		tenantCreated = true
+	}
+
+	// 若调用方未显式传入 gttBaseURL，优先继承库内已有的非占位上游地址，防止误用示例域名覆盖生产上游
+	effectiveBaseURL := strings.TrimSpace(gttBaseURL)
+	if effectiveBaseURL == "" && !tenantCreated && strings.TrimSpace(existingApp.APIUpstreams) != "" {
+		var existingUpstreams map[string]APIUpstreamConfig
+		if uErr := json.Unmarshal([]byte(existingApp.APIUpstreams), &existingUpstreams); uErr == nil {
+			if prev, ok := existingUpstreams["gtt_analytics"]; ok {
+				cand := strings.TrimRight(strings.TrimSpace(prev.BaseURL), "/")
+				if cand != "" && !strings.Contains(cand, "example.com") {
+					effectiveBaseURL = cand
+				}
+			}
+		}
+	}
+
+	preset := BuildGTTTenantPreset(cleanAppID, effectiveBaseURL)
+	sduiService := NewSDUIService()
+
+	if tenantCreated {
 		newApp := models.MiniApp{
 			AppID:          preset.AppID,
 			AppName:        preset.AppName,

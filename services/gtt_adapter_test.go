@@ -123,7 +123,7 @@ func TestGTTAdapter_PlaylistTopIncrement(t *testing.T) {
 	first := playlists[0].(map[string]interface{})
 	second := playlists[1].(map[string]interface{})
 
-	if first["rank_type"] != "official" || first["createUserName"] != "网易云音乐官方" || first["tagsText"] != "流行 / 华语" || first["metricFormatted"] != "12.5万" {
+	if first["rank_type"] != "official" || first["createUserName"] != "平台歌单" || first["tagsText"] != "流行 / 华语" || first["metricFormatted"] != "12.5万" {
 		t.Fatalf("官方歌单规整字段不匹配: %#v", first)
 	}
 	if second["rank_type"] != "unofficial" || second["metricFormatted"] != "0" {
@@ -264,7 +264,7 @@ func TestGTTAdapter_PlaylistDetailAndAdvancedAndArtistUser(t *testing.T) {
 		{"date": "2026-12-01", "play_count": 10800, "increment": 800}
 	]`)
 	advRes := AdaptGTTAnalyticsResponse("/mini_analysis/u/playlist/analyze_advanced", advSlice).(map[string]interface{})
-	if len(advRes["snapshots"].([]interface{})) != 2 || len(advRes["items"].([]interface{})) != 2 || len(advRes["dates"].([]string)) != 2 || len(advRes["series"].([]map[string]interface{})) != 2 {
+	if len(advRes["snapshots"].([]interface{})) != 2 || len(advRes["items"].([]interface{})) != 2 || len(advRes["dates"].([]string)) != 2 || len(advRes["series"].([]map[string]interface{})) != 4 || len(advRes["incr_series"].([]map[string]interface{})) != 4 {
 		t.Fatalf("playlist/analyze_advanced 顶层数组包装失败: %#v", advRes)
 	}
 
@@ -517,8 +517,11 @@ func TestGTTAdapterFinalContractClosure(t *testing.T) {
 		t.Fatalf("缺少 traffic_series_by_board: %#v", rankResp)
 	}
 	soarSeries, ok := byBoard["飙升榜"].([]map[string]interface{})
-	if !ok || len(soarSeries) != 1 || soarSeries[0]["name"] != "流量分布" {
+	if !ok || len(soarSeries) != 1 || soarSeries[0]["name"] != "流量来源" {
 		t.Fatalf("traffic_series_by_board[飙升榜] 格式不符: %#v", byBoard["飙升榜"])
+	}
+	if xAxis, okX := rankResp["traffic_x_axis"].([]string); !okX || len(xAxis) != 6 || xAxis[3] != "主动" {
+		t.Fatalf("traffic_x_axis 第4项应为“主动”，实际: %#v", rankResp["traffic_x_axis"])
 	}
 	soarData := soarSeries[0]["data"].([]float64)
 	if len(soarData) != 6 || soarData[2] != 35 {

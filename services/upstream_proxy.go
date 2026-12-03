@@ -850,6 +850,17 @@ func (s *UpstreamProxyService) ExecuteWithConfig(ctx context.Context, cfg APIUps
 		},
 	}
 
+	// 歌推推排行榜默认日期兜底：未显式传 date 时按北京时间 10 点规则补齐默认日期，确保与原版口径 1:1 一致
+	if strings.EqualFold(strings.TrimSpace(req.Upstream), "gtt_analytics") &&
+		strings.TrimRight(strings.TrimSpace(req.Path), "/") == "/mini_analysis/rank_list" {
+		if req.Query == nil {
+			req.Query = map[string]interface{}{}
+		}
+		if strings.TrimSpace(fmt.Sprintf("%v", req.Query["date"])) == "" || req.Query["date"] == nil {
+			req.Query["date"] = defaultGTTRankDate()
+		}
+	}
+
 	start := time.Now()
 	result, err := transport.Do(ctx, client, cfg, req, auth)
 	if err != nil {
@@ -867,6 +878,17 @@ func (s *UpstreamProxyService) ExecuteWithConfig(ctx context.Context, cfg APIUps
 
 	// 歌推推 BFF 无损适配：当上游为 gtt_analytics 时补充规整视图字段
 	if strings.EqualFold(strings.TrimSpace(req.Upstream), "gtt_analytics") {
+		if strings.TrimRight(strings.TrimSpace(req.Path), "/") == "/mini_analysis/rank_list" && req.Query != nil {
+			if rawDate, ok := req.Query["date"]; ok && rawDate != nil {
+				if reqDate := strings.TrimSpace(fmt.Sprintf("%v", rawDate)); reqDate != "" {
+					if rootMap, ok := result.Data.(map[string]interface{}); ok && rootMap != nil {
+						if _, hasDate := rootMap["date"]; !hasDate {
+							rootMap["date"] = reqDate
+						}
+					}
+				}
+			}
+		}
 		result.Data = AdaptGTTAnalyticsResponse(req.Path, result.Data)
 	}
 	return result, nil
@@ -959,9 +981,27 @@ func (t *GTTEncryptedV1Transport) Do(ctx context.Context, client *http.Client, c
 		mergedPayload[k] = v
 	}
 	// 对齐原版歌推推 pages/index/index.js:143-159：/mini_analysis/rank_list 缺省 date 时自动补北京时间默认榜单日期。
-	if strings.TrimRight(strings.TrimSpace(req.Path), "/") == "/mini_analysis/rank_list" {
+	trimmedPath := strings.TrimRight(strings.TrimSpace(req.Path), "/")
+	if trimmedPath == "/mini_analysis/rank_list" {
 		if dateStr, ok := mergedPayload["date"].(string); !ok || strings.TrimSpace(dateStr) == "" {
 			mergedPayload["date"] = defaultGTTRankDate()
+		}
+	}
+	// 对齐原版 pages/searchChartPage/index.js:51-60 & playlistAdvancedAnalysis/index.js:51-66：
+	// 高级分析/歌手/用户歌单接口缺省 start_date/end_date 时，按北京时间动态补「截止昨天的近 7 天」。
+	switch trimmedPath {
+	case "/mini_analysis/u/song_detail",
+		"/mini_analysis/u/playlist/analyze_advanced",
+		"/mini_analysis/u/artist/songs_data",
+		"/mini_analysis/u/user/playlists_data":
+		cst := time.FixedZone("CST", 8*3600)
+		yesterday := time.Now().In(cst).AddDate(0, 0, -1)
+		sevenDaysAgo := yesterday.AddDate(0, 0, -6)
+		if endStr, ok := mergedPayload["end_date"].(string); !ok || strings.TrimSpace(endStr) == "" {
+			mergedPayload["end_date"] = yesterday.Format("2006-01-02")
+		}
+		if startStr, ok := mergedPayload["start_date"].(string); !ok || strings.TrimSpace(startStr) == "" {
+			mergedPayload["start_date"] = sevenDaysAgo.Format("2006-01-02")
 		}
 	}
 	plainBytes, err := json.Marshal(mergedPayload)

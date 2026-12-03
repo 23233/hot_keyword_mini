@@ -2,7 +2,7 @@
   "miniprogramRoot": "dist/",
   "projectname": "hot_keyword_mini",
   "description": "SDUI 2.0 服务端驱动动态小程序基座",
-  "appid": "wx2e8feeb13a20fb1b",
+  "appid": "wx65fe7dea9481f691",
   "setting": {
     "urlCheck": false,
     "es6": true,

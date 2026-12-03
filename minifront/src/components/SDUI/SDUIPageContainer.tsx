@@ -95,6 +95,24 @@ function extractByResponsePath(source: any, path?: string): any {
   return current
 }
 
+/** 安全解码小程序路由参数中的百分号编码（避免中文/符号参数变成 %E4%B8... 导致展示乱码或检索失效） */
+export function decodeRouterParams(raw?: Record<string, any> | null): Record<string, any> {
+  if (!raw || typeof raw !== 'object') return {}
+  const decoded: Record<string, any> = {}
+  for (const [k, v] of Object.entries(raw)) {
+    if (typeof v === 'string' && v.includes('%')) {
+      try {
+        decoded[k] = decodeURIComponent(v)
+      } catch {
+        decoded[k] = v
+      }
+    } else {
+      decoded[k] = v
+    }
+  }
+  return decoded
+}
+
 /**
  * SDUI 万能动态承载页容器 (Universal Dynamic Page Container)
  * 纯粹由后端下发的 JSON 协议完全驱动排版、积木组件与交互动作
@@ -213,11 +231,11 @@ export default function SDUIPageContainer({
     })
   }, [])
 
-  // 首次挂载锁定当前页路由参数，彻底解决切页后后台页被 $app 更新覆盖污染
+  // 首次挂载锁定当前页路由参数（自动安全解码 URL 百分号编码），彻底解决切页后后台页被 $app 更新覆盖污染
   const router = useRouter()
   const lockedRouterParamsRef = useRef<Record<string, any> | null>(null)
   if (lockedRouterParamsRef.current === null) {
-    lockedRouterParamsRef.current = { ...(router?.params || Taro.getCurrentInstance().router?.params || {}) }
+    lockedRouterParamsRef.current = decodeRouterParams(router?.params || Taro.getCurrentInstance().router?.params || {})
   }
   const routerParams = lockedRouterParamsRef.current
   const rawPageId = String(pageIdOverride || routerParams.page_id || 'home').trim()

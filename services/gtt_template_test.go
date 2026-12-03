@@ -428,8 +428,8 @@ func TestGTTNewSafePipesAndAnalysisHomeProtocol(t *testing.T) {
 		}
 	}
 
-	if !strings.Contains(profilePage.Blocks, "analysis_home") || !strings.Contains(profilePage.Blocks, "vip_expire_time") || !strings.Contains(profilePage.Blocks, "pf_account_menu") {
-		t.Errorf("profile 缺少数据中心入口(analysis_home)、老 VIP 到期时间(vip_expire_time)或账户与协议分组菜单(pf_account_menu)")
+	if !strings.Contains(profilePage.Blocks, "analysis_home") || !strings.Contains(profilePage.Blocks, "你的音乐资料库") || !strings.Contains(profilePage.Blocks, "pf_account_menu") {
+		t.Errorf("profile 缺少数据中心入口(analysis_home)、音乐资料库副标题或账户与协议分组菜单(pf_account_menu)")
 	}
 	if strings.Contains(profilePage.Blocks, "artist_shield") {
 		t.Errorf("profile 磁贴不应包含歌手盾监控(artist_shield)")
@@ -695,7 +695,9 @@ func TestGTTRealBackendAlignment(t *testing.T) {
 		{"music_insights", `"work_id"`, "music_insights 传 work_id"},
 		{"music_home", `"page_id":"music_tag"`, "music_home 打通 music_tag 入口"},
 		{"music_song", `"page_id":"music_insights"`, "music_song 打通 music_insights 入口"},
-		{"analysis_profile", `"page_id":"promotion"`, "analysis_profile 打通 promotion 入口"},
+		{"analysis_profile", `"服务状态"`, "analysis_profile 1:1 复刻原版服务状态大卡"},
+		{"analysis_profile", `"VIP 会员"`, "analysis_profile 1:1 复刻原版独立 VIP 会员卡"},
+		{"promotion", `"method":"POST"`, "promotion 客服信息走 POST /mini/kf_info"},
 		{"analysis_profile", "/mini/kf_info", "VIP 客服弹窗对接 /mini/kf_info"},
 		{"profile", "/mini/u/music/upload/session", "电脑上传弹窗对接 /mini/u/music/upload/session"},
 		{"music_home", `"play_url_endpoint":"/mini/u/music/work/play_url"`, "听歌播放附带动态换链"},
