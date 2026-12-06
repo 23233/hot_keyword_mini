@@ -69,6 +69,8 @@ func registerAPIRoutes(party iris.Party) {
 
 	// 注册 AI Model Context Protocol (MCP) 编排端点 (受 MCP 专属认证与多租户权限中间件保护)
 	api.Post("/mcp", middleware.MCPAuthMiddleware, HandleMCPRequest)
+	api.Get("/mcp", middleware.MCPAuthMiddleware, HandleMCPMethodNotAllowed)
+	api.Delete("/mcp", middleware.MCPAuthMiddleware, HandleMCPMethodNotAllowed)
 
 	// Protected routes
 	userParty := api.Party("/user", jwtToken.SidAndJwtMiddleware, jwtToken.TokenToUserUidMiddleware)

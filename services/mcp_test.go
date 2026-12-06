@@ -18,39 +18,42 @@ func TestMCPToolDefinitions(t *testing.T) {
 	}
 
 	expectedTools := map[string]bool{
-		"sdui.app.list":             false,
-		"sdui.capability.list":      false,
-		"sdui.capability.validate":  false,
-		"sdui.capability.configure": false,
-		"sdui.acceptance.run":       false,
-		"sdui.webview.list":         false,
-		"sdui.webview.validate":     false,
-		"sdui.file.prepare_upload":  false,
-		"sdui.page.list":            false,
-		"sdui.page.get":             false,
-		"sdui.template.list":        false,
-		"sdui.template.get":         false,
-		"sdui.template.save":        false,
-		"sdui.template.delete":      false,
-		"sdui.page.create":          false,
-		"sdui.page.patch":           false,
-		"sdui.page.validate":        false,
-		"sdui.page.preview":         false,
-		"sdui.page.screenshot":      false,
-		"sdui.page.publish":         false,
-		"sdui.page.revisions":       false,
-		"sdui.page.rollback":        false,
-		"sdui.page.set_current":     false,
-		"sdui.page.share_card":      false,
-		"sdui.operation.execute":    false,
-		"sdui.payment.sandbox":      false,
-		"sdui.production.readiness": false,
-		"sdui.admin.execute":        false,
-		"sdui.domain.list":          false,
-		"sdui.domain.execute":       false,
+		"sdui_app_list":             false,
+		"sdui_capability_list":      false,
+		"sdui_capability_validate":  false,
+		"sdui_capability_configure": false,
+		"sdui_acceptance_run":       false,
+		"sdui_webview_list":         false,
+		"sdui_webview_validate":     false,
+		"sdui_file_prepare_upload":  false,
+		"sdui_page_list":            false,
+		"sdui_page_get":             false,
+		"sdui_template_list":        false,
+		"sdui_template_get":         false,
+		"sdui_template_save":        false,
+		"sdui_template_delete":      false,
+		"sdui_page_create":          false,
+		"sdui_page_patch":           false,
+		"sdui_page_validate":        false,
+		"sdui_page_preview":         false,
+		"sdui_page_screenshot":      false,
+		"sdui_page_publish":         false,
+		"sdui_page_revisions":       false,
+		"sdui_page_rollback":        false,
+		"sdui_page_set_current":     false,
+		"sdui_page_share_card":      false,
+		"sdui_operation_execute":    false,
+		"sdui_payment_sandbox":      false,
+		"sdui_production_readiness": false,
+		"sdui_admin_execute":        false,
+		"sdui_domain_list":          false,
+		"sdui_domain_execute":       false,
 	}
 
 	for _, tool := range tools {
+		if strings.Contains(tool.Name, ".") {
+			t.Fatalf("MCP 工具名必须采用标准下划线命名，禁止包含点号: %s", tool.Name)
+		}
 		if _, ok := expectedTools[tool.Name]; ok {
 			expectedTools[tool.Name] = true
 		}
@@ -66,14 +69,52 @@ func TestMCPToolDefinitions(t *testing.T) {
 			t.Fatalf("工具 %s 缺少描述或 object inputSchema", tool.Name)
 		}
 		if tool.RequiredScope == "" {
-			t.Fatalf("工具 %s 缺少 requiredScope 权限契约", tool.Name)
+			t.Fatalf("工具 %s 缺少内部 RequiredScope 权限契约", tool.Name)
 		}
 		if tool.Annotations == nil {
 			t.Fatalf("工具 %s 缺少 MCP annotations", tool.Name)
 		}
-		if tool.Annotations["requiredScope"] != tool.RequiredScope {
-			t.Fatalf("工具 %s 的 annotations.requiredScope 与工具契约不一致", tool.Name)
+		if _, hasNonStd := tool.Annotations["requiredScope"]; hasNonStd {
+			t.Fatalf("工具 %s 的 annotations 不应包含非标准字段 requiredScope", tool.Name)
 		}
+		rawTool, _ := json.Marshal(tool)
+		if strings.Contains(string(rawTool), `"requiredScope"`) {
+			t.Fatalf("工具 %s 的 JSON 序列化不应输出非标准顶层字段 requiredScope", tool.Name)
+		}
+	}
+}
+
+// TestMCPLegacyDotToolAliasCompatibility 验证旧点号工具名自动归一化兼容标准下划线名。
+func TestMCPLegacyDotToolAliasCompatibility(t *testing.T) {
+	service := NewMCPService()
+	if got := CanonicalMCPToolName("sdui.app.list"); got != "sdui_app_list" {
+		t.Fatalf("旧点号名归一化失败: got=%q", got)
+	}
+	res, err := service.ExecuteTool("sdui.template.list", map[string]interface{}{"business_type": "game"})
+	if err != nil || res == nil {
+		t.Fatalf("旧点号名 sdui.template.list 应保持向后兼容: err=%v", err)
+	}
+}
+
+// TestMCPAdminReadOnlyScopeAllowed 验证 sdui_admin_execute 的只读操作仅需 read 权限，写操作仍需 release + confirmed=true。
+func TestMCPAdminReadOnlyScopeAllowed(t *testing.T) {
+	service := NewMCPService()
+	// 只读操作传 read 权限不应因权限不足报错（无 DB 时只会报数据库未初始化）
+	_, err := service.ExecuteToolWithContext("reader", "", []string{"read"}, "sdui_admin_execute", map[string]interface{}{
+		"app_id":    "wx-test",
+		"operation": "gtt.overview.get",
+	})
+	if err != nil && strings.Contains(err.Error(), "权限不足") {
+		t.Fatalf("只读管理查询不应拒绝 read 权限: %v", err)
+	}
+	// 写操作传 read 权限必须拒绝
+	_, err = service.ExecuteToolWithContext("reader", "", []string{"read"}, "sdui_admin_execute", map[string]interface{}{
+		"app_id":    "wx-test",
+		"operation": "gtt.vip.save",
+		"confirmed": true,
+	})
+	if err == nil || !strings.Contains(err.Error(), "release") {
+		t.Fatalf("写管理操作缺少 release 权限应被拒绝，实际=%v", err)
 	}
 }
 
@@ -103,7 +144,7 @@ func TestMCPSensitiveAuditRedaction(t *testing.T) {
 // TestMCPWebViewToolContracts 验证 WebView 工具只读、按 AppID 隔离并要求 url_key。
 func TestMCPWebViewToolContracts(t *testing.T) {
 	tools := NewMCPService().GetToolDefinitions()
-	for _, name := range []string{"sdui.webview.list", "sdui.webview.validate"} {
+	for _, name := range []string{"sdui_webview_list", "sdui_webview_validate"} {
 		var found *MCPToolDefinition
 		for index := range tools {
 			if tools[index].Name == name {
@@ -118,13 +159,13 @@ func TestMCPWebViewToolContracts(t *testing.T) {
 			t.Fatalf("WebView 工具只读契约错误: %+v", found)
 		}
 	}
-	if err := validateMCPArguments("sdui.webview.list", map[string]interface{}{}, tools); err == nil {
-		t.Fatal("webview.list 缺少 app_id 时应被拒绝")
+	if err := validateMCPArguments("sdui_webview_list", map[string]interface{}{}, tools); err == nil {
+		t.Fatal("sdui_webview_list 缺少 app_id 时应被拒绝")
 	}
-	if err := validateMCPArguments("sdui.webview.validate", map[string]interface{}{"app_id": "wx-test"}, tools); err == nil {
-		t.Fatal("webview.validate 缺少 url_key 时应被拒绝")
+	if err := validateMCPArguments("sdui_webview_validate", map[string]interface{}{"app_id": "wx-test"}, tools); err == nil {
+		t.Fatal("sdui_webview_validate 缺少 url_key 时应被拒绝")
 	}
-	if err := validateMCPArguments("sdui.webview.validate", map[string]interface{}{"app_id": "wx-test", "url_key": "game-home"}, tools); err != nil {
+	if err := validateMCPArguments("sdui_webview_validate", map[string]interface{}{"app_id": "wx-test", "url_key": "game-home"}, tools); err != nil {
 		t.Fatalf("合法 WebView 参数不应被拒绝: %v", err)
 	}
 }
@@ -135,13 +176,13 @@ func TestMCPAcceptanceToolContract(t *testing.T) {
 	var found *MCPToolDefinition
 	for index := range service.GetToolDefinitions() {
 		tool := service.GetToolDefinitions()[index]
-		if tool.Name == "sdui.acceptance.run" {
+		if tool.Name == "sdui_acceptance_run" {
 			found = &tool
 			break
 		}
 	}
 	if found == nil {
-		t.Fatal("缺少 sdui.acceptance.run 工具")
+		t.Fatal("缺少 sdui_acceptance_run 工具")
 	}
 	if found.RequiredScope != "read" || found.Annotations["readOnlyHint"] != true || found.Annotations["destructiveHint"] != false {
 		t.Fatalf("验收工具权限或只读标记错误: %+v", found)
@@ -286,7 +327,7 @@ func TestMCPCoverageResource(t *testing.T) {
 		t.Fatalf("MCP API 资源缺少 tools/call 响应信封契约")
 	}
 	coverage, ok := api["coverage"].(map[string]string)
-	if !ok || coverage["draft_creation"] != "sdui.page.create" || coverage["image_upload"] != "sdui.file.prepare_upload" || coverage["webview_registry"] != "sdui.webview.list + sdui.webview.validate" {
+	if !ok || coverage["draft_creation"] != "sdui_page_create" || coverage["image_upload"] != "sdui_file_prepare_upload" || coverage["webview_registry"] != "sdui_webview_list + sdui_webview_validate" {
 		t.Fatalf("MCP 覆盖矩阵缺少核心页面和图片行为")
 	}
 	unsupported, ok := api["unsupported_or_admin_only"].([]string)
@@ -465,7 +506,7 @@ func TestMCPToolCall_PublishGate(t *testing.T) {
 func TestMCPScreenshotContract(t *testing.T) {
 	tool := NewMCPService().GetToolDefinitions()
 	for _, definition := range tool {
-		if definition.Name == "sdui.page.screenshot" {
+		if definition.Name == "sdui_page_screenshot" {
 			properties := definition.InputSchema["properties"].(map[string]interface{})
 			if _, ok := properties["host"]; !ok {
 				t.Fatal("截图工具缺少 host 参数")

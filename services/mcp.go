@@ -46,14 +46,61 @@ type JSONRPCError struct {
 	Data    interface{} `json:"data,omitempty"`
 }
 
-// MCPToolDefinition MCP 工具元信息与 Schema 定义
+// MCPToolDefinition MCP 工具元信息与 Schema 定义（严格遵循 MCP 规范字段，避免非标准键干扰客户端解析）。
 type MCPToolDefinition struct {
-	Name        string                 `json:"name"`
-	Description string                 `json:"description"`
+	// 工具名称（标准下划线命名，符合 ^[a-zA-Z0-9_-]{1,64}$）。
+	Name string `json:"name"`
+	// 工具中文功能描述。
+	Description string `json:"description"`
+	// 标准 JSON Schema 参数定义。
 	InputSchema map[string]interface{} `json:"inputSchema"`
-	// RequiredScope 是执行该工具所需的最小 MCP 权限范围。
-	RequiredScope string                 `json:"requiredScope"`
-	Annotations   map[string]interface{} `json:"annotations,omitempty"`
+	// RequiredScope 是执行该工具所需的最小 MCP 权限范围（仅服务端内部门控使用，不污染标准 Tool JSON）。
+	RequiredScope string `json:"-"`
+	// MCP 标准工具注解（readOnlyHint / destructiveHint / openWorldHint）。
+	Annotations map[string]interface{} `json:"annotations,omitempty"`
+}
+
+// mcpLegacyToolAliases 维护历史点号工具名到标准下划线工具名的向后兼容映射。
+var mcpLegacyToolAliases = map[string]string{
+	"sdui.app.list":             "sdui_app_list",
+	"sdui.capability.list":      "sdui_capability_list",
+	"sdui.capability.validate":  "sdui_capability_validate",
+	"sdui.capability.configure": "sdui_capability_configure",
+	"sdui.acceptance.run":       "sdui_acceptance_run",
+	"sdui.webview.list":         "sdui_webview_list",
+	"sdui.webview.validate":     "sdui_webview_validate",
+	"sdui.page.list":            "sdui_page_list",
+	"sdui.page.get":             "sdui_page_get",
+	"sdui.file.prepare_upload":  "sdui_file_prepare_upload",
+	"sdui.template.list":        "sdui_template_list",
+	"sdui.template.get":         "sdui_template_get",
+	"sdui.template.save":        "sdui_template_save",
+	"sdui.template.delete":      "sdui_template_delete",
+	"sdui.page.create":          "sdui_page_create",
+	"sdui.page.patch":           "sdui_page_patch",
+	"sdui.page.validate":        "sdui_page_validate",
+	"sdui.page.preview":         "sdui_page_preview",
+	"sdui.page.screenshot":      "sdui_page_screenshot",
+	"sdui.page.publish":         "sdui_page_publish",
+	"sdui.page.revisions":       "sdui_page_revisions",
+	"sdui.page.rollback":        "sdui_page_rollback",
+	"sdui.page.set_current":     "sdui_page_set_current",
+	"sdui.page.share_card":      "sdui_page_share_card",
+	"sdui.operation.execute":    "sdui_operation_execute",
+	"sdui.payment.sandbox":      "sdui_payment_sandbox",
+	"sdui.production.readiness": "sdui_production_readiness",
+	"sdui.admin.execute":        "sdui_admin_execute",
+	"sdui.domain.list":          "sdui_domain_list",
+	"sdui.domain.execute":       "sdui_domain_execute",
+}
+
+// CanonicalMCPToolName 将工具名归一化为标准下划线名称（自动向后兼容历史点号名称）。
+func CanonicalMCPToolName(name string) string {
+	clean := strings.TrimSpace(name)
+	if mapped, ok := mcpLegacyToolAliases[clean]; ok {
+		return mapped
+	}
+	return clean
 }
 
 // MCPService AI Model Context Protocol 编排调度服务
@@ -72,42 +119,47 @@ func NewMCPService() *MCPService {
 	}
 }
 
-// GetToolDefinitions 获取全部受控编排工具清单。
+// GetToolDefinitions 获取全部受控编排工具清单（标准下划线命名 + 严格 JSON Schema）。
 func (m *MCPService) GetToolDefinitions() []MCPToolDefinition {
 	tools := []MCPToolDefinition{
 		{
-			Name:        "sdui.app.list",
-			Description: "查询当前 MCP 凭证可操作的全部已注册小程序 AppID 与基础状态",
+			Name:        "sdui_app_list",
+			Description: "查询当前 MCP 凭证可操作的全部已注册小程序 AppID 与基础状态（需 read 权限）",
 			InputSchema: map[string]interface{}{"type": "object", "properties": map[string]interface{}{}},
 		},
 		{
-			Name:        "sdui.capability.list",
-			Description: "读取公共能力注册表及指定 AppID 的能力状态，区分 ready、partial 与 planned",
-			InputSchema: map[string]interface{}{"type": "object", "required": []string{"app_id"}, "properties": map[string]interface{}{"app_id": map[string]interface{}{"type": "string"}}},
+			Name:        "sdui_capability_list",
+			Description: "读取公共能力注册表及指定 AppID 的能力状态，区分 ready、partial 与 planned（需 read 权限）",
+			InputSchema: map[string]interface{}{"type": "object", "required": []string{"app_id"}, "properties": map[string]interface{}{"app_id": map[string]interface{}{"type": "string", "description": "已注册小程序 AppID"}}},
 		},
 		{
-			Name:        "sdui.capability.validate",
-			Description: "使用后台同一发布门禁校验页面依赖的租户能力",
-			InputSchema: map[string]interface{}{"type": "object", "required": []string{"app_id", "page_id"}, "properties": map[string]interface{}{"app_id": map[string]interface{}{"type": "string"}, "page_id": map[string]interface{}{"type": "string"}, "draft": map[string]interface{}{"type": "boolean"}}},
+			Name:        "sdui_capability_validate",
+			Description: "使用后台同一发布门禁校验页面依赖的租户能力（需 read 权限）",
+			InputSchema: map[string]interface{}{"type": "object", "required": []string{"app_id", "page_id"}, "properties": map[string]interface{}{"app_id": map[string]interface{}{"type": "string", "description": "已注册小程序 AppID"}, "page_id": map[string]interface{}{"type": "string", "description": "页面唯一标识"}, "draft": map[string]interface{}{"type": "boolean", "description": "是否优先校验草稿，默认 true"}}},
 		},
 		{
-			Name:        "sdui.capability.configure",
-			Description: "原子配置指定 AppID 的单项能力并写入审计，必须人工确认",
+			Name:        "sdui_capability_configure",
+			Description: "原子配置指定 AppID 的单项能力并写入审计，必须人工确认 confirmed=true（需 release 权限）",
 			InputSchema: map[string]interface{}{
 				"type": "object", "required": []string{"app_id", "capability", "config", "confirmed"},
 				"properties": map[string]interface{}{
-					"app_id": map[string]interface{}{"type": "string"}, "capability": map[string]interface{}{"type": "string"}, "confirmed": map[string]interface{}{"type": "boolean"},
+					"app_id":     map[string]interface{}{"type": "string", "description": "已注册小程序 AppID"},
+					"capability": map[string]interface{}{"type": "string", "description": "能力标识名称"},
+					"confirmed":  map[string]interface{}{"type": "boolean", "description": "人工显式确认标记，必须为 true"},
 					"config": map[string]interface{}{"type": "object", "required": []string{"state"}, "properties": map[string]interface{}{
-						"state":            map[string]interface{}{"type": "string", "enum": []string{"disabled", "configured", "enabled", "blocked", "degraded"}},
-						"protocol_version": map[string]interface{}{"type": "string"}, "minimum_client_version": map[string]interface{}{"type": "string"},
-						"review_status": map[string]interface{}{"type": "string"}, "domain_keys": map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}}, "reason": map[string]interface{}{"type": "string"},
+						"state":                  map[string]interface{}{"type": "string", "enum": []string{"disabled", "configured", "enabled", "blocked", "degraded"}},
+						"protocol_version":       map[string]interface{}{"type": "string"},
+						"minimum_client_version": map[string]interface{}{"type": "string"},
+						"review_status":          map[string]interface{}{"type": "string"},
+						"domain_keys":            map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}},
+						"reason":                 map[string]interface{}{"type": "string"},
 					}},
 				},
 			},
 		},
 		{
-			Name:        "sdui.acceptance.run",
-			Description: "生成指定 AppID 页面和能力的只读验收清单，汇总协议、能力、Layout IR、Block/Action 和视觉/微信证据要求；不发布、不启用能力",
+			Name:        "sdui_acceptance_run",
+			Description: "生成指定 AppID 页面和能力的只读验收清单，汇总协议、能力、Layout IR、Block/Action 和视觉/微信证据要求；不发布、不启用能力（需 read 权限）",
 			InputSchema: map[string]interface{}{
 				"type": "object", "required": []string{"app_id"},
 				"properties": map[string]interface{}{
@@ -118,28 +170,28 @@ func (m *MCPService) GetToolDefinitions() []MCPToolDefinition {
 			},
 		},
 		{
-			Name:        "sdui.webview.list",
-			Description: "读取指定 AppID 已登记的 WebView url_key、用途、版本和启用状态",
-			InputSchema: map[string]interface{}{"type": "object", "required": []string{"app_id"}, "properties": map[string]interface{}{"app_id": map[string]interface{}{"type": "string"}}},
-		},
-		{
-			Name:        "sdui.webview.validate",
-			Description: "校验指定 AppID 的 WebView url_key 是否已登记并启用，返回受控 HTTPS 地址",
-			InputSchema: map[string]interface{}{"type": "object", "required": []string{"app_id", "url_key"}, "properties": map[string]interface{}{"app_id": map[string]interface{}{"type": "string"}, "url_key": map[string]interface{}{"type": "string"}}},
-		},
-		{
-			Name:        "sdui.page.list",
-			Description: "读取指定小程序的全部页面及发布状态",
+			Name:        "sdui_webview_list",
+			Description: "读取指定 AppID 已登记的 WebView url_key、用途、版本和启用状态（需 read 权限）",
 			InputSchema: map[string]interface{}{"type": "object", "required": []string{"app_id"}, "properties": map[string]interface{}{"app_id": map[string]interface{}{"type": "string", "description": "已注册小程序 AppID"}}},
 		},
 		{
-			Name:        "sdui.page.get",
-			Description: "读取页面原始协议或当前草稿协议",
-			InputSchema: map[string]interface{}{"type": "object", "required": []string{"app_id", "page_id"}, "properties": map[string]interface{}{"app_id": map[string]interface{}{"type": "string"}, "page_id": map[string]interface{}{"type": "string"}, "draft": map[string]interface{}{"type": "boolean", "description": "是否优先读取草稿，默认 true"}}},
+			Name:        "sdui_webview_validate",
+			Description: "校验指定 AppID 的 WebView url_key 是否已登记并启用，返回受控 HTTPS 地址（需 read 权限）",
+			InputSchema: map[string]interface{}{"type": "object", "required": []string{"app_id", "url_key"}, "properties": map[string]interface{}{"app_id": map[string]interface{}{"type": "string", "description": "已注册小程序 AppID"}, "url_key": map[string]interface{}{"type": "string", "description": "已登记的 WebView URL Key"}}},
 		},
 		{
-			Name:        "sdui.file.prepare_upload",
-			Description: "为图片申请短时 COS 预签名 PUT 地址；调用方上传完成后将 finalCosFileUrl 写入页面协议",
+			Name:        "sdui_page_list",
+			Description: "读取指定小程序的全部页面及发布状态（需 read 权限）",
+			InputSchema: map[string]interface{}{"type": "object", "required": []string{"app_id"}, "properties": map[string]interface{}{"app_id": map[string]interface{}{"type": "string", "description": "已注册小程序 AppID"}}},
+		},
+		{
+			Name:        "sdui_page_get",
+			Description: "读取页面原始协议或当前草稿协议（需 read 权限）",
+			InputSchema: map[string]interface{}{"type": "object", "required": []string{"app_id", "page_id"}, "properties": map[string]interface{}{"app_id": map[string]interface{}{"type": "string", "description": "已注册小程序 AppID"}, "page_id": map[string]interface{}{"type": "string", "description": "页面唯一标识"}, "draft": map[string]interface{}{"type": "boolean", "description": "是否优先读取草稿，默认 true"}}},
+		},
+		{
+			Name:        "sdui_file_prepare_upload",
+			Description: "为图片申请短时 COS 预签名 PUT 地址；调用方上传完成后将 finalCosFileUrl 写入页面协议（需 write:draft 权限）",
 			InputSchema: map[string]interface{}{
 				"type":     "object",
 				"required": []string{"app_id", "file_name", "file_size", "content_type"},
@@ -153,8 +205,8 @@ func (m *MCPService) GetToolDefinitions() []MCPToolDefinition {
 			},
 		},
 		{
-			Name:        "sdui.template.list",
-			Description: "查询内置行业模板与指定小程序可复用的用户模板；AI 破甲使用 ai_breakthrough / ai_article 过滤",
+			Name:        "sdui_template_list",
+			Description: "查询内置行业模板与指定小程序可复用的用户模板；AI 破甲使用 ai_breakthrough / ai_article 过滤（需 read 权限）",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -171,23 +223,23 @@ func (m *MCPService) GetToolDefinitions() []MCPToolDefinition {
 			},
 		},
 		{
-			Name:        "sdui.template.get",
-			Description: "读取一个内置模板或指定小程序内的用户模板完整协议",
-			InputSchema: map[string]interface{}{"type": "object", "required": []string{"template_id"}, "properties": map[string]interface{}{"app_id": map[string]interface{}{"type": "string"}, "template_id": map[string]interface{}{"type": "string"}}},
+			Name:        "sdui_template_get",
+			Description: "读取一个内置模板或指定小程序内的用户模板完整协议（需 read 权限）",
+			InputSchema: map[string]interface{}{"type": "object", "required": []string{"template_id"}, "properties": map[string]interface{}{"app_id": map[string]interface{}{"type": "string", "description": "可选；读取自定义模板时必传"}, "template_id": map[string]interface{}{"type": "string", "description": "模板 ID"}}},
 		},
 		{
-			Name:        "sdui.template.save",
-			Description: "创建或更新用户 SDUI 模板；模板协议使用 default_blocks/default_share，与 HTTP 管理接口完全一致",
-			InputSchema: map[string]interface{}{"type": "object", "required": []string{"app_id", "template"}, "properties": map[string]interface{}{"app_id": map[string]interface{}{"type": "string"}, "template": map[string]interface{}{"type": "object", "description": "模板对象，必须含 template_id、name，更新时搭配 expected_revision"}, "expected_revision": map[string]interface{}{"type": "integer", "minimum": 0}}},
+			Name:        "sdui_template_save",
+			Description: "创建或更新用户 SDUI 模板；模板协议使用 default_blocks/default_share，与 HTTP 管理接口完全一致（需 write:draft 权限）",
+			InputSchema: map[string]interface{}{"type": "object", "required": []string{"app_id", "template"}, "properties": map[string]interface{}{"app_id": map[string]interface{}{"type": "string", "description": "已注册小程序 AppID"}, "template": map[string]interface{}{"type": "object", "additionalProperties": true, "description": "模板对象，必须含 template_id、name，更新时搭配 expected_revision"}, "expected_revision": map[string]interface{}{"type": "integer", "minimum": 0}}},
 		},
 		{
-			Name:        "sdui.template.delete",
-			Description: "按修订版本删除指定小程序内的用户模板；内置模板不可删除",
-			InputSchema: map[string]interface{}{"type": "object", "required": []string{"app_id", "template_id", "expected_revision"}, "properties": map[string]interface{}{"app_id": map[string]interface{}{"type": "string"}, "template_id": map[string]interface{}{"type": "string"}, "expected_revision": map[string]interface{}{"type": "integer", "minimum": 1}}},
+			Name:        "sdui_template_delete",
+			Description: "按修订版本删除指定小程序内的用户模板；内置模板不可删除（需 write:draft 权限）",
+			InputSchema: map[string]interface{}{"type": "object", "required": []string{"app_id", "template_id", "expected_revision"}, "properties": map[string]interface{}{"app_id": map[string]interface{}{"type": "string", "description": "已注册小程序 AppID"}, "template_id": map[string]interface{}{"type": "string", "description": "待删除模板 ID"}, "expected_revision": map[string]interface{}{"type": "integer", "minimum": 1}}},
 		},
 		{
-			Name:        "sdui.page.create",
-			Description: "从行业模板或空白结构创建全新草稿页面；page_id 已存在时拒绝覆盖，请改用 page.get + page.patch",
+			Name:        "sdui_page_create",
+			Description: "从行业模板或空白结构创建全新草稿页面；page_id 已存在时拒绝覆盖，请改用 sdui_page_get + sdui_page_patch（需 write:draft 权限）",
 			InputSchema: map[string]interface{}{
 				"type":     "object",
 				"required": []string{"app_id", "page_id"},
@@ -212,59 +264,69 @@ func (m *MCPService) GetToolDefinitions() []MCPToolDefinition {
 			},
 		},
 		{
-			Name:        "sdui.page.patch",
-			Description: "基于 expected_revision 对草稿执行受控补丁；replace 支持页面字段和 /blocks/{block_id}，并支持 add_block/remove_block",
+			Name:        "sdui_page_patch",
+			Description: "基于 expected_revision 对草稿执行受控补丁；replace 支持页面字段和 /blocks/{block_id}，并支持 add_block/remove_block（需 write:draft 权限）",
 			InputSchema: map[string]interface{}{
 				"type":     "object",
 				"required": []string{"app_id", "page_id", "expected_revision", "ops"},
 				"properties": map[string]interface{}{
-					"app_id":            map[string]interface{}{"type": "string"},
-					"page_id":           map[string]interface{}{"type": "string"},
-					"expected_revision": map[string]interface{}{"type": "integer", "minimum": 1, "description": "page.get 返回的当前草稿 revision；版本不一致时拒绝覆盖"},
+					"app_id":            map[string]interface{}{"type": "string", "description": "已注册小程序 AppID"},
+					"page_id":           map[string]interface{}{"type": "string", "description": "页面唯一标识"},
+					"expected_revision": map[string]interface{}{"type": "integer", "minimum": 1, "description": "sdui_page_get 返回的当前草稿 revision；版本不一致时拒绝覆盖"},
 					"ops": map[string]interface{}{
 						"type":        "array",
 						"minItems":    1,
 						"description": "操作格式：replace 用 path=/title 等页面字段或 /blocks/{id}；add_block 的 value 为完整 BlockItem；remove_block 的 value 为积木 ID",
-						"items":       map[string]interface{}{"type": "object", "required": []string{"op", "value"}, "properties": map[string]interface{}{"op": map[string]interface{}{"type": "string", "enum": []string{"replace", "add_block", "remove_block"}}, "path": map[string]interface{}{"type": "string"}, "value": map[string]interface{}{}}},
+						"items": map[string]interface{}{
+							"type":     "object",
+							"required": []string{"op", "value"},
+							"properties": map[string]interface{}{
+								"op":   map[string]interface{}{"type": "string", "enum": []string{"replace", "add_block", "remove_block"}},
+								"path": map[string]interface{}{"type": "string", "description": "replace 时必填的目标路径，如 /title 或 /blocks/{id}"},
+								"value": map[string]interface{}{
+									"description": "replace 时为目标字段值；add_block 时为完整 BlockItem 对象；remove_block 时为积木 ID 字符串",
+								},
+							},
+						},
 					},
 				},
 			},
 		},
 		{
-			Name:        "sdui.page.validate",
-			Description: "对页面协议执行强校验，输出机器可读错误、警告和修复建议；直接传 page 时 blocks 推荐使用 BlockItem 数组，也兼容 JSON 字符串",
+			Name:        "sdui_page_validate",
+			Description: "对页面协议执行强校验，输出机器可读错误、警告和修复建议；直接传 page 时 blocks 推荐使用 BlockItem 数组，也兼容 JSON 字符串（需 read 权限）",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
 					"app_id":   map[string]interface{}{"type": "string", "description": "归属小程序 AppID"},
 					"page_id":  map[string]interface{}{"type": "string", "description": "页面唯一标识 (与 page 二选一)"},
-					"page":     map[string]interface{}{"type": "object", "description": "待校验的完整页面协议对象 (与 page_id 二选一)"},
+					"page":     map[string]interface{}{"type": "object", "additionalProperties": true, "description": "待校验的完整页面协议对象 (与 page_id 二选一)"},
 					"protocol": map[string]interface{}{"type": "string", "description": "待校验的完整页面协议 JSON 字符串"},
 				},
 			},
 		},
 		{
-			Name:        "sdui.page.preview",
-			Description: "使用指定查询参数装配草稿信封；客户端能力协商由正式页面请求的 X-Client-Capabilities 处理",
+			Name:        "sdui_page_preview",
+			Description: "使用指定查询参数装配草稿信封；客户端能力协商由正式页面请求的 X-Client-Capabilities 处理（需 read 权限）",
 			InputSchema: map[string]interface{}{
 				"type":     "object",
 				"required": []string{"app_id", "page_id"},
 				"properties": map[string]interface{}{
-					"app_id":  map[string]interface{}{"type": "string"},
-					"page_id": map[string]interface{}{"type": "string"},
-					"query":   map[string]interface{}{"type": "object", "description": "模拟查询参数"},
+					"app_id":  map[string]interface{}{"type": "string", "description": "已注册小程序 AppID"},
+					"page_id": map[string]interface{}{"type": "string", "description": "页面唯一标识"},
+					"query":   map[string]interface{}{"type": "object", "additionalProperties": true, "description": "模拟查询参数"},
 				},
 			},
 		},
 		{
-			Name:        "sdui.page.screenshot",
-			Description: "对草稿或已发布页面执行规范化布局截图，输出签名图像 URL、哈希、Layout IR、结构树、原生能力替身和问题列表",
+			Name:        "sdui_page_screenshot",
+			Description: "对草稿或已发布页面执行规范化布局截图，输出签名图像 URL、哈希、Layout IR、结构树、原生能力替身和问题列表（需 read 权限）",
 			InputSchema: map[string]interface{}{
 				"type":     "object",
 				"required": []string{"app_id", "page_id"},
 				"properties": map[string]interface{}{
-					"app_id":    map[string]interface{}{"type": "string"},
-					"page_id":   map[string]interface{}{"type": "string"},
+					"app_id":    map[string]interface{}{"type": "string", "description": "已注册小程序 AppID"},
+					"page_id":   map[string]interface{}{"type": "string", "description": "页面唯一标识"},
 					"device":    map[string]interface{}{"type": "string", "description": "设备预设，默认 iphone_12_13_pro"},
 					"host":      map[string]interface{}{"type": "string", "description": "服务 HTTPS 根地址，可选；为空时使用 PUBLIC_BASE_URL"},
 					"card_type": map[string]interface{}{"type": "string", "enum": []string{"app_message", "timeline"}, "description": "兼容旧客户端的分享图比例标识；截图结构仍以 device 为准"},
@@ -275,8 +337,8 @@ func (m *MCPService) GetToolDefinitions() []MCPToolDefinition {
 			},
 		},
 		{
-			Name:        "sdui.page.publish",
-			Description: "显式发布已通过强校验的页面草稿，将其置为 published 并沉淀版本快照 (必须人工显式确认 confirmed: true)",
+			Name:        "sdui_page_publish",
+			Description: "显式发布已通过强校验的页面草稿，将其置为 published 并沉淀版本快照，必须人工确认 confirmed=true（需 release 权限）",
 			InputSchema: map[string]interface{}{
 				"type":     "object",
 				"required": []string{"app_id", "page_id", "expected_revision", "confirmed"},
@@ -290,77 +352,85 @@ func (m *MCPService) GetToolDefinitions() []MCPToolDefinition {
 			},
 		},
 		{
-			Name:        "sdui.page.revisions",
-			Description: "读取页面历史发布版本，供 AI 审查和选择回滚目标",
-			InputSchema: map[string]interface{}{"type": "object", "required": []string{"app_id", "page_id"}, "properties": map[string]interface{}{"app_id": map[string]interface{}{"type": "string"}, "page_id": map[string]interface{}{"type": "string"}}},
+			Name:        "sdui_page_revisions",
+			Description: "读取页面历史发布版本，供 AI 审查和选择回滚目标（需 read 权限）",
+			InputSchema: map[string]interface{}{"type": "object", "required": []string{"app_id", "page_id"}, "properties": map[string]interface{}{"app_id": map[string]interface{}{"type": "string", "description": "已注册小程序 AppID"}, "page_id": map[string]interface{}{"type": "string", "description": "页面唯一标识"}}},
 		},
 		{
-			Name:        "sdui.page.rollback",
-			Description: "将页面原子回滚到历史版本并立即发布（需要人工确认）",
-			InputSchema: map[string]interface{}{"type": "object", "required": []string{"app_id", "page_id", "target_revision", "confirmed"}, "properties": map[string]interface{}{"app_id": map[string]interface{}{"type": "string"}, "page_id": map[string]interface{}{"type": "string"}, "target_revision": map[string]interface{}{"type": "integer", "minimum": 1}, "confirmed": map[string]interface{}{"type": "boolean", "description": "人工确认必须为 true"}}},
+			Name:        "sdui_page_rollback",
+			Description: "将页面原子回滚到历史版本并立即发布，必须人工确认 confirmed=true（需 release 权限）",
+			InputSchema: map[string]interface{}{"type": "object", "required": []string{"app_id", "page_id", "target_revision", "confirmed"}, "properties": map[string]interface{}{"app_id": map[string]interface{}{"type": "string", "description": "已注册小程序 AppID"}, "page_id": map[string]interface{}{"type": "string", "description": "页面唯一标识"}, "target_revision": map[string]interface{}{"type": "integer", "minimum": 1}, "confirmed": map[string]interface{}{"type": "boolean", "description": "人工确认必须为 true"}}},
 		},
 		{
-			Name:        "sdui.page.set_current",
-			Description: "将已发布页面设置为指定小程序当前激活主页（需要人工确认）",
-			InputSchema: map[string]interface{}{"type": "object", "required": []string{"app_id", "page_id", "confirmed"}, "properties": map[string]interface{}{"app_id": map[string]interface{}{"type": "string"}, "page_id": map[string]interface{}{"type": "string"}, "confirmed": map[string]interface{}{"type": "boolean", "description": "人工确认必须为 true"}}},
+			Name:        "sdui_page_set_current",
+			Description: "将已发布页面设置为指定小程序当前激活主页，必须人工确认 confirmed=true（需 release 权限）",
+			InputSchema: map[string]interface{}{"type": "object", "required": []string{"app_id", "page_id", "confirmed"}, "properties": map[string]interface{}{"app_id": map[string]interface{}{"type": "string", "description": "已注册小程序 AppID"}, "page_id": map[string]interface{}{"type": "string", "description": "页面唯一标识"}, "confirmed": map[string]interface{}{"type": "boolean", "description": "人工确认必须为 true"}}},
 		},
 		{
-			Name:        "sdui.page.share_card",
-			Description: "为已发布页面生成并持久化微信好友/朋友圈分享图（需要人工确认）",
-			InputSchema: map[string]interface{}{"type": "object", "required": []string{"app_id", "page_id", "confirmed"}, "properties": map[string]interface{}{"app_id": map[string]interface{}{"type": "string"}, "page_id": map[string]interface{}{"type": "string"}, "host": map[string]interface{}{"type": "string", "description": "服务 HTTPS 根地址，可选"}, "confirmed": map[string]interface{}{"type": "boolean", "description": "人工确认必须为 true"}}},
+			Name:        "sdui_page_share_card",
+			Description: "为已发布页面生成并持久化微信好友/朋友圈分享图，必须人工确认 confirmed=true（需 release 权限）",
+			InputSchema: map[string]interface{}{"type": "object", "required": []string{"app_id", "page_id", "confirmed"}, "properties": map[string]interface{}{"app_id": map[string]interface{}{"type": "string", "description": "已注册小程序 AppID"}, "page_id": map[string]interface{}{"type": "string", "description": "页面唯一标识"}, "host": map[string]interface{}{"type": "string", "description": "服务 HTTPS 根地址，可选"}, "confirmed": map[string]interface{}{"type": "boolean", "description": "人工确认必须为 true"}}},
 		},
 		{
-			Name:        "sdui.operation.execute",
-			Description: "执行游戏兑换和查询等通用动作；领域运营写操作请使用 sdui.domain.execute",
-			InputSchema: map[string]interface{}{"type": "object", "required": []string{"app_id", "endpoint"}, "properties": map[string]interface{}{"app_id": map[string]interface{}{"type": "string"}, "endpoint": map[string]interface{}{"type": "string"}, "id": map[string]interface{}{"type": "string"}, "payload": map[string]interface{}{"type": "object"}, "idempotency_key": map[string]interface{}{"type": "string"}}},
+			Name:        "sdui_operation_execute",
+			Description: "执行游戏兑换和查询等通用动作；领域运营写操作请使用 sdui_domain_execute（需 write:draft 权限）",
+			InputSchema: map[string]interface{}{"type": "object", "required": []string{"app_id", "endpoint"}, "properties": map[string]interface{}{"app_id": map[string]interface{}{"type": "string", "description": "已注册小程序 AppID"}, "endpoint": map[string]interface{}{"type": "string", "description": "受控通用端点名"}, "id": map[string]interface{}{"type": "string"}, "payload": map[string]interface{}{"type": "object", "additionalProperties": true}, "idempotency_key": map[string]interface{}{"type": "string"}}},
 		},
 		{
-			Name:        "sdui.payment.sandbox",
+			Name:        "sdui_payment_sandbox",
 			Description: "创建或推进本地支付沙箱订单，覆盖成功、取消、失败、退款和会员权益发放（生产环境禁止调用，需 release 权限与 confirmed=true）",
-			InputSchema: map[string]interface{}{"type": "object", "required": []string{"app_id", "operation", "confirmed"}, "properties": map[string]interface{}{"app_id": map[string]interface{}{"type": "string"}, "operation": map[string]interface{}{"type": "string", "enum": []string{"create", "success", "cancel", "fail", "refund"}}, "user_id": map[string]interface{}{"type": "integer", "minimum": 1}, "openid": map[string]interface{}{"type": "string"}, "sku": map[string]interface{}{"type": "string"}, "out_trade_no": map[string]interface{}{"type": "string"}, "idempotency_key": map[string]interface{}{"type": "string"}, "confirmed": map[string]interface{}{"type": "boolean", "description": "必须为 true 以确认执行支付沙箱操作"}}},
+			InputSchema: map[string]interface{}{"type": "object", "required": []string{"app_id", "operation", "confirmed"}, "properties": map[string]interface{}{"app_id": map[string]interface{}{"type": "string", "description": "已注册小程序 AppID"}, "operation": map[string]interface{}{"type": "string", "enum": []string{"create", "success", "cancel", "fail", "refund"}}, "user_id": map[string]interface{}{"type": "integer", "minimum": 1}, "openid": map[string]interface{}{"type": "string"}, "sku": map[string]interface{}{"type": "string"}, "out_trade_no": map[string]interface{}{"type": "string"}, "idempotency_key": map[string]interface{}{"type": "string"}, "confirmed": map[string]interface{}{"type": "boolean", "description": "必须为 true 以确认执行支付沙箱操作"}}},
 		},
 		{
-			Name:        "sdui.production.readiness",
-			Description: "只读检查指定小程序上线所需生产配置，不返回任何密钥原文",
-			InputSchema: map[string]interface{}{"type": "object", "required": []string{"app_id"}, "properties": map[string]interface{}{"app_id": map[string]interface{}{"type": "string"}}},
+			Name:        "sdui_production_readiness",
+			Description: "只读检查指定小程序上线所需生产配置，不返回任何密钥原文（需 read 权限）",
+			InputSchema: map[string]interface{}{"type": "object", "required": []string{"app_id"}, "properties": map[string]interface{}{"app_id": map[string]interface{}{"type": "string", "description": "已注册小程序 AppID"}}},
 		},
 		{
-			Name:        "sdui.admin.execute",
-			Description: "全租户高权限业务管理操作：覆盖所有小程序的配置、能力、WebView、主题、上游、歌推推运营（用户检索/画像、VIP、5大权限点、配额账本、订阅、歌手盾托管、定制榜、客服/推广/工单、数据引擎运维）、商品、会员、栏目、文章、评论和短剧；管理员账号与 MCP Token 管理永不开放",
-			InputSchema: map[string]interface{}{"type": "object", "required": []string{"app_id", "operation", "confirmed"}, "properties": map[string]interface{}{"app_id": map[string]interface{}{"type": "string"}, "operation": map[string]interface{}{"type": "string", "enum": AdminMCPOperations}, "payload": map[string]interface{}{"type": "object"}, "confirmed": map[string]interface{}{"type": "boolean", "description": "写操作必须为 true；只读操作可为 false"}}},
+			Name:        "sdui_admin_execute",
+			Description: "全租户高权限业务管理操作：覆盖小程序配置、能力、WebView、主题、上游、歌推推运营（运营概览、客户检索/分组/画像、VIP、5大权限点、配额账本、订阅、歌手盾托管、定制榜、客服/推广/工单、数据引擎运维）、商品、会员、栏目、文章、评论和短剧；只读 operation 仅需 read 权限，写操作需 release 权限且 confirmed=true；管理员账号与 MCP Token 管理永不开放",
+			InputSchema: map[string]interface{}{"type": "object", "required": []string{"app_id", "operation"}, "properties": map[string]interface{}{"app_id": map[string]interface{}{"type": "string", "description": "已注册小程序 AppID"}, "operation": map[string]interface{}{"type": "string", "enum": AdminMCPOperations, "description": "管理操作名，如 gtt.overview.get / gtt.user.search / gtt.user.profile / gtt.vip.save"}, "payload": map[string]interface{}{"type": "object", "additionalProperties": true, "description": "具体操作参数对象"}, "confirmed": map[string]interface{}{"type": "boolean", "description": "写操作必须为 true；只读查询可省略或为 false"}}},
 		},
 		{
-			Name:        "sdui.domain.list",
-			Description: "只读查询指定租户的领域运营记录：订单、售后、斗师档案、服务任务、会话、提现和媒体",
-			InputSchema: map[string]interface{}{"type": "object", "required": []string{"app_id", "kind"}, "properties": map[string]interface{}{"app_id": map[string]interface{}{"type": "string"}, "kind": map[string]interface{}{"type": "string", "enum": []string{"order", "after_sale", "service_profile", "task", "thread", "withdraw", "media"}}, "payload": map[string]interface{}{"type": "object"}}},
+			Name:        "sdui_domain_list",
+			Description: "只读查询指定租户的领域运营记录：订单、售后、斗师档案、服务任务、会话、提现和媒体（需 read 权限）",
+			InputSchema: map[string]interface{}{"type": "object", "required": []string{"app_id", "kind"}, "properties": map[string]interface{}{"app_id": map[string]interface{}{"type": "string", "description": "已注册小程序 AppID"}, "kind": map[string]interface{}{"type": "string", "enum": []string{"order", "after_sale", "service_profile", "task", "thread", "withdraw", "media"}}, "payload": map[string]interface{}{"type": "object", "additionalProperties": true}}},
 		},
 		{
-			Name:        "sdui.domain.execute",
+			Name:        "sdui_domain_execute",
 			Description: "执行管理员领域运营动作：订单履约、售后裁决、提现审核、斗师认证与报价、客服指派和媒体审核；必须 confirmed=true 且具备 release 权限；chat.send 与钱包操作需在 payload 中提供 user_id",
-			InputSchema: map[string]interface{}{"type": "object", "required": []string{"app_id", "endpoint", "payload", "confirmed", "idempotency_key"}, "properties": map[string]interface{}{"app_id": map[string]interface{}{"type": "string"}, "endpoint": map[string]interface{}{"type": "string", "enum": AdminDomainWriteOperations()}, "payload": map[string]interface{}{"type": "object"}, "confirmed": map[string]interface{}{"type": "boolean"}, "idempotency_key": map[string]interface{}{"type": "string", "description": "写操作幂等键，至少 8 个字符"}}},
+			InputSchema: map[string]interface{}{"type": "object", "required": []string{"app_id", "endpoint", "payload", "confirmed", "idempotency_key"}, "properties": map[string]interface{}{"app_id": map[string]interface{}{"type": "string", "description": "已注册小程序 AppID"}, "endpoint": map[string]interface{}{"type": "string", "enum": AdminDomainWriteOperations()}, "payload": map[string]interface{}{"type": "object", "additionalProperties": true}, "confirmed": map[string]interface{}{"type": "boolean", "description": "写操作必须为 true"}, "idempotency_key": map[string]interface{}{"type": "string", "description": "写操作幂等键，至少 8 个字符"}}},
 		},
 	}
 	for index := range tools {
 		name := tools[index].Name
-		readOnly := name == "sdui.acceptance.run" || name == "sdui.production.readiness" || strings.HasSuffix(name, ".list") || strings.HasSuffix(name, ".get") || strings.HasSuffix(name, ".validate") || strings.HasSuffix(name, ".preview") || strings.HasSuffix(name, ".screenshot") || strings.HasSuffix(name, ".revisions")
+		readOnly := name == "sdui_acceptance_run" || name == "sdui_production_readiness" ||
+			strings.HasSuffix(name, "_list") || strings.HasSuffix(name, "_get") ||
+			strings.HasSuffix(name, "_validate") || strings.HasSuffix(name, "_preview") ||
+			strings.HasSuffix(name, "_screenshot") || strings.HasSuffix(name, "_revisions")
 		tools[index].RequiredScope = mcpToolRequiredScope(name)
-		tools[index].Annotations = map[string]interface{}{"readOnlyHint": readOnly, "destructiveHint": strings.HasSuffix(name, ".delete") || strings.HasSuffix(name, ".rollback"), "openWorldHint": false, "requiredScope": tools[index].RequiredScope, "required_scope": tools[index].RequiredScope}
+		// 严格遵循 MCP 标准 ToolAnnotations 字段，杜绝非标准字段导致严格客户端解析失败
+		tools[index].Annotations = map[string]interface{}{
+			"readOnlyHint":    readOnly,
+			"destructiveHint": strings.HasSuffix(name, "_delete") || strings.HasSuffix(name, "_rollback"),
+			"openWorldHint":   false,
+		}
 	}
 	return tools
 }
 
-// mcpToolRequiredScope 返回工具执行所需的最小权限范围，供 AI 在调用前规划授权。
+// mcpToolRequiredScope 返回工具执行所需的最小权限范围，供服务端门控与单测使用。
 func mcpToolRequiredScope(name string) string {
-	switch name {
-	case "sdui.app.list", "sdui.capability.list", "sdui.capability.validate", "sdui.acceptance.run", "sdui.production.readiness", "sdui.webview.list", "sdui.webview.validate", "sdui.page.list", "sdui.page.get", "sdui.template.list", "sdui.template.get", "sdui.page.validate", "sdui.page.preview", "sdui.page.screenshot", "sdui.page.revisions", "sdui.domain.list":
+	switch CanonicalMCPToolName(name) {
+	case "sdui_app_list", "sdui_capability_list", "sdui_capability_validate", "sdui_acceptance_run", "sdui_production_readiness", "sdui_webview_list", "sdui_webview_validate", "sdui_page_list", "sdui_page_get", "sdui_template_list", "sdui_template_get", "sdui_page_validate", "sdui_page_preview", "sdui_page_screenshot", "sdui_page_revisions", "sdui_domain_list":
 		return "read"
-	case "sdui.admin.execute", "sdui.domain.execute":
+	case "sdui_admin_execute", "sdui_domain_execute":
 		return "release"
-	case "sdui.file.prepare_upload", "sdui.template.save", "sdui.template.delete", "sdui.page.create", "sdui.page.patch":
+	case "sdui_file_prepare_upload", "sdui_template_save", "sdui_template_delete", "sdui_page_create", "sdui_page_patch":
 		return "write:draft"
-	case "sdui.capability.configure", "sdui.page.publish", "sdui.page.rollback", "sdui.page.set_current", "sdui.page.share_card", "sdui.payment.sandbox":
+	case "sdui_capability_configure", "sdui_page_publish", "sdui_page_rollback", "sdui_page_set_current", "sdui_page_share_card", "sdui_payment_sandbox":
 		return "release"
-	case "sdui.operation.execute":
+	case "sdui_operation_execute":
 		return "write:draft"
 	default:
 		return ""
@@ -403,13 +473,23 @@ func (m *MCPService) HandleJSONRPCWithContext(actorID, tenantID string, scopes [
 		resp.Result = map[string]interface{}{}
 
 	case "initialize":
+		protoVersion := "2024-11-05"
+		var initParams struct {
+			ProtocolVersion string `json:"protocolVersion"`
+		}
+		if len(req.Params) > 0 && json.Unmarshal(req.Params, &initParams) == nil {
+			switch strings.TrimSpace(initParams.ProtocolVersion) {
+			case "2025-03-26", "2025-06-18", "2024-11-05":
+				protoVersion = strings.TrimSpace(initParams.ProtocolVersion)
+			}
+		}
 		resp.Result = map[string]interface{}{
-			"protocolVersion": "2024-11-05",
+			"protocolVersion": protoVersion,
 			"serverInfo": map[string]string{
 				"name":    "sdui-mcp-server",
-				"version": "2.0.0",
+				"version": "2.1.0",
 			},
-			"instructions": "先读取 resources/read 资源 sdui://rules 和 sdui://api，再调用 tools/list。本服务采用纯 SDUI 2.0 协议（18 无样式原子原语 + Mini-Tailwind JIT tw/active_tw/conditional_tw + data_sources + 26 Safe Pipes + 17 条件操作符）。先 app.list/page.list/page.get，优先复用模板；所有写入都基于最新 expected_revision。AI 默认只写草稿；发布、回滚、设置主页和生成分享图必须由人审查后 confirmed=true。任何工具失败都先按 structuredContent.recovery 修复，不得绕过权限或校验。",
+			"instructions": "先读取 resources/read 资源 sdui://rules 和 sdui://api，再调用 tools/list。本服务采用纯 SDUI 2.0 协议（18 无样式原子原语 + Mini-Tailwind JIT tw/active_tw/conditional_tw + data_sources + 26 Safe Pipes + 17 条件操作符）。全部工具采用标准下划线命名（如 sdui_app_list、sdui_page_list、sdui_admin_execute）。先 sdui_app_list/sdui_page_list/sdui_page_get，优先复用模板；所有写入都基于最新 expected_revision。AI 默认只写草稿；发布、回滚、设置主页和生成分享图必须由人审查后 confirmed=true。任何工具失败都先按 structuredContent.recovery 修复，不得绕过权限或校验。",
 			"capabilities": map[string]interface{}{
 				"tools":     map[string]bool{"listChanged": false},
 				"resources": map[string]bool{"subscribe": false, "listChanged": false},
@@ -591,11 +671,12 @@ func layoutHeight(ir *models.PageLayoutIR) int {
 	return ir.TotalHeight
 }
 
-// validateMCPArguments 在执行前落实 tools/list 暴露的最小参数契约。
+// validateMCPArguments 在执行前落实 tools/list 暴露的最小参数契约（支持旧点号名自动归一化）。
 func validateMCPArguments(name string, args map[string]interface{}, tools []MCPToolDefinition) error {
+	canonical := CanonicalMCPToolName(name)
 	var definition *MCPToolDefinition
 	for index := range tools {
-		if tools[index].Name == name {
+		if tools[index].Name == canonical {
 			definition = &tools[index]
 			break
 		}
@@ -609,7 +690,7 @@ func validateMCPArguments(name string, args map[string]interface{}, tools []MCPT
 	if err := validateMCPSchemaValue("arguments", args, definition.InputSchema); err != nil {
 		return err
 	}
-	if name == "sdui.page.patch" {
+	if canonical == "sdui_page_patch" {
 		rawOps, ok := args["ops"].([]interface{})
 		if !ok {
 			return errors.New("参数 ops 必须为数组")
@@ -635,7 +716,7 @@ func validateMCPArguments(name string, args map[string]interface{}, tools []MCPT
 			}
 		}
 	}
-	if name == "sdui.page.validate" {
+	if canonical == "sdui_page_validate" {
 		if _, hasPage := args["page"]; !hasPage {
 			if protocol, hasProtocol := args["protocol"]; !hasProtocol || strings.TrimSpace(fmt.Sprintf("%v", protocol)) == "" {
 				if _, hasApp := args["app_id"]; !hasApp {
@@ -750,18 +831,19 @@ func (m *MCPService) ExecuteTool(name string, args map[string]interface{}) (inte
 	return m.ExecuteToolWithContext("stdio_local", "", []string{"read", "write:draft", "release"}, name, args)
 }
 
-// ExecuteToolWithContext 在租户与权限隔离上下文下安全执行 MCP 工具
+// ExecuteToolWithContext 在租户与权限隔离上下文下安全执行 MCP 工具（同时向后兼容历史点号工具名）。
 func (m *MCPService) ExecuteToolWithContext(actorID, tenantID string, scopes []string, name string, args map[string]interface{}) (interface{}, error) {
 	if args == nil {
 		args = make(map[string]interface{})
 	}
+	canonicalName := CanonicalMCPToolName(name)
 
 	// 记录调用审计跟踪 (对敏感字段进行安全脱敏)
 	sanitizedArgs := sanitizeMCPArgs(args)
-	mcpAuditf("【MCP审计】Actor=%s Tenant=%s Tool=%s Args=%+v", actorID, tenantID, name, sanitizedArgs)
+	mcpAuditf("【MCP审计】Actor=%s Tenant=%s Tool=%s Args=%+v", actorID, tenantID, canonicalName, sanitizedArgs)
 
-	switch name {
-	case "sdui.template.list":
+	switch canonicalName {
+	case "sdui_template_list":
 		if !hasScope(scopes, "read") {
 			return nil, errors.New("权限不足: 需要 read 权限以查询行业模板列表")
 		}
@@ -784,7 +866,7 @@ func (m *MCPService) ExecuteToolWithContext(actorID, tenantID string, scopes []s
 			"templates": templates,
 		}, nil
 
-	case "sdui.template.get":
+	case "sdui_template_get":
 		if !hasScope(scopes, "read") {
 			return nil, errors.New("权限不足: 需要 read 权限以读取模板")
 		}
@@ -800,7 +882,7 @@ func (m *MCPService) ExecuteToolWithContext(actorID, tenantID string, scopes []s
 		}
 		return m.templateService.GetTemplate(appID, templateID)
 
-	case "sdui.template.save":
+	case "sdui_template_save":
 		if !hasScope(scopes, "write:draft") {
 			return nil, errors.New("权限不足: 需要 write:draft 权限以保存用户模板")
 		}
@@ -840,7 +922,7 @@ func (m *MCPService) ExecuteToolWithContext(actorID, tenantID string, scopes []s
 		}
 		return m.templateService.SaveCustomTemplate(&template, actorID, expectedRevision)
 
-	case "sdui.template.delete":
+	case "sdui_template_delete":
 		if !hasScope(scopes, "write:draft") {
 			return nil, errors.New("权限不足: 需要 write:draft 权限以删除用户模板")
 		}
@@ -861,7 +943,7 @@ func (m *MCPService) ExecuteToolWithContext(actorID, tenantID string, scopes []s
 		}
 		return map[string]interface{}{"status": "deleted", "app_id": appID, "template_id": templateID}, nil
 
-	case "sdui.app.list":
+	case "sdui_app_list":
 		if !hasScope(scopes, "read") {
 			return nil, errors.New("权限不足: 需要 read 权限以查询小程序列表")
 		}
@@ -888,7 +970,7 @@ func (m *MCPService) ExecuteToolWithContext(actorID, tenantID string, scopes []s
 		}
 		return map[string]interface{}{"total": len(apps), "apps": apps}, nil
 
-	case "sdui.capability.list":
+	case "sdui_capability_list":
 		if !hasScope(scopes, "read") {
 			return nil, errors.New("权限不足: 需要 read 权限以查询能力矩阵")
 		}
@@ -905,7 +987,7 @@ func (m *MCPService) ExecuteToolWithContext(actorID, tenantID string, scopes []s
 		}
 		return map[string]interface{}{"app_id": appID, "total": len(capabilities), "capabilities": capabilities}, nil
 
-	case "sdui.acceptance.run":
+	case "sdui_acceptance_run":
 		if !hasScope(scopes, "read") {
 			return nil, errors.New("权限不足: 需要 read 权限以生成验收清单")
 		}
@@ -1008,7 +1090,7 @@ func (m *MCPService) ExecuteToolWithContext(actorID, tenantID string, scopes []s
 		blockCoverage := sortedMapKeys(coverageBlocks)
 		actionCoverage := sortedMapKeys(coverageActions)
 		return map[string]interface{}{
-			"tool": "sdui.acceptance.run", "mode": "read_only", "app_id": appID, "page_id": pageID, "capability": capabilityFilter,
+			"tool": "sdui_acceptance_run", "mode": "read_only", "app_id": appID, "page_id": pageID, "capability": capabilityFilter,
 			"generated_at": time.Now().Format(time.RFC3339), "pages": items,
 			"summary": map[string]interface{}{
 				"page_count": len(items), "protocol_valid_count": protocolValidCount, "capability_valid_count": capabilityValidCount,
@@ -1017,7 +1099,7 @@ func (m *MCPService) ExecuteToolWithContext(actorID, tenantID string, scopes []s
 			"next_steps": []string{"逐页执行 page.validate、capability.validate、page.preview、page.screenshot", "在微信开发者工具中按同一 AppID 执行主流程与失败流程", "仅在人工确认且具备 release 权限后发布"},
 		}, nil
 
-	case "sdui.production.readiness":
+	case "sdui_production_readiness":
 		if !hasScope(scopes, "read") {
 			return nil, errors.New("权限不足: 需要 read 权限以检查生产配置")
 		}
@@ -1027,24 +1109,34 @@ func (m *MCPService) ExecuteToolWithContext(actorID, tenantID string, scopes []s
 		}
 		return CheckProductionReadiness(appID, config.Cfg)
 
-	case "sdui.admin.execute":
-		if !hasScope(scopes, "release") {
+	case "sdui_admin_execute":
+		operation, _ := args["operation"].(string)
+		operation = strings.TrimSpace(operation)
+		isReadOp := adminMCPReadOperations[operation]
+		if isReadOp {
+			if !hasScope(scopes, "read") && !hasScope(scopes, "release") {
+				return nil, errors.New("权限不足: 执行只读管理查询需要 read 或 release 权限")
+			}
+		} else if !hasScope(scopes, "release") {
 			return nil, errors.New("权限不足: 需要 release 权限以执行管理操作")
 		}
-		confirmed, ok := args["confirmed"].(bool)
-		if !ok {
-			return nil, errors.New("confirmed 必须为布尔值")
+		confirmed := false
+		if rawConf, exists := args["confirmed"]; exists && rawConf != nil {
+			b, ok := rawConf.(bool)
+			if !ok {
+				return nil, errors.New("confirmed 必须为布尔值")
+			}
+			confirmed = b
 		}
 		appID, err := resolveMCPAppID(args, tenantID)
 		if err != nil {
 			return nil, err
 		}
-		operation, _ := args["operation"].(string)
 		payload, _ := args["payload"].(map[string]interface{})
 		if payload == nil {
 			payload = map[string]interface{}{}
 		}
-		if !adminMCPReadOperations[operation] && !confirmed {
+		if !isReadOp && !confirmed {
 			return nil, errors.New("管理写操作必须传入 confirmed=true 二次确认")
 		}
 		payload["confirmed"] = confirmed
@@ -1054,7 +1146,7 @@ func (m *MCPService) ExecuteToolWithContext(actorID, tenantID string, scopes []s
 		}
 		return map[string]interface{}{"app_id": appID, "operation": operation, "data": result}, nil
 
-	case "sdui.domain.list":
+	case "sdui_domain_list":
 		if !hasScope(scopes, "read") {
 			return nil, errors.New("权限不足: 需要 read 权限以读取领域运营记录")
 		}
@@ -1082,7 +1174,7 @@ func (m *MCPService) ExecuteToolWithContext(actorID, tenantID string, scopes []s
 		}
 		return map[string]interface{}{"app_id": appID, "kind": kind, "data": result}, nil
 
-	case "sdui.domain.execute":
+	case "sdui_domain_execute":
 		if !hasScope(scopes, "release") {
 			return nil, errors.New("权限不足: 需要 release 权限以执行领域运营动作")
 		}
@@ -1117,7 +1209,7 @@ func (m *MCPService) ExecuteToolWithContext(actorID, tenantID string, scopes []s
 		}
 		return map[string]interface{}{"app_id": appID, "endpoint": endpoint, "data": result}, nil
 
-	case "sdui.webview.list":
+	case "sdui_webview_list":
 		if !hasScope(scopes, "read") {
 			return nil, errors.New("权限不足: 需要 read 权限以读取 WebView 登记表")
 		}
@@ -1134,7 +1226,7 @@ func (m *MCPService) ExecuteToolWithContext(actorID, tenantID string, scopes []s
 		}
 		return map[string]interface{}{"app_id": appID, "total": len(entries), "entries": entries}, nil
 
-	case "sdui.webview.validate":
+	case "sdui_webview_validate":
 		if !hasScope(scopes, "read") {
 			return nil, errors.New("权限不足: 需要 read 权限以校验 WebView url_key")
 		}
@@ -1152,7 +1244,7 @@ func (m *MCPService) ExecuteToolWithContext(actorID, tenantID string, scopes []s
 		}
 		return map[string]interface{}{"app_id": appID, "valid": true, "entry": entry}, nil
 
-	case "sdui.capability.validate":
+	case "sdui_capability_validate":
 		if !hasScope(scopes, "read") {
 			return nil, errors.New("权限不足: 需要 read 权限以校验页面能力")
 		}
@@ -1194,7 +1286,7 @@ func (m *MCPService) ExecuteToolWithContext(actorID, tenantID string, scopes []s
 		}
 		return map[string]interface{}{"app_id": appID, "page_id": pageID, "report": report}, nil
 
-	case "sdui.capability.configure":
+	case "sdui_capability_configure":
 		if !hasScope(scopes, "release") {
 			return nil, errors.New("权限不足: 需要 release 权限以配置租户能力")
 		}
@@ -1220,7 +1312,7 @@ func (m *MCPService) ExecuteToolWithContext(actorID, tenantID string, scopes []s
 		}
 		return map[string]interface{}{"status": "configured", "app_id": appID, "capability": capability, "config": entry}, nil
 
-	case "sdui.page.list":
+	case "sdui_page_list":
 		if !hasScope(scopes, "read") {
 			return nil, errors.New("权限不足: 需要 read 权限以查询页面列表")
 		}
@@ -1237,7 +1329,7 @@ func (m *MCPService) ExecuteToolWithContext(actorID, tenantID string, scopes []s
 		}
 		return map[string]interface{}{"app_id": appID, "total": len(pages), "pages": pages}, nil
 
-	case "sdui.page.get":
+	case "sdui_page_get":
 		if !hasScope(scopes, "read") {
 			return nil, errors.New("权限不足: 需要 read 权限以读取页面协议")
 		}
@@ -1267,7 +1359,7 @@ func (m *MCPService) ExecuteToolWithContext(actorID, tenantID string, scopes []s
 		}
 		return map[string]interface{}{"source": "published", "page": page, "protocol": mcpPageProtocol(page)}, nil
 
-	case "sdui.file.prepare_upload":
+	case "sdui_file_prepare_upload":
 		if !hasScope(scopes, "write:draft") {
 			return nil, errors.New("权限不足: 需要 write:draft 权限以上传图片")
 		}
@@ -1291,7 +1383,7 @@ func (m *MCPService) ExecuteToolWithContext(actorID, tenantID string, scopes []s
 		}
 		return result, nil
 
-	case "sdui.page.create":
+	case "sdui_page_create":
 		if !hasScope(scopes, "write:draft") {
 			return nil, errors.New("权限不足: 需要 write:draft 权限以创建页面草稿")
 		}
@@ -1383,7 +1475,7 @@ func (m *MCPService) ExecuteToolWithContext(actorID, tenantID string, scopes []s
 			"status":   draft.Status,
 		}, nil
 
-	case "sdui.page.patch":
+	case "sdui_page_patch":
 		if !hasScope(scopes, "write:draft") {
 			return nil, errors.New("权限不足: 需要 write:draft 权限以应用局部补丁")
 		}
@@ -1441,7 +1533,7 @@ func (m *MCPService) ExecuteToolWithContext(actorID, tenantID string, scopes []s
 			"applied_ops_num": len(ops),
 		}, nil
 
-	case "sdui.page.validate":
+	case "sdui_page_validate":
 		if !hasScope(scopes, "read") {
 			return nil, errors.New("权限不足: 需要 read 权限以校验协议")
 		}
@@ -1514,7 +1606,7 @@ func (m *MCPService) ExecuteToolWithContext(actorID, tenantID string, scopes []s
 		report := ValidateDynamicPageForRelease(page)
 		return report, nil
 
-	case "sdui.page.preview":
+	case "sdui_page_preview":
 		if !hasScope(scopes, "read") {
 			return nil, errors.New("权限不足: 需要 read 权限以预览信封")
 		}
@@ -1553,7 +1645,7 @@ func (m *MCPService) ExecuteToolWithContext(actorID, tenantID string, scopes []s
 		applyPageEnvelopeEnrichers(envelope, appID, false, 0)
 		return envelope, nil
 
-	case "sdui.page.screenshot":
+	case "sdui_page_screenshot":
 		if !hasScope(scopes, "read") {
 			return nil, errors.New("权限不足: 需要 read 权限以执行截图分析")
 		}
@@ -1687,7 +1779,7 @@ func (m *MCPService) ExecuteToolWithContext(actorID, tenantID string, scopes []s
 			"issues":          issues,
 		}, nil
 
-	case "sdui.page.publish":
+	case "sdui_page_publish":
 		// 1. 权限范围检查: 必须具备 release 权限
 		if !hasScope(scopes, "release") {
 			return nil, errors.New("权限不足: 当前操作者未被授予 release 权限，禁止发布页面到线上")
@@ -1738,7 +1830,7 @@ func (m *MCPService) ExecuteToolWithContext(actorID, tenantID string, scopes []s
 			"published_at": time.Now().Format(time.RFC3339),
 		}, nil
 
-	case "sdui.page.revisions":
+	case "sdui_page_revisions":
 		if !hasScope(scopes, "read") {
 			return nil, errors.New("权限不足: 需要 read 权限以查询历史版本")
 		}
@@ -1760,7 +1852,7 @@ func (m *MCPService) ExecuteToolWithContext(actorID, tenantID string, scopes []s
 		}
 		return map[string]interface{}{"app_id": appID, "page_id": pageID, "total": len(protocolRevisions), "revisions": protocolRevisions}, nil
 
-	case "sdui.page.rollback":
+	case "sdui_page_rollback":
 		if !hasScope(scopes, "release") {
 			return nil, errors.New("权限不足: 需要 release 权限以回滚页面")
 		}
@@ -1785,7 +1877,7 @@ func (m *MCPService) ExecuteToolWithContext(actorID, tenantID string, scopes []s
 		}
 		return map[string]interface{}{"status": "published", "app_id": appID, "page_id": pageID, "revision": page.Revision, "rolled_back_from": targetRevision}, nil
 
-	case "sdui.page.set_current":
+	case "sdui_page_set_current":
 		if !hasScope(scopes, "release") {
 			return nil, errors.New("权限不足: 需要 release 权限以设置当前主页")
 		}
@@ -1812,7 +1904,7 @@ func (m *MCPService) ExecuteToolWithContext(actorID, tenantID string, scopes []s
 		}
 		return map[string]interface{}{"status": "current", "app_id": appID, "page_id": pageID}, nil
 
-	case "sdui.page.share_card":
+	case "sdui_page_share_card":
 		if !hasScope(scopes, "release") {
 			return nil, errors.New("权限不足: 需要 release 权限以生成分享图")
 		}
@@ -1836,7 +1928,7 @@ func (m *MCPService) ExecuteToolWithContext(actorID, tenantID string, scopes []s
 		}
 		return map[string]interface{}{"status": "updated", "app_id": appID, "page_id": pageID, "host": strings.TrimRight(host, "/")}, nil
 
-	case "sdui.operation.execute":
+	case "sdui_operation_execute":
 		if !hasScope(scopes, "write:draft") {
 			return nil, errors.New("权限不足: 需要 write:draft 权限以执行通用能力动作")
 		}
@@ -1868,10 +1960,10 @@ func (m *MCPService) ExecuteToolWithContext(actorID, tenantID string, scopes []s
 		}
 		return map[string]interface{}{"app_id": appID, "endpoint": endpoint, "result": result}, nil
 
-	case "sdui.payment.sandbox":
+	case "sdui_payment_sandbox":
 		// 生产环境强制封堵支付沙箱，防止伪造订单或发放免费权益。
 		if config.Cfg != nil && config.Cfg.IsProduction() {
-			return nil, errors.New("生产环境禁止调用支付沙箱工具 sdui.payment.sandbox")
+			return nil, errors.New("生产环境禁止调用支付沙箱工具 sdui_payment_sandbox")
 		}
 		if !hasScope(scopes, "release") {
 			return nil, errors.New("权限不足: 需要 release 权限以执行支付沙箱")
@@ -2103,7 +2195,7 @@ func mcpAPIResource(tools []MCPToolDefinition) map[string]interface{} {
 		},
 		"jsonrpc": map[string]interface{}{
 			"version":               "2.0",
-			"request":               map[string]interface{}{"jsonrpc": "2.0", "id": "request-id", "method": "tools/call", "params": map[string]interface{}{"name": "sdui.page.get", "arguments": map[string]interface{}{}}},
+			"request":               map[string]interface{}{"jsonrpc": "2.0", "id": "request-id", "method": "tools/call", "params": map[string]interface{}{"name": "sdui_page_get", "arguments": map[string]interface{}{}}},
 			"success_response":      map[string]interface{}{"jsonrpc": "2.0", "id": "request-id", "result": "method result"},
 			"error_response":        map[string]interface{}{"jsonrpc": "2.0", "id": "request-id", "error": map[string]interface{}{"code": -32602, "message": "Invalid params", "data": "optional"}},
 			"notification_behavior": "notifications/initialized 和 notifications/cancelled 成功处理但不返回响应",
@@ -2111,7 +2203,7 @@ func mcpAPIResource(tools []MCPToolDefinition) map[string]interface{} {
 		},
 		"tool_response": map[string]interface{}{
 			"success": map[string]interface{}{"isError": false, "requestId": "uuid", "structuredContent": "tool result", "content": []map[string]string{{"type": "text", "text": "JSON encoded tool result"}}, "data": "tool result"},
-			"error":   map[string]interface{}{"isError": true, "requestId": "uuid", "structuredContent": map[string]string{"code": "INVALID_ARGUMENT", "tool": "sdui.page.patch", "message": "human readable detail", "recovery": "machine actionable next step"}, "content": []map[string]string{{"type": "text", "text": "工具执行失败: ..."}}},
+			"error":   map[string]interface{}{"isError": true, "requestId": "uuid", "structuredContent": map[string]string{"code": "INVALID_ARGUMENT", "tool": "sdui_page_patch", "message": "human readable detail", "recovery": "machine actionable next step"}, "content": []map[string]string{{"type": "text", "text": "工具执行失败: ..."}}},
 			"note":    "tools/call 的业务失败使用 result.isError=true；只有 JSON-RPC 协议层失败才使用顶层 error。",
 		},
 		"authentication":            map[string]interface{}{"header": "X-MCP-Key", "admin_alternative": "Authorization: Bearer <admin_jwt>"},
@@ -2120,7 +2212,7 @@ func mcpAPIResource(tools []MCPToolDefinition) map[string]interface{} {
 		"scopes":                    map[string]string{"read": "读取模板、应用、页面并执行校验、预览、截图", "write:draft": "创建和修改草稿", "release": "发布、回滚、当前主页切换和分享图生成；均需 confirmed=true"},
 		"global_token":              true,
 		"app_id_rule":               "全局 Token 不绑定小程序；除仅读取内置模板外，每个工具必须在 arguments 中显式提供已注册 app_id；tenant-bound 凭证不能跨租户。",
-		"workflow":                  []string{"读取 sdui://rules 与 sdui://api", "sdui.app.list 选择 app_id", "sdui.capability.list 读取租户能力矩阵", "sdui.page.list/get 避免重复创建", "sdui.acceptance.run 生成只读验收清单", "sdui.template.list/get 选择最接近的模板", "需要新模板时调用 sdui.template.save", "sdui.page.create 创建不存在的草稿", "每轮先 page.get 取得 revision，再 page.patch(expected_revision)", "page.validate -> capability.validate -> page.preview -> page.screenshot；逐项修复 errors/issues", "人工核对实际 revision 后 page.publish(expected_revision, confirmed=true)", "需要时 page.share_card 与 page.set_current", "故障时 page.revisions 后人工确认 rollback"},
+		"workflow":                  []string{"读取 sdui://rules 与 sdui://api", "sdui_app_list 选择 app_id", "sdui_capability_list 读取租户能力矩阵", "sdui_page_list/sdui_page_get 避免重复创建", "sdui_acceptance_run 生成只读验收清单", "sdui_template_list/sdui_template_get 选择最接近的模板", "需要新模板时调用 sdui_template_save", "sdui_page_create 创建不存在的草稿", "每轮先 sdui_page_get 取得 revision，再 sdui_page_patch(expected_revision)", "sdui_page_validate -> sdui_capability_validate -> sdui_page_preview -> sdui_page_screenshot；逐项修复 errors/issues", "人工核对实际 revision 后 sdui_page_publish(expected_revision, confirmed=true)", "需要时 sdui_page_share_card 与 sdui_page_set_current", "故障时 sdui_page_revisions 后人工确认 sdui_page_rollback"},
 		"ai_breakthrough_workflow":  []string{"门户使用 tpl_ai_breakthrough_portal", "文章详情使用 tpl_ai_breakthrough_article", "会员页使用 tpl_ai_breakthrough_membership", "文章/VIP/评论数据由同源 HTTP 业务接口装配，MCP 只负责编排 SDUI 模板和页面", "商品金额、商户密钥、文章发布和评论后台审核不属于 SDUI MCP 权限边界"},
 		"ai_breakthrough_templates": map[string]interface{}{"portal": "tpl_ai_breakthrough_portal", "article_detail": "tpl_ai_breakthrough_article", "membership": "tpl_ai_breakthrough_membership", "article_access_fields": []string{"can_read", "markdown", "preview_markdown", "locked_reason", "locked_title", "unlock_label", "pay_sku"}, "membership_levels": []map[string]interface{}{{"level": 1, "name": "普通会员", "price_yuan": 9.9, "duration_days": 30}, {"level": 2, "name": "高级会员", "price_yuan": 29.9, "duration_days": 90}, {"level": 3, "name": "年度会员", "price_yuan": 99, "duration_days": 365}}, "rule": "RequiredLevel <= 当前有效会员等级可读；IsPaid=true 时无 ArticlePurchase 只能读取 FreeMarkdown"},
 		"ai_breakthrough_http": map[string]interface{}{
@@ -2142,12 +2234,12 @@ func mcpAPIResource(tools []MCPToolDefinition) map[string]interface{} {
 			},
 			"rules": []string{"文章正文权限只能由服务端返回字段 can_read、markdown、preview_markdown、locked_reason 决定", "MCP 不得把完整付费正文写入页面协议或模板", "前端动作只传 SKU，不传金额；金额由商品表读取", "评论图片必须先上传当前租户 COS CDN，再提交 image_url；服务端审核状态为 pending 时不可公开显示"},
 		},
-		"coverage":                  map[string]string{"app_selection": "sdui.app.list", "capability_inspection": "sdui.capability.list", "capability_validation": "sdui.capability.validate", "capability_configuration": "sdui.capability.configure", "acceptance_checklist": "sdui.acceptance.run", "webview_registry": "sdui.webview.list + sdui.webview.validate", "template_inspection": "sdui.template.list + sdui.template.get", "template_save": "sdui.template.save", "template_delete": "sdui.template.delete", "draft_creation": "sdui.page.create", "draft_editing": "sdui.page.patch", "validation": "sdui.page.validate", "preview": "sdui.page.preview", "visual_review": "sdui.page.screenshot", "image_upload": "sdui.file.prepare_upload", "publish": "sdui.page.publish", "history": "sdui.page.revisions", "rollback": "sdui.page.rollback", "homepage_activation": "sdui.page.set_current", "share_assets": "sdui.page.share_card", "domain_operations": "sdui.domain.list + sdui.domain.execute"},
+		"coverage":                  map[string]string{"app_selection": "sdui_app_list", "capability_inspection": "sdui_capability_list", "capability_validation": "sdui_capability_validate", "capability_configuration": "sdui_capability_configure", "acceptance_checklist": "sdui_acceptance_run", "webview_registry": "sdui_webview_list + sdui_webview_validate", "template_inspection": "sdui_template_list + sdui_template_get", "template_save": "sdui_template_save", "template_delete": "sdui_template_delete", "draft_creation": "sdui_page_create", "draft_editing": "sdui_page_patch", "validation": "sdui_page_validate", "preview": "sdui_page_preview", "visual_review": "sdui_page_screenshot", "image_upload": "sdui_file_prepare_upload", "publish": "sdui_page_publish", "history": "sdui_page_revisions", "rollback": "sdui_page_rollback", "homepage_activation": "sdui_page_set_current", "share_assets": "sdui_page_share_card", "admin_operations": "sdui_admin_execute", "domain_operations": "sdui_domain_list + sdui_domain_execute"},
 		"supported_runtime_actions": sortedMapKeys(allowedActionTypes),
 		"unsupported_or_admin_only": []string{"管理员账号与权限管理", "微信 AppSecret 与支付私钥配置", "数据库迁移与种子数据", "任意 HTTP 代理或任意脚本执行", "批量导出全部租户数据", "直接上传二进制到 MCP（必须使用预签名 COS PUT）"},
 		"coverage_note":             "MCP 完整覆盖 SDUI 页面与模板编排，不等同于覆盖全部业务后台。MCP 与 HTTP 管理接口复用 TemplateService、SDUIService、协议校验和截图服务；业务内容及敏感配置继续由受认证管理接口处理。",
 		"publish_gate":              map[string]interface{}{"required_scope": "release", "required_argument": "confirmed=true", "human_review": true},
-		"image_upload":              map[string]interface{}{"mcp_tool": "sdui.file.prepare_upload", "admin_endpoint": "/api/v1/admin/files/presigned-upload-url", "flow": []string{"调用工具申请预签名 PUT 地址", "调用方按 uploadHeaders 直接 PUT 二进制到 presignedUrl", "将 finalCosFileUrl 写入 page.patch 的图片字段"}, "prefix": "miniapps/{app_id}/", "stored_value": "CDN URL only", "acl": "由 COS 控制台 miniapps/* 规则统一管理"},
+		"image_upload":              map[string]interface{}{"mcp_tool": "sdui_file_prepare_upload", "admin_endpoint": "/api/v1/admin/files/presigned-upload-url", "flow": []string{"调用工具申请预签名 PUT 地址", "调用方按 uploadHeaders 直接 PUT 二进制到 presignedUrl", "将 finalCosFileUrl 写入 sdui_page_patch 的图片字段"}, "prefix": "miniapps/{app_id}/", "stored_value": "CDN URL only", "acl": "由 COS 控制台 miniapps/* 规则统一管理"},
 	}
 }
 

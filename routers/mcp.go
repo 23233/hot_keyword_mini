@@ -64,3 +64,17 @@ func HandleMCPRequest(ctx iris.Context) {
 	ctx.ContentType("application/json")
 	_, _ = ctx.Write(respBytes)
 }
+
+// HandleMCPMethodNotAllowed 按 MCP Streamable HTTP 规范对不支持的 GET/DELETE 返回 405 与 Allow: POST。
+func HandleMCPMethodNotAllowed(ctx iris.Context) {
+	ctx.Header("Allow", "POST")
+	ctx.StatusCode(iris.StatusMethodNotAllowed)
+	_ = ctx.JSON(iris.Map{
+		"jsonrpc": "2.0",
+		"id":      nil,
+		"error": iris.Map{
+			"code":    -32600,
+			"message": "MCP HTTP 端点仅支持 POST JSON-RPC 2.0 请求",
+		},
+	})
+}

@@ -80,7 +80,7 @@ func MCPAuthMiddleware(ctx iris.Context) {
 		}
 	}
 	if !authenticated && bearerToken != "" {
-		// 尝试通过管理员 JWT 校验
+		// 1) 尝试通过管理员 JWT 校验
 		adminAuth := services.NewAdminAuthService()
 		claims, err := adminAuth.ParseAdminToken(bearerToken)
 		if err == nil && claims != nil {
@@ -100,6 +100,14 @@ func MCPAuthMiddleware(ctx iris.Context) {
 			}
 			if claimAppID, ok := claims["app_id"].(string); ok && strings.TrimSpace(claimAppID) != "" {
 				ctx.Values().Set("mcp_tenant_id", strings.TrimSpace(claimAppID))
+			}
+		} else if tokenRecord, tkErr := services.AuthenticateMCPAccessToken(bearerToken); tkErr == nil {
+			// 2) 兼容标准 MCP 客户端通过 Authorization: Bearer 传递后台签发的 MCP Access Token
+			authenticated = true
+			actorID = "mcp_token_" + tokenRecord.Name
+			scopes = services.ParseMCPTokenScopes(tokenRecord.Scopes)
+			if strings.TrimSpace(tokenRecord.AppID) != "" {
+				ctx.Values().Set("mcp_tenant_id", strings.TrimSpace(tokenRecord.AppID))
 			}
 		}
 	}

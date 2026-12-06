@@ -20,7 +20,7 @@ import (
 var AdminMCPOperations = []string{
 	"app.get", "app.save", "capability.get", "capability.save", "webview.get", "webview.save",
 	"upstream.get", "upstream.save", "theme_tokens.get", "theme_tokens.save", "response_interceptors.get", "response_interceptors.save",
-	"upstream_user.list", "upstream_user.import", "gtt.bootstrap_tenant",
+	"upstream_user.list", "upstream_user.import", "gtt.bootstrap_tenant", "gtt.overview.get",
 	"gtt.user.search", "gtt.user.profile", "gtt.entitlements.get", "gtt.vip.save", "gtt.access.save",
 	"gtt.quota.list", "gtt.quota.grant", "gtt.quota.ledgers", "gtt.subscription.save",
 	"gtt.shield.list", "gtt.shield.save", "gtt.shield.delete", "gtt.shield.sync", "gtt.shield.summary",
@@ -35,7 +35,7 @@ var AdminMCPOperations = []string{
 var adminMCPReadOperations = map[string]bool{
 	"app.get": true, "capability.get": true, "webview.get": true, "upstream.get": true,
 	"theme_tokens.get": true, "response_interceptors.get": true, "upstream_user.list": true,
-	"gtt.user.search": true, "gtt.user.profile": true, "gtt.entitlements.get": true,
+	"gtt.overview.get": true, "gtt.user.search": true, "gtt.user.profile": true, "gtt.entitlements.get": true,
 	"gtt.quota.list": true, "gtt.quota.ledgers": true, "gtt.shield.list": true, "gtt.shield.summary": true,
 	"gtt.custom_rank.list": true, "gtt.kf.get": true, "gtt.promotion.list": true, "gtt.ticket.list": true,
 	"product.list": true, "category.list": true, "membership.list": true, "article.list": true, "comment.list": true,
@@ -197,12 +197,14 @@ func ExecuteAdminMCPOperationWithTenant(actor, tenantID, appID, operation string
 		gttBaseURL := textPayload(payload, "gtt_base_url")
 		overwrite, _ := payload["overwrite"].(bool)
 		return BootstrapGTTTenant(actor, appID, gttBaseURL, overwrite)
+	case "gtt.overview.get":
+		return GetGTTAdminOverview(appID)
 	case "gtt.user.search":
-		limit := 30
+		limit := 50
 		if v, ok := numericID(payload["limit"]); ok && v > 0 {
 			limit = int(v)
 		}
-		return SearchGTTAdminUsers(appID, textPayload(payload, "keyword"), limit)
+		return SearchGTTAdminUsersWithOptions(appID, textPayload(payload, "keyword"), textPayload(payload, "filter"), limit)
 	case "gtt.user.profile":
 		uid, _ := numericID(payload["user_id"])
 		resolvedUID, err := ResolveGTTAdminUserID(appID, uid, textPayload(payload, "phone_number"), textPayload(payload, "open_id"))
@@ -266,22 +268,11 @@ func ExecuteAdminMCPOperationWithTenant(actor, tenantID, appID, operation string
 		}
 		return map[string]interface{}{"user_id": resolvedUID, "ability": ability, "balance": balanceAfter, "applied": applied}, nil
 	case "gtt.quota.ledgers":
-		q := db.DB.Model(&models.GTTQuotaLedger{}).Where("app_id = ?", appID)
-		if filterUID, hasFilter, err := resolveOptionalMCPFilterUserID(appID, payload); err != nil {
+		filterUID, _, err := resolveOptionalMCPFilterUserID(appID, payload)
+		if err != nil {
 			return nil, err
-		} else if hasFilter {
-			q = q.Where("user_id = ?", filterUID)
 		}
-		if ab := textPayload(payload, "ability"); ab != "" {
-			q = q.Where("ability = ?", ab)
-		}
-		limit := 100
-		if v, ok := numericID(payload["limit"]); ok && v > 0 && v <= 200 {
-			limit = int(v)
-		}
-		var rows []models.GTTQuotaLedger
-		err := q.Order("id DESC").Limit(limit).Find(&rows).Error
-		return rows, err
+		return ListGTTAdminQuotaLedgers(appID, filterUID, textPayload(payload, "ability"))
 	case "gtt.subscription.save":
 		uid, _ := numericID(payload["user_id"])
 		resolvedUID, err := ResolveGTTAdminUserID(appID, uid, textPayload(payload, "phone_number"), textPayload(payload, "open_id"))
@@ -293,15 +284,11 @@ func ExecuteAdminMCPOperationWithTenant(actor, tenantID, appID, operation string
 		cfgMap, _ := payload["config"].(map[string]interface{})
 		return UpdateGTTAdminUserSubscription(appID, resolvedUID, textPayload(payload, "event_type"), isEnabled, checkFlag, cfgMap)
 	case "gtt.shield.list":
-		q := db.DB.Model(&models.GTTArtistShieldTarget{}).Where("app_id = ?", appID)
-		if filterUID, hasFilter, err := resolveOptionalMCPFilterUserID(appID, payload); err != nil {
+		filterUID, _, err := resolveOptionalMCPFilterUserID(appID, payload)
+		if err != nil {
 			return nil, err
-		} else if hasFilter {
-			q = q.Where("user_id = ?", filterUID)
 		}
-		var rows []models.GTTArtistShieldTarget
-		err := q.Order("id DESC").Limit(200).Find(&rows).Error
-		return rows, err
+		return ListGTTAdminArtistShieldTargets(appID, filterUID, textPayload(payload, "scope"))
 	case "gtt.shield.save":
 		uid, _ := numericID(payload["user_id"])
 		resolvedUID, err := ResolveGTTAdminUserID(appID, uid, textPayload(payload, "phone_number"), textPayload(payload, "open_id"))
@@ -354,15 +341,11 @@ func ExecuteAdminMCPOperationWithTenant(actor, tenantID, appID, operation string
 		defer cancel()
 		return FetchGTTAdminArtistShieldSummary(ctx, appID, resolvedUID, textPayload(payload, "window_time"))
 	case "gtt.custom_rank.list":
-		q := db.DB.Model(&models.GTTCustomPlaylistRank{}).Where("app_id = ?", appID)
-		if filterUID, hasFilter, err := resolveOptionalMCPFilterUserID(appID, payload); err != nil {
+		filterUID, _, err := resolveOptionalMCPFilterUserID(appID, payload)
+		if err != nil {
 			return nil, err
-		} else if hasFilter {
-			q = q.Where("user_id = ?", filterUID)
 		}
-		var rows []models.GTTCustomPlaylistRank
-		err := q.Order("sort_weight ASC, id DESC").Limit(200).Find(&rows).Error
-		return rows, err
+		return ListGTTAdminCustomRanks(appID, filterUID, textPayload(payload, "scope"))
 	case "gtt.custom_rank.save":
 		var in GTTAdminCustomRankSaveInput
 		if err := decodePayload(payload, &in); err != nil {
@@ -401,13 +384,7 @@ func ExecuteAdminMCPOperationWithTenant(actor, tenantID, appID, operation string
 		isActive, _ := payload["is_active"].(bool)
 		return SaveGTTAdminPromotionConfig(appID, textPayload(payload, "config_name"), textPayload(payload, "description"), tabs, isDefault, isActive, "mcp:"+actor)
 	case "gtt.ticket.list":
-		q := db.DB.Model(&models.GTTPlaylistContactTicket{}).Where("app_id = ?", appID)
-		if st := textPayload(payload, "status"); st != "" {
-			q = q.Where("status = ?", st)
-		}
-		var rows []models.GTTPlaylistContactTicket
-		err := q.Order("id DESC").Limit(100).Find(&rows).Error
-		return rows, err
+		return ListGTTAdminContactTickets(appID, textPayload(payload, "status"))
 	case "gtt.ticket.update":
 		id, ok := numericID(payload["id"])
 		if !ok || id <= 0 {
