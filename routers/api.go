@@ -52,8 +52,8 @@ func registerAPIRoutes(party iris.Party) {
 	api.Post("/action/execute", middleware.ViewerRateLimit(120, time.Minute), ExecuteActionHandler)
 	// 注册受控内网 BFF 统一数据查询代理接口
 	api.Post("/data/query", middleware.ViewerRateLimit(180, time.Minute), DataQueryProxyHandler)
-	// 注册受控内网 BFF 加密文件下载代理接口（需登录鉴权）
-	api.Get("/data/download", jwtToken.CustomJwt.Serve, jwtToken.TokenToUserUidMiddleware, middleware.ViewerRateLimit(60, time.Minute), DataDownloadProxyHandler)
+	// 注册受控内网 BFF 加密文件下载代理接口（公开分享报告白名单免登录，其余路径强制登录鉴权）
+	api.Get("/data/download", middleware.ViewerRateLimit(60, time.Minute), DataDownloadProxyHandler)
 	api.Post("/payment/orders", middleware.ViewerRateLimit(20, time.Minute), CreatePaymentOrderHandler)
 	api.Post("/payment/notify/{app_id:string}", PaymentNotifyHandler)
 	api.Get("/payment/orders/{out_trade_no:string}", PaymentOrderStatusHandler)

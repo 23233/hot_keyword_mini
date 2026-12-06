@@ -186,6 +186,20 @@ func upgradeLegacyTextColumnsToJSONB() error {
 	return nil
 }
 
+// ensureGTTPartialUniqueIndexes 幂等创建 GTT 切流业务所需的部分唯一索引（例如非空 delivery_key 并发防重发）。
+func ensureGTTPartialUniqueIndexes() error {
+	if db.DB == nil {
+		return nil
+	}
+	if db.DB.Migrator().HasTable(&models.GTTSubscriptionAuth{}) {
+		ddl := `CREATE UNIQUE INDEX IF NOT EXISTS ux_gtt_sub_auth_delivery ON gtt_subscription_auths (app_id, user_id, template_id, delivery_key) WHERE delivery_key <> ''`
+		if err := db.DB.Exec(ddl).Error; err != nil {
+			return fmt.Errorf("创建订阅消息幂等唯一索引 ux_gtt_sub_auth_delivery 失败: %w", err)
+		}
+	}
+	return nil
+}
+
 // ensureJSONBGINIndexes 在 AutoMigrate 后幂等创建高频 JSONB 列的 GIN (jsonb_path_ops) 索引。
 func ensureJSONBGINIndexes() error {
 	if db.DB == nil {
@@ -248,6 +262,22 @@ func Migrate() error {
 		&models.ArticleComment{},
 		&models.ContentAuditRecord{},
 		&models.UpstreamUserLink{},
+		&models.GTTWebhookEvent{},
+		&models.GTTUserVIP{},
+		&models.GTTUserAccessGrant{},
+		&models.GTTDailyLimitCounter{},
+		&models.GTTKFConfig{},
+		&models.GTTPromotionConfig{},
+		&models.GTTPlaylistContactTicket{},
+		&models.GTTFavorite{},
+		&models.GTTSubscriptionConfig{},
+		&models.GTTSubscriptionAuth{},
+		&models.GTTSubscriptionSendLog{},
+		&models.GTTCustomPlaylistRank{},
+		&models.GTTQuotaAccount{},
+		&models.GTTQuotaLedger{},
+		&models.GTTAsyncJob{},
+		&models.GTTArtistShieldTarget{},
 	}
 
 	err := db.DB.AutoMigrate(migrateList...)
@@ -274,6 +304,11 @@ func Migrate() error {
 
 	// 自动创建 PostgreSQL JSONB 高频查询列 GIN (jsonb_path_ops) 索引
 	if err := ensureJSONBGINIndexes(); err != nil {
+		return err
+	}
+
+	// 自动创建 GTT 切流业务所需部分唯一索引（如订阅消息 delivery_key 并发防重发）
+	if err := ensureGTTPartialUniqueIndexes(); err != nil {
 		return err
 	}
 

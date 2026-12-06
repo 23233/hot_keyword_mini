@@ -328,28 +328,26 @@ func DataQueryProxyHandler(ctx iris.Context) {
 	})
 }
 
-// DataDownloadProxyHandler 受控加密文件下载代理接口（GET /api/v1/data/download），
-// 需登录鉴权并校验上游白名单路径，透传文件流与 Content-Disposition。
-func DataDownloadProxyHandler(ctx iris.Context) {
-	appID := ctx.Values().GetString(jwtToken.JwtAppId)
-	if appID == "" {
-		appID = middleware.GetTenantAppID(ctx)
+// isPublicShareDownloadPath 判断目标下载路径是否为允许免登录访问的公开分享报告下载白名单。
+func isPublicShareDownloadPath(upstreamName, targetPath string) bool {
+	if strings.TrimSpace(upstreamName) != "gtt_analytics" {
+		return false
 	}
-	userID, _ := ctx.Values().GetInt64(jwtToken.JwtUserId)
-	openID := ctx.Values().GetString(jwtToken.JwtUserOpenId)
-	if appID == "" || userID <= 0 || openID == "" || strings.HasPrefix(openID, "guest_") {
-		ctx.StatusCode(iris.StatusUnauthorized)
-		_ = ctx.JSON(iris.Map{"code": 401, "error_code": "UNAUTHORIZED", "auth_required": true, "msg": "请先登录后再下载文件"})
-		return
-	}
+	cleanPath := strings.TrimRight(strings.TrimSpace(targetPath), "/")
+	return cleanPath == "/mini_analysis/song_trace_report/download" ||
+		cleanPath == "/mini_analysis/playlist_export/download"
+}
 
-	if allowed, capabilityErr := services.EnsureAppCapability(appID, []string{"upstream"}); capabilityErr != nil {
-		ctx.StatusCode(iris.StatusInternalServerError)
-		_ = ctx.JSON(iris.Map{"code": 500, "error_code": "CAPABILITY_CHECK_FAILED", "msg": "能力状态检查失败"})
-		return
-	} else if !allowed {
-		ctx.StatusCode(iris.StatusForbidden)
-		_ = ctx.JSON(iris.Map{"code": 403, "error_code": "CAPABILITY_DISABLED", "msg": "当前小程序未启用 upstream 上游数据代理能力"})
+// DataDownloadProxyHandler 受控加密文件下载代理接口（GET /api/v1/data/download），
+// 对公开分享报告下载路径放行免登录，其余路径强制登录鉴权并校验上游白名单，透传文件流与 Content-Disposition。
+func DataDownloadProxyHandler(ctx iris.Context) {
+	appID, err := middleware.RequireTenantAppID(ctx)
+	if err != nil {
+		appID = ctx.Values().GetString(jwtToken.JwtAppId)
+	}
+	if strings.TrimSpace(appID) == "" {
+		ctx.StatusCode(iris.StatusBadRequest)
+		_ = ctx.JSON(iris.Map{"code": 400, "error_code": "INVALID_ARGUMENT", "msg": "缺少租户 app_id"})
 		return
 	}
 
@@ -367,6 +365,45 @@ func DataDownloadProxyHandler(ctx iris.Context) {
 		return
 	}
 
+	// 可选解析登录会话（与 DataQueryProxyHandler 保持同一鉴权标准，校验失败必须清空 authHeader）
+	var userID int64
+	openID := ""
+	authHeader := ""
+	if rawAuthHeader := ctx.GetHeader("Authorization"); strings.HasPrefix(rawAuthHeader, "Bearer ") {
+		tokenStr := strings.TrimPrefix(rawAuthHeader, "Bearer ")
+		if _, user, claims, tokenErr := jwtToken.ValidateTokenSessionAndTenant(tokenStr, appID); tokenErr == nil {
+			authHeader = rawAuthHeader
+			if user != nil {
+				userID = user.ID
+				if user.WechatOpenID != "" {
+					openID = user.WechatOpenID
+				}
+			}
+			if openID == "" {
+				if oid, ok := claims["openId"].(string); ok {
+					openID = oid
+				}
+			}
+		}
+	}
+
+	isLoggedIn := userID > 0 && openID != "" && !strings.HasPrefix(openID, "guest_")
+	if !isLoggedIn && !isPublicShareDownloadPath(upstreamName, targetPath) {
+		ctx.StatusCode(iris.StatusUnauthorized)
+		_ = ctx.JSON(iris.Map{"code": 401, "error_code": "UNAUTHORIZED", "auth_required": true, "msg": "请先登录后再下载文件"})
+		return
+	}
+
+	if allowed, capabilityErr := services.EnsureAppCapability(appID, []string{"upstream"}); capabilityErr != nil {
+		ctx.StatusCode(iris.StatusInternalServerError)
+		_ = ctx.JSON(iris.Map{"code": 500, "error_code": "CAPABILITY_CHECK_FAILED", "msg": "能力状态检查失败"})
+		return
+	} else if !allowed {
+		ctx.StatusCode(iris.StatusForbidden)
+		_ = ctx.JSON(iris.Map{"code": 403, "error_code": "CAPABILITY_DISABLED", "msg": "当前小程序未启用 upstream 上游数据代理能力"})
+		return
+	}
+
 	queryMap := make(map[string]interface{})
 	for k, vals := range ctx.Request().URL.Query() {
 		if k == "upstream" || k == "path" || len(vals) == 0 {
@@ -375,7 +412,7 @@ func DataDownloadProxyHandler(ctx iris.Context) {
 		queryMap[k] = vals[0]
 	}
 
-	res, err := services.ExecuteUpstreamDownload(ctx.Request().Context(), appID, userID, openID, ctx.GetHeader("Authorization"), services.UpstreamCallRequest{
+	res, err := services.ExecuteUpstreamDownload(ctx.Request().Context(), appID, userID, openID, authHeader, services.UpstreamCallRequest{
 		Upstream: upstreamName,
 		Path:     targetPath,
 		Method:   http.MethodGet,

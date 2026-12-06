@@ -655,6 +655,11 @@ func (s *UpstreamProxyService) ExecuteDownloadWithConfig(ctx context.Context, cf
 		return nil, domainError("FORBIDDEN", err.Error())
 	}
 
+	// Batch 5 灰度切流拦截：命中开关时透明转发至 gtt_bk /internal/v1/jobs/{job_id}/download 附件流
+	if handled, cutoverRes, cutoverErr := TryDispatchGTTCutoverDownload(ctx, cfg, auth, req); handled {
+		return cutoverRes, cutoverErr
+	}
+
 	// 流式文件下载使用独立的 90s 超时客户端，避免沿用普通接口 12s 短超时导致大文件下载中断
 	downloadTimeoutMS := defaultUpstreamDownloadTimeoutMS
 	if cfg.TimeoutMS > downloadTimeoutMS {
@@ -826,6 +831,12 @@ func (s *UpstreamProxyService) ExecuteWithConfig(ctx context.Context, cfg APIUps
 		return nil, domainError("FORBIDDEN", err.Error())
 	}
 
+	// GTT 分批灰度切流透明拦截网关：命中对应 Batch Feature Flag 时切入本地业务层 + /internal/v1/* S2S 引擎；
+	// 未命中时原样走下方旧通道（XXTEA + gtt_jwt_mint），保证秒级回滚能力。
+	if handled, cutoverRes, cutoverErr := TryDispatchGTTCutoverCall(ctx, cfg, auth, req); handled {
+		return cutoverRes, cutoverErr
+	}
+
 	transportName := strings.ToLower(strings.TrimSpace(cfg.Transport))
 	if transportName == "" {
 		transportName = UpstreamTransportPlainJSON
@@ -878,7 +889,12 @@ func (s *UpstreamProxyService) ExecuteWithConfig(ctx context.Context, cfg APIUps
 
 	// 歌推推 BFF 无损适配：当上游为 gtt_analytics 时补充规整视图字段
 	if strings.EqualFold(strings.TrimSpace(req.Upstream), "gtt_analytics") {
-		if strings.TrimRight(strings.TrimSpace(req.Path), "/") == "/mini_analysis/rank_list" && req.Query != nil {
+		trimmedReqPath := strings.TrimRight(strings.TrimSpace(req.Path), "/")
+		// /mini/u/info 保持透传 gtt_bk 音乐基础信息，并以本库权威 VIP 与 5 大权限点覆盖合并
+		if trimmedReqPath == "/mini/u/info" && !IsGTTCutoverForceOff() {
+			result.Data = OverlayGTTUserInfoWithLocalEntitlements(auth.AppID, auth.UserID, result.Data)
+		}
+		if trimmedReqPath == "/mini_analysis/rank_list" && req.Query != nil {
 			if rawDate, ok := req.Query["date"]; ok && rawDate != nil {
 				if reqDate := strings.TrimSpace(fmt.Sprintf("%v", rawDate)); reqDate != "" {
 					if rootMap, ok := result.Data.(map[string]interface{}); ok && rootMap != nil {
@@ -1375,6 +1391,20 @@ func resolveAndMintGTTJWT(cfg APIUpstreamConfig, auth UpstreamAuthContext) strin
 		upstreamName = "gtt_analytics"
 	}
 	link, err := ResolveOrClaimUpstreamUserLink(auth.AppID, upstreamName, auth.UserID, auth.OpenID)
+	if (err != nil || link == nil || strings.TrimSpace(link.UpstreamUID) == "") && !IsGTTCutoverForceOff() {
+		// 新用户首次访问 /mini/u/info 或听歌模块时，通过 S2S /internal/v1/music-users/ensure 自动建档并写入映射
+		if strings.TrimSpace(auth.OpenID) != "" && !strings.HasPrefix(strings.TrimSpace(auth.OpenID), "guest_") {
+			ensureCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			var u models.User
+			_ = db.DB.Select("wechat_unionid, phone_number").Where("app_id = ? AND id = ?", auth.AppID, auth.UserID).First(&u).Error
+			ensured, ensureErr := EnsureGTTMusicUserLink(ensureCtx, auth.AppID, upstreamName, auth.UserID, auth.OpenID, u.WechatUnionID, u.PhoneNumber)
+			cancel()
+			if ensureErr == nil && ensured != nil && strings.TrimSpace(ensured.UpstreamUID) != "" {
+				link = ensured
+				err = nil
+			}
+		}
+	}
 	if err != nil || link == nil || strings.TrimSpace(link.UpstreamUID) == "" {
 		return ""
 	}

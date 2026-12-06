@@ -2,6 +2,7 @@
 package services
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +21,12 @@ var AdminMCPOperations = []string{
 	"app.get", "app.save", "capability.get", "capability.save", "webview.get", "webview.save",
 	"upstream.get", "upstream.save", "theme_tokens.get", "theme_tokens.save", "response_interceptors.get", "response_interceptors.save",
 	"upstream_user.list", "upstream_user.import", "gtt.bootstrap_tenant",
+	"gtt.user.search", "gtt.user.profile", "gtt.entitlements.get", "gtt.vip.save", "gtt.access.save",
+	"gtt.quota.list", "gtt.quota.grant", "gtt.quota.ledgers", "gtt.subscription.save",
+	"gtt.shield.list", "gtt.shield.save", "gtt.shield.delete", "gtt.shield.sync", "gtt.shield.summary",
+	"gtt.custom_rank.list", "gtt.custom_rank.save", "gtt.custom_rank.delete", "gtt.custom_rank.warm",
+	"gtt.kf.get", "gtt.kf.save", "gtt.promotion.list", "gtt.promotion.save",
+	"gtt.ticket.list", "gtt.ticket.update", "gtt.ops.execute",
 	"product.list", "product.save", "category.list", "category.save", "category.archive",
 	"membership.list", "membership.save", "membership.archive", "article.list", "article.save", "article.archive",
 	"comment.list", "comment.moderate", "operation.list", "config.get", "config.save", "drama.list", "drama.save", "ai_breakthrough.seed",
@@ -27,8 +34,11 @@ var AdminMCPOperations = []string{
 
 var adminMCPReadOperations = map[string]bool{
 	"app.get": true, "capability.get": true, "webview.get": true, "upstream.get": true,
-	"theme_tokens.get": true, "response_interceptors.get": true, "upstream_user.list": true, "product.list": true,
-	"category.list": true, "membership.list": true, "article.list": true, "comment.list": true,
+	"theme_tokens.get": true, "response_interceptors.get": true, "upstream_user.list": true,
+	"gtt.user.search": true, "gtt.user.profile": true, "gtt.entitlements.get": true,
+	"gtt.quota.list": true, "gtt.quota.ledgers": true, "gtt.shield.list": true, "gtt.shield.summary": true,
+	"gtt.custom_rank.list": true, "gtt.kf.get": true, "gtt.promotion.list": true, "gtt.ticket.list": true,
+	"product.list": true, "category.list": true, "membership.list": true, "article.list": true, "comment.list": true,
 	"operation.list": true, "config.get": true, "drama.list": true,
 }
 
@@ -42,7 +52,7 @@ func ExecuteAdminMCPOperationWithTenant(actor, tenantID, appID, operation string
 	if strings.TrimSpace(actor) == "" || strings.TrimSpace(appID) == "" {
 		return nil, errors.New("操作人和 app_id 不能为空")
 	}
-	if operation == "admin.create" || operation == "admin.update" || operation == "admin.delete" || strings.HasPrefix(operation, "mcp_token.") {
+	if strings.HasPrefix(operation, "admin.") || strings.HasPrefix(operation, "admin_user.") || strings.HasPrefix(operation, "mcp_token.") {
 		return nil, errors.New("MCP 禁止管理员账号和 MCP Token 管理操作")
 	}
 	if strings.TrimSpace(tenantID) != "" && (strings.HasPrefix(operation, "config.") || strings.HasPrefix(operation, "drama.")) {
@@ -187,6 +197,231 @@ func ExecuteAdminMCPOperationWithTenant(actor, tenantID, appID, operation string
 		gttBaseURL := textPayload(payload, "gtt_base_url")
 		overwrite, _ := payload["overwrite"].(bool)
 		return BootstrapGTTTenant(actor, appID, gttBaseURL, overwrite)
+	case "gtt.user.search":
+		limit := 30
+		if v, ok := numericID(payload["limit"]); ok && v > 0 {
+			limit = int(v)
+		}
+		return SearchGTTAdminUsers(appID, textPayload(payload, "keyword"), limit)
+	case "gtt.user.profile":
+		uid, _ := numericID(payload["user_id"])
+		resolvedUID, err := ResolveGTTAdminUserID(appID, uid, textPayload(payload, "phone_number"), textPayload(payload, "open_id"))
+		if err != nil {
+			return nil, err
+		}
+		return GetGTTAdminUserProfile(appID, resolvedUID)
+	case "gtt.entitlements.get":
+		uid, _ := numericID(payload["user_id"])
+		resolvedUID, err := ResolveGTTAdminUserID(appID, uid, textPayload(payload, "phone_number"), textPayload(payload, "open_id"))
+		if err != nil {
+			return nil, err
+		}
+		return GetGTTUserEntitlementSnapshot(appID, resolvedUID)
+	case "gtt.vip.save":
+		var in GTTAdminVIPSaveInput
+		if err := decodePayload(payload, &in); err != nil {
+			return nil, err
+		}
+		in.AppID = appID
+		return SaveGTTAdminVIP(in, "mcp:"+actor)
+	case "gtt.access.save":
+		var in GTTAdminAccessSaveInput
+		if err := decodePayload(payload, &in); err != nil {
+			return nil, err
+		}
+		in.AppID = appID
+		return SaveGTTAdminAccess(in, "mcp:"+actor)
+	case "gtt.quota.list":
+		q := db.DB.Model(&models.GTTQuotaAccount{}).Where("app_id = ?", appID)
+		if filterUID, hasFilter, err := resolveOptionalMCPFilterUserID(appID, payload); err != nil {
+			return nil, err
+		} else if hasFilter {
+			q = q.Where("user_id = ?", filterUID)
+		}
+		if ab := textPayload(payload, "ability"); ab != "" {
+			q = q.Where("ability = ?", ab)
+		}
+		var rows []models.GTTQuotaAccount
+		err := q.Order("updated_at DESC").Limit(100).Find(&rows).Error
+		return rows, err
+	case "gtt.quota.grant":
+		uid, _ := numericID(payload["user_id"])
+		resolvedUID, err := ResolveGTTAdminUserID(appID, uid, textPayload(payload, "phone_number"), textPayload(payload, "open_id"))
+		if err != nil {
+			return nil, err
+		}
+		ability := textPayload(payload, "ability")
+		if !models.IsValidGTTQuotaAbility(ability) {
+			return nil, errors.New("无效的能力类型 ability，仅支持 song_trace_report / playlist_export")
+		}
+		delta, ok := numericID(payload["delta"])
+		if !ok || delta <= 0 {
+			return nil, errors.New("delta 必须为大于 0 的整数")
+		}
+		balanceAfter, applied, err := NewGTTQuotaService().GrantQuota(
+			appID, resolvedUID, ability, delta, "grant", "", textPayload(payload, "idempotency_key"), "mcp:"+actor, textPayload(payload, "remark"),
+		)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]interface{}{"user_id": resolvedUID, "ability": ability, "balance": balanceAfter, "applied": applied}, nil
+	case "gtt.quota.ledgers":
+		q := db.DB.Model(&models.GTTQuotaLedger{}).Where("app_id = ?", appID)
+		if filterUID, hasFilter, err := resolveOptionalMCPFilterUserID(appID, payload); err != nil {
+			return nil, err
+		} else if hasFilter {
+			q = q.Where("user_id = ?", filterUID)
+		}
+		if ab := textPayload(payload, "ability"); ab != "" {
+			q = q.Where("ability = ?", ab)
+		}
+		limit := 100
+		if v, ok := numericID(payload["limit"]); ok && v > 0 && v <= 200 {
+			limit = int(v)
+		}
+		var rows []models.GTTQuotaLedger
+		err := q.Order("id DESC").Limit(limit).Find(&rows).Error
+		return rows, err
+	case "gtt.subscription.save":
+		uid, _ := numericID(payload["user_id"])
+		resolvedUID, err := ResolveGTTAdminUserID(appID, uid, textPayload(payload, "phone_number"), textPayload(payload, "open_id"))
+		if err != nil {
+			return nil, err
+		}
+		isEnabled, _ := payload["is_enabled"].(bool)
+		checkFlag, _ := payload["check_flag"].(bool)
+		cfgMap, _ := payload["config"].(map[string]interface{})
+		return UpdateGTTAdminUserSubscription(appID, resolvedUID, textPayload(payload, "event_type"), isEnabled, checkFlag, cfgMap)
+	case "gtt.shield.list":
+		q := db.DB.Model(&models.GTTArtistShieldTarget{}).Where("app_id = ?", appID)
+		if filterUID, hasFilter, err := resolveOptionalMCPFilterUserID(appID, payload); err != nil {
+			return nil, err
+		} else if hasFilter {
+			q = q.Where("user_id = ?", filterUID)
+		}
+		var rows []models.GTTArtistShieldTarget
+		err := q.Order("id DESC").Limit(200).Find(&rows).Error
+		return rows, err
+	case "gtt.shield.save":
+		uid, _ := numericID(payload["user_id"])
+		resolvedUID, err := ResolveGTTAdminUserID(appID, uid, textPayload(payload, "phone_number"), textPayload(payload, "open_id"))
+		if err != nil {
+			return nil, err
+		}
+		enabled := true
+		if rawEn, exists := payload["enabled"]; exists {
+			if b, ok := rawEn.(bool); ok {
+				enabled = b
+			}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		return UpsertGTTArtistShieldTarget(ctx, appID, resolvedUID, textPayload(payload, "artist_id"), textPayload(payload, "artist_name"), textPayload(payload, "cookie"), enabled)
+	case "gtt.shield.delete":
+		targetID, ok := numericID(payload["id"])
+		if !ok || targetID <= 0 {
+			return nil, errors.New("歌手盾目标 id 无效")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		synced, err := DeleteGTTAdminArtistShieldTarget(ctx, appID, targetID)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]interface{}{"deleted": true, "synced": synced, "id": targetID}, nil
+	case "gtt.shield.sync":
+		if IsGTTCutoverForceOff() {
+			return nil, errors.New("当前处于 GTT_CUTOVER_FORCE_OFF 全局紧急回切态，禁止向 gtt_bk 写入歌手盾目标")
+		}
+		uid, _ := numericID(payload["user_id"])
+		resolvedUID, err := ResolveGTTAdminUserID(appID, uid, textPayload(payload, "phone_number"), textPayload(payload, "open_id"))
+		if err != nil {
+			return nil, err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		if err := SyncUserArtistShieldTargetsToGTT(ctx, appID, resolvedUID); err != nil {
+			return nil, err
+		}
+		return map[string]interface{}{"synced": true, "user_id": resolvedUID}, nil
+	case "gtt.shield.summary":
+		uid, _ := numericID(payload["user_id"])
+		resolvedUID, err := ResolveGTTAdminUserID(appID, uid, textPayload(payload, "phone_number"), textPayload(payload, "open_id"))
+		if err != nil {
+			return nil, err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		return FetchGTTAdminArtistShieldSummary(ctx, appID, resolvedUID, textPayload(payload, "window_time"))
+	case "gtt.custom_rank.list":
+		q := db.DB.Model(&models.GTTCustomPlaylistRank{}).Where("app_id = ?", appID)
+		if filterUID, hasFilter, err := resolveOptionalMCPFilterUserID(appID, payload); err != nil {
+			return nil, err
+		} else if hasFilter {
+			q = q.Where("user_id = ?", filterUID)
+		}
+		var rows []models.GTTCustomPlaylistRank
+		err := q.Order("sort_weight ASC, id DESC").Limit(200).Find(&rows).Error
+		return rows, err
+	case "gtt.custom_rank.save":
+		var in GTTAdminCustomRankSaveInput
+		if err := decodePayload(payload, &in); err != nil {
+			return nil, err
+		}
+		in.AppID = appID
+		return SaveGTTAdminCustomRank(in)
+	case "gtt.custom_rank.delete":
+		if err := DeleteGTTAdminCustomRank(appID, textPayload(payload, "rank_id")); err != nil {
+			return nil, err
+		}
+		return map[string]interface{}{"deleted": true, "rank_id": textPayload(payload, "rank_id")}, nil
+	case "gtt.custom_rank.warm":
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+		warmed, err := WarmGTTActiveCustomRanksWithOptions(ctx, appID, false)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]interface{}{"warmed_conditions": warmed}, nil
+	case "gtt.kf.get":
+		return GetGTTKFInfoLocal(appID)
+	case "gtt.kf.save":
+		hour := 10
+		if h, ok := numericID(payload["ranking_update_hour"]); ok {
+			hour = int(h)
+		}
+		return SaveGTTKFConfigLocal(appID, textPayload(payload, "wx"), textPayload(payload, "img"), textPayload(payload, "ranking_update_time_text"), hour, "mcp:"+actor)
+	case "gtt.promotion.list":
+		var rows []models.GTTPromotionConfig
+		err := db.DB.Where("app_id = ?", appID).Order("is_default DESC, id DESC").Find(&rows).Error
+		return rows, err
+	case "gtt.promotion.save":
+		tabs, _ := payload["tabs"].([]interface{})
+		isDefault, _ := payload["is_default"].(bool)
+		isActive, _ := payload["is_active"].(bool)
+		return SaveGTTAdminPromotionConfig(appID, textPayload(payload, "config_name"), textPayload(payload, "description"), tabs, isDefault, isActive, "mcp:"+actor)
+	case "gtt.ticket.list":
+		q := db.DB.Model(&models.GTTPlaylistContactTicket{}).Where("app_id = ?", appID)
+		if st := textPayload(payload, "status"); st != "" {
+			q = q.Where("status = ?", st)
+		}
+		var rows []models.GTTPlaylistContactTicket
+		err := q.Order("id DESC").Limit(100).Find(&rows).Error
+		return rows, err
+	case "gtt.ticket.update":
+		id, ok := numericID(payload["id"])
+		if !ok || id <= 0 {
+			return nil, errors.New("工单 id 无效")
+		}
+		if err := UpdateGTTAdminContactTicketStatus(appID, id, textPayload(payload, "status"), textPayload(payload, "remark")); err != nil {
+			return nil, err
+		}
+		return map[string]interface{}{"updated": true, "id": id}, nil
+	case "gtt.ops.execute":
+		action := textPayload(payload, "action")
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+		return TriggerGTTInternalOpsAction(ctx, appID, action, payload)
 	case "product.list":
 		var rows []models.Product
 		err := db.DB.Where("app_id = ?", appID).Order("id asc").Find(&rows).Error
@@ -306,6 +541,21 @@ func ExecuteAdminMCPOperationWithTenant(actor, tenantID, appID, operation string
 		return row, nil
 	}
 	return nil, errors.New("管理操作执行失败")
+}
+
+// resolveOptionalMCPFilterUserID 为列表类 MCP 操作提供可选用户过滤解析（支持 user_id、phone_number 或 open_id）。
+func resolveOptionalMCPFilterUserID(appID string, payload map[string]interface{}) (int64, bool, error) {
+	uid, _ := numericID(payload["user_id"])
+	phone := textPayload(payload, "phone_number")
+	oid := textPayload(payload, "open_id")
+	if uid <= 0 && phone == "" && oid == "" {
+		return 0, false, nil
+	}
+	resolved, err := ResolveGTTAdminUserID(appID, uid, phone, oid)
+	if err != nil {
+		return 0, false, err
+	}
+	return resolved, true, nil
 }
 
 func safeMiniApp(app *models.MiniApp) map[string]interface{} {

@@ -76,6 +76,9 @@ func main() {
 			cleanup()
 		}
 	}()
+	// 启动歌推推业务态定时调度器（VIP 11:00 日报、定制榜预热、长任务兜底轮询、歌手盾过期同步）
+	schedulerStop := make(chan struct{})
+	services.StartGTTScheduler(schedulerStop)
 
 	app := iris.New()
 	app.Use(iris.Compression)
@@ -173,6 +176,7 @@ func main() {
 			logger.JM.ErrorE(err, "服务器启动失败")
 		}
 	case sig := <-quit:
+		close(schedulerStop)
 		logger.JM.Infof("收到退出信号 %s，开始优雅关闭", sig)
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()

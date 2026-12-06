@@ -46,4 +46,12 @@ redis_enable: true
 # - DB_MAX_OPEN_CONNS / DB_MAX_IDLE_CONNS: "数据库连接池上限与空闲连接数，默认 30 / 10"
 # - HTTP_RATE_LIMIT_PER_MINUTE: "全站每来源地址每分钟请求上限，默认 600"
 # - MCP_ALLOWED_TENANTS: "MCP密钥绑定的租户白名单 (多个用逗号分隔，防越权)"
+#
+# 【GTT /internal/v1 纯数据引擎 S2S 切流与业务态托管环境变量】
+# - GTT_INTERNAL_BASE_URL: "可选：gtt_bk 内网根地址（未配时回退租户 api_upstreams.gtt_analytics.base_url）"
+# - GTT_INTERNAL_TOKEN: "必填：与 gtt_bk internal_api.token 一致的 32+ 位强随机共享密钥"
+# - GTT_INTERNAL_HMAC_SECRET: "可选：开启防重放 HMAC-SHA256 签名时配置，需与 gtt_bk internal_api.hmac_secret 一致"
+# - GTT_WEBHOOK_SECRET: "生产必填：校验 gtt_bk 出站 Webhook 签名密钥，需与 gtt_bk internal_api.webhook_secret 一致"
+# - GTT_COOKIE_ENC_KEY: "Batch 6 必填：32 字节（或 64 位 Hex/Base64）AES-256-GCM 密钥，用于加密托管歌手盾网易云 Cookie"
+# - GTT_CUTOVER_FORCE_OFF: "应急总开关：设为 true 时秒级强制关闭全部 Batch 1~6 切流并回退旧通道"
 # ==============================================================================

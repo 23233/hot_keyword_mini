@@ -673,42 +673,6 @@ func TestPaymentSandboxBlockedInProduction(t *testing.T) {
 	}
 }
 
-func TestAuth_ParseUpstreamMiniCodeResult(t *testing.T) {
-	// 仅返回 music uid 时应标为 music，不再误标为 analysis
-	parsed := parseUpstreamMiniCodeResult(map[string]interface{}{
-		"code": 0,
-		"data": map[string]interface{}{
-			"info": map[string]interface{}{
-				"openid":  "ox_real_openid",
-				"unionid": "ux_real_unionid",
-			},
-			"user": map[string]interface{}{
-				"uid": "music-888",
-			},
-		},
-	})
-	if parsed.OpenID != "ox_real_openid" || parsed.UnionID != "ux_real_unionid" || parsed.UpstreamUID != "music-888" || parsed.UpstreamUserType != "music" {
-		t.Fatalf("解析 /mini/code music 响应失败: %+v", parsed)
-	}
-
-	// 同时返回 uid 与 analysis_uid 时，优先保存 analysis_uid 并标为 analysis
-	parsedAnalysis := parseUpstreamMiniCodeResult(map[string]interface{}{
-		"code": 0,
-		"data": map[string]interface{}{
-			"info": map[string]interface{}{
-				"openid": "ox_vip_openid",
-			},
-			"user": map[string]interface{}{
-				"uid":          "music-999",
-				"analysis_uid": "analysis-vip-001",
-			},
-		},
-	})
-	if parsedAnalysis.UpstreamUID != "analysis-vip-001" || parsedAnalysis.UpstreamUserType != "analysis" {
-		t.Fatalf("解析 /mini/code analysis_uid 响应失败: %+v", parsedAnalysis)
-	}
-}
-
 func TestUpstream_PrivateDialDecoupledFromAllowedHosts(t *testing.T) {
 	prevTestHook := allowPrivateDialInTests
 	allowPrivateDialInTests = false

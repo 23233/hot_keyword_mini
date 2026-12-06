@@ -66,12 +66,17 @@ func RegisterAdminUserRoutes(adminParty iris.Party) {
 		}
 		services.ResetAdminLoginFailures(loginKey)
 
-		// 写入 Cookie 便于浏览器会话维护（强制 HttpOnly 与 SameSite=Lax 防 XSS/CSRF）
-		ctx.SetCookieKV("admin_token", token,
-			iris.CookieExpires(24*time.Hour),
+		// 写入 Cookie 便于浏览器会话维护（强制 Path=/、HttpOnly 与 SameSite=Lax 防 XSS/CSRF；HTTPS 下自动启用 Secure）
+		cookieOpts := []iris.CookieOption{
+			iris.CookiePath("/"),
+			iris.CookieExpires(24 * time.Hour),
 			iris.CookieHTTPOnly(true),
 			iris.CookieSameSite(http.SameSiteLaxMode),
-		)
+		}
+		if ctx.Request().TLS != nil || strings.EqualFold(strings.TrimSpace(ctx.GetHeader("X-Forwarded-Proto")), "https") {
+			cookieOpts = append(cookieOpts, iris.CookieSecure)
+		}
+		ctx.SetCookieKV("admin_token", token, cookieOpts...)
 
 		ctx.JSON(iris.Map{
 			"code": 0,
@@ -95,7 +100,7 @@ func RegisterAdminUserRoutes(adminParty iris.Party) {
 
 	// 3. 管理员登出
 	adminParty.Post("/auth/logout", func(ctx iris.Context) {
-		ctx.RemoveCookie("admin_token")
+		ctx.RemoveCookie("admin_token", iris.CookiePath("/"))
 		ctx.JSON(iris.Map{
 			"code": 0,
 			"msg":  "已成功退出登录",

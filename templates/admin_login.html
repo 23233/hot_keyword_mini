@@ -1,0 +1,160 @@
+<!-- templates/admin_login.html -->
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="robots" content="noindex, nofollow" />
+  <title>登录</title>
+  <style>
+    :root {
+      --bg: #f5f5f7;
+      --surface: #ffffff;
+      --border: rgba(0, 0, 0, 0.08);
+      --text: #1d1d1f;
+      --text-secondary: #6e6e73;
+      --accent: #0071e3;
+      --accent-hover: #0077ed;
+      --danger: #ff3b30;
+      --shadow: 0 20px 50px rgba(0, 0, 0, 0.08);
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      height: 100%;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "PingFang SC", "Helvetica Neue", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      -webkit-font-smoothing: antialiased;
+    }
+    body {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+    }
+    .card {
+      width: 100%;
+      max-width: 380px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 22px;
+      box-shadow: var(--shadow);
+      padding: 36px 32px 32px;
+    }
+    .title {
+      font-size: 24px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      text-align: center;
+      margin-bottom: 28px;
+    }
+    .field {
+      margin-bottom: 16px;
+    }
+    .label {
+      display: block;
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--text-secondary);
+      margin-bottom: 6px;
+    }
+    .input {
+      width: 100%;
+      height: 44px;
+      padding: 0 14px;
+      border-radius: 12px;
+      border: 1px solid rgba(0, 0, 0, 0.14);
+      background: #fbfbfd;
+      color: var(--text);
+      font-size: 15px;
+      outline: none;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
+    }
+    .input:focus {
+      background: #ffffff;
+      border-color: var(--accent);
+      box-shadow: 0 0 0 4px rgba(0, 113, 227, 0.14);
+    }
+    .error {
+      min-height: 20px;
+      font-size: 13px;
+      color: var(--danger);
+      margin: 4px 0 14px;
+    }
+    .submit-btn {
+      width: 100%;
+      height: 44px;
+      border: none;
+      border-radius: 12px;
+      background: var(--accent);
+      color: #ffffff;
+      font-size: 15px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s ease, opacity 0.15s ease;
+    }
+    .submit-btn:hover { background: var(--accent-hover); }
+    .submit-btn:disabled { opacity: 0.6; cursor: not-allowed; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1 class="title">登录</h1>
+    <form id="loginForm" autocomplete="on">
+      <div class="field">
+        <label class="label" for="username">账号</label>
+        <input class="input" id="username" name="username" type="text" autocomplete="username" required autofocus />
+      </div>
+      <div class="field">
+        <label class="label" for="password">密码</label>
+        <input class="input" id="password" name="password" type="password" autocomplete="current-password" required />
+      </div>
+      <div class="error" id="errMsg" role="alert" aria-live="polite"></div>
+      <button class="submit-btn" id="submitBtn" type="submit">继续</button>
+    </form>
+  </main>
+
+  <script>
+    (function () {
+      const form = document.getElementById('loginForm');
+      const usernameEl = document.getElementById('username');
+      const passwordEl = document.getElementById('password');
+      const errEl = document.getElementById('errMsg');
+      const btn = document.getElementById('submitBtn');
+
+      form.addEventListener('submit', async function (e) {
+        e.preventDefault();
+        const username = usernameEl.value.trim();
+        const password = passwordEl.value;
+        errEl.textContent = '';
+        if (!username || !password) {
+          errEl.textContent = '请输入账号和密码';
+          return;
+        }
+        btn.disabled = true;
+        btn.textContent = '验证中...';
+        try {
+          const resp = await fetch('/api/v1/admin/auth/login', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ username, password })
+          });
+          const data = await resp.json().catch(function () { return {}; });
+          if (!resp.ok || data.code !== 0) {
+            errEl.textContent = (data && data.msg) ? data.msg : '登录失败';
+            return;
+          }
+          // 认证会话由服务端 HttpOnly Cookie 维护，不在前端 localStorage 明文存储令牌
+          window.location.reload();
+        } catch (_) {
+          errEl.textContent = '网络异常，请稍后重试';
+        } finally {
+          btn.disabled = false;
+          btn.textContent = '继续';
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

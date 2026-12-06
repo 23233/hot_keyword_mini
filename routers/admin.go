@@ -1261,4 +1261,7 @@ func RegisterAdminRoutes(party iris.Party) {
 			"data": report,
 		})
 	})
+
+	// 24. 注册歌推推数据中台业务态与灰度切流运营管理后台 API（/api/v1/admin/gtt/*）
+	RegisterGTTAdminRoutes(adminParty)
 }

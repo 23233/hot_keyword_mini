@@ -12,7 +12,6 @@ import (
 	"hot_keyword/jwtToken"
 	"hot_keyword/models"
 	"hot_keyword/sdk"
-	"net/http"
 	"strings"
 	"time"
 
@@ -87,112 +86,7 @@ func (s *AuthService) GetMiniAppSecret(appID string) (string, error) {
 	return app.AppSecret, nil
 }
 
-// upstreamMiniCodeResult 封装通过上游 /mini/code 换取的微信身份与上游用户标识。
-type upstreamMiniCodeResult struct {
-	OpenID           string
-	UnionID          string
-	UpstreamUID      string
-	UpstreamUserType string
-}
-
-// tryWechatLoginViaUpstream 当租户启用了真实 gtt_analytics 上游时，优先调用 POST /mini/code 一次消费 code 换取身份。
-// 返回值 consumed 表示上游是否已触达并消费了微信 code：
-// - consumed == false：上游未配置或未触达，可安全回退本地微信 Code2Session；
-// - consumed == true && err != nil：上游已消费 code 但返回错误，严禁回退本地 Code2Session（避免触发微信 40163）。
-func (s *AuthService) tryWechatLoginViaUpstream(ctx context.Context, appID, code string) (*upstreamMiniCodeResult, bool, error) {
-	if db.DB == nil {
-		return nil, false, nil
-	}
-	configs, err := loadTenantUpstreams(appID)
-	if err != nil {
-		return nil, false, nil
-	}
-	cfg, ok := configs["gtt_analytics"]
-	if !ok || !cfg.Enabled || isPlaceholderUpstreamURL(cfg.BaseURL) {
-		return nil, false, nil
-	}
-	res, err := NewUpstreamProxyService().ExecuteWithConfig(ctx, cfg, UpstreamAuthContext{
-		AppID:    appID,
-		Upstream: "gtt_analytics",
-	}, UpstreamCallRequest{
-		Upstream: "gtt_analytics",
-		Path:     "/mini/code",
-		Method:   http.MethodPost,
-		Body:     map[string]interface{}{"code": code},
-	})
-	if err != nil {
-		// 只要上游已返回 HTTP 响应（StatusCode > 0 或 UpstreamReached），视为 code 已被消费，严禁回退本地 Code2Session
-		if res != nil && (res.StatusCode > 0 || res.UpstreamReached) {
-			logger.JM.Errorf("上游 /mini/code 已消费 code 但返回错误: app_id=%s status=%d err=%v", appID, res.StatusCode, err)
-			return nil, true, fmt.Errorf("上游微信登录校验失败: %w", err)
-		}
-		logger.JM.Warnf("调用上游 /mini/code 未触达，回退本地 Code2Session: app_id=%s err=%v", appID, err)
-		return nil, false, nil
-	}
-	if res == nil {
-		logger.JM.Warnf("调用上游 /mini/code 返回空响应，回退本地 Code2Session: app_id=%s", appID)
-		return nil, false, nil
-	}
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		logger.JM.Errorf("上游 /mini/code 已消费 code 但返回非 2xx 状态码: app_id=%s status=%d", appID, res.StatusCode)
-		return nil, true, fmt.Errorf("上游微信登录校验失败: status=%d", res.StatusCode)
-	}
-	parsed := parseUpstreamMiniCodeResult(res.Data)
-	if parsed.OpenID == "" {
-		logger.JM.Errorf("上游 /mini/code 已消费 code 但未返回有效 openid: app_id=%s", appID)
-		return nil, true, errors.New("上游微信登录未返回有效的 openid")
-	}
-	return &parsed, true, nil
-}
-
-// parseUpstreamMiniCodeResult 从上游 /mini/code 响应体中兼容提取 info.openid、info.unionid 与 user.analysis_uid/user.uid。
-func parseUpstreamMiniCodeResult(raw interface{}) upstreamMiniCodeResult {
-	var out upstreamMiniCodeResult
-	root, ok := raw.(map[string]interface{})
-	if !ok {
-		return out
-	}
-	target := root
-	if dataObj, ok := root["data"].(map[string]interface{}); ok {
-		target = dataObj
-	}
-	if infoObj, ok := target["info"].(map[string]interface{}); ok {
-		out.OpenID = strings.TrimSpace(fmt.Sprint(infoObj["openid"]))
-		if out.OpenID == "<nil>" {
-			out.OpenID = ""
-		}
-		if out.OpenID == "" {
-			if s, ok := infoObj["open_id"].(string); ok {
-				out.OpenID = strings.TrimSpace(s)
-			}
-		}
-		if s, ok := infoObj["unionid"].(string); ok {
-			out.UnionID = strings.TrimSpace(s)
-		} else if s, ok := infoObj["union_id"].(string); ok {
-			out.UnionID = strings.TrimSpace(s)
-		}
-	}
-	if userObj, ok := target["user"].(map[string]interface{}); ok {
-		analysisUID := strings.TrimSpace(fmt.Sprint(userObj["analysis_uid"]))
-		if analysisUID == "<nil>" {
-			analysisUID = ""
-		}
-		musicUID := strings.TrimSpace(fmt.Sprint(userObj["uid"]))
-		if musicUID == "<nil>" {
-			musicUID = ""
-		}
-		if analysisUID != "" {
-			out.UpstreamUID = analysisUID
-			out.UpstreamUserType = "analysis"
-		} else if musicUID != "" {
-			out.UpstreamUID = musicUID
-			out.UpstreamUserType = "music"
-		}
-	}
-	return out
-}
-
-// upsertUpstreamUserLinkOnLogin 将登录换取到的 upstream_uid 与 openid 幂等写入 upstream_user_links。
+// upsertUpstreamUserLinkOnLogin 将登录或 S2S 音乐建档换取到的 upstream_uid 与 openid 幂等写入 upstream_user_links。
 // 优先按 (app_id, upstream, wechat_openid) 查重，保护老 VIP 有效 analysis 映射不被 music 映射覆写。
 func upsertUpstreamUserLinkOnLogin(appID, upstream string, userID int64, openID, upstreamUID, upstreamUserType string) {
 	if db.DB == nil || strings.TrimSpace(appID) == "" || strings.TrimSpace(openID) == "" || strings.TrimSpace(upstreamUID) == "" {
@@ -282,54 +176,38 @@ func (s *AuthService) WechatLogin(ctx context.Context, appID, code string) (*Wec
 		return nil, errors.New("小程序 AppID 不能为空")
 	}
 
-	var openID, unionID, upstreamUID, upstreamUserType string
-
-	// 1. 若租户配置了启用的真实 gtt_analytics 上游，优先通过 POST /mini/code 一次消费 code 并建档
-	upRes, consumed, upErr := s.tryWechatLoginViaUpstream(ctx, appID, code)
-	if consumed {
-		if upErr != nil {
-			return nil, upErr
-		}
-		openID = upRes.OpenID
-		unionID = upRes.UnionID
-		upstreamUID = upRes.UpstreamUID
-		upstreamUserType = upRes.UpstreamUserType
+	// 1. 统一通过当前租户 AppID/AppSecret 直接调用微信官方 Code2Session（不再依赖 gtt_bk 旧 /mini/code）
+	secret, err := s.GetMiniAppSecret(appID)
+	if err != nil {
+		return nil, fmt.Errorf("获取小程序配置失败: %w", err)
 	}
 
-	// 2. 仅在上游未触达时，优雅回退本地微信 Code2Session
+	miniClient, err := sdk.GetMiniSdkByAppID(appID, secret)
+	if err != nil {
+		return nil, fmt.Errorf("初始化微信客户端失败: %s", SanitizeWechatError(err))
+	}
+
+	sessionRsp, err := miniClient.Code2Session(ctx, code)
+	if err != nil {
+		return nil, fmt.Errorf("微信登录凭证校验异常: %s", SanitizeWechatError(err))
+	}
+	if sessionRsp == nil || sessionRsp.Errcode != 0 {
+		errCode, errMsg := -1, "empty response"
+		if sessionRsp != nil {
+			errCode, errMsg = sessionRsp.Errcode, sessionRsp.Errmsg
+		}
+		return nil, fmt.Errorf("微信登录凭证校验异常: code=%d, msg=%s", errCode, errMsg)
+	}
+
+	openID := strings.TrimSpace(sessionRsp.Openid)
+	unionID := strings.TrimSpace(sessionRsp.Unionid)
 	if openID == "" {
-		secret, err := s.GetMiniAppSecret(appID)
-		if err != nil {
-			return nil, fmt.Errorf("获取小程序配置失败: %w", err)
-		}
-
-		miniClient, err := sdk.GetMiniSdkByAppID(appID, secret)
-		if err != nil {
-			return nil, fmt.Errorf("初始化微信客户端失败: %s", SanitizeWechatError(err))
-		}
-
-		sessionRsp, err := miniClient.Code2Session(ctx, code)
-		if err != nil {
-			return nil, fmt.Errorf("微信登录凭证校验异常: %s", SanitizeWechatError(err))
-		}
-		if sessionRsp == nil || sessionRsp.Errcode != 0 {
-			errCode, errMsg := -1, "empty response"
-			if sessionRsp != nil {
-				errCode, errMsg = sessionRsp.Errcode, sessionRsp.Errmsg
-			}
-			return nil, fmt.Errorf("微信登录凭证校验异常: code=%d, msg=%s", errCode, errMsg)
-		}
-
-		openID = strings.TrimSpace(sessionRsp.Openid)
-		unionID = strings.TrimSpace(sessionRsp.Unionid)
-		if openID == "" {
-			return nil, errors.New("微信服务返回的 openid 为空")
-		}
+		return nil, errors.New("微信服务返回的 openid 为空")
 	}
 
-	// 3. 多租户物理隔离查询或创建用户实体（唯一键冲突时重查实现并发幂等登录）
+	// 2. 多租户物理隔离查询或创建用户实体（唯一键冲突时重查实现并发幂等登录）
 	var user models.User
-	err := db.DB.Where("app_id = ? AND wechat_openid = ?", appID, openID).First(&user).Error
+	err = db.DB.Where("app_id = ? AND wechat_openid = ?", appID, openID).First(&user).Error
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			user = models.User{
@@ -361,9 +239,13 @@ func (s *AuthService) WechatLogin(ctx context.Context, appID, code string) (*Wec
 		user.WechatUnionID = unionID
 	}
 
-	// 若通过上游 /mini/code 换取到了 upstream_uid，幂等写入 upstream_user_links
-	if upstreamUID != "" {
-		upsertUpstreamUserLinkOnLogin(appID, "gtt_analytics", user.ID, openID, upstreamUID, upstreamUserType)
+	// 3. 若租户接入了 gtt_analytics，异步确保新用户在 gtt_bk 音乐平台建档（失败不阻断登录，首次调用听歌/info 时会同步兜底补齐）
+	if !IsGTTCutoverForceOff() {
+		go func(aID string, uid int64, oid, unid, phone string) {
+			bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, _ = EnsureGTTMusicUserLink(bgCtx, aID, "gtt_analytics", uid, oid, unid, phone)
+		}(appID, user.ID, openID, unionID, user.PhoneNumber)
 	}
 
 	// 4. 创建全局会话并签发双 Token

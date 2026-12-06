@@ -828,7 +828,7 @@ func adaptGTTCustomPlaylistRanks(root map[string]interface{}) {
 func adaptGTTCustomPlaylistRanksData(root map[string]interface{}) {
 	d := gttDataObj(root)
 
-	// 提升 rank.name / rank.description / rank.expire_time / data_date。
+	// 提升 rank.name / rank.description / rank.expire_time / rank.allow_date_switch / data_date。
 	if rankObj, ok := d["rank"].(map[string]interface{}); ok && rankObj != nil {
 		if name := gttString(rankObj, "name"); name != "" {
 			setIfAbsent(d, "rank_name", name)
@@ -841,6 +841,14 @@ func adaptGTTCustomPlaylistRanksData(root map[string]interface{}) {
 		if exp, exists := rankObj["expire_time"]; exists && !gttIsEmptyValue(exp) {
 			setIfAbsent(d, "expire_time", exp)
 			setIfAbsent(root, "expire_time", exp)
+		}
+		if allowSwitch, exists := rankObj["allow_date_switch"]; exists {
+			if _, okTop := d["allow_date_switch"]; !okTop {
+				d["allow_date_switch"] = allowSwitch
+			}
+			if _, okRoot := root["allow_date_switch"]; !okRoot {
+				root["allow_date_switch"] = allowSwitch
+			}
 		}
 	}
 	if dataDate := gttString(d, "data_date", "date"); dataDate != "" {
@@ -962,11 +970,11 @@ func adaptGTTArtistShieldSummaryReport(root map[string]interface{}) {
 		setIfAbsent(d, "today_total_play", v)
 		setIfAbsent(root, "today_total_play", v)
 	}
-	if v, ok := gttFirstFloat(d, "last_hour_play", "hourly_play", "last_hour_total_play"); ok {
+	if v, ok := gttFirstFloat(d, "last_hour_play", "total_hourly_play", "hourly_play", "last_hour_total_play"); ok {
 		setIfAbsent(d, "last_hour_play", v)
 		setIfAbsent(root, "last_hour_play", v)
 	}
-	if v, ok := gttFirstFloat(d, "total_songs", "song_count", "songs_count"); ok {
+	if v, ok := gttFirstFloat(d, "total_songs", "total_song_count", "song_count", "songs_count"); ok {
 		setIfAbsent(d, "total_songs", int(v))
 		setIfAbsent(root, "total_songs", int(v))
 	}
@@ -1027,6 +1035,20 @@ func adaptGTTDailyReportData(root map[string]interface{}) {
 			setIfAbsent(d, "total_increment", inc)
 			setIfAbsent(root, "total_increment", inc)
 		}
+		if artInc, exists := summary["artist_total_increment"]; exists {
+			setIfAbsent(d, "artist_total_play", artInc)
+			setIfAbsent(root, "artist_total_play", artInc)
+		} else if artPlay, exists := summary["artist_total_play"]; exists {
+			setIfAbsent(d, "artist_total_increment", artPlay)
+			setIfAbsent(root, "artist_total_increment", artPlay)
+		}
+		if uplInc, exists := summary["user_playlist_total_increment"]; exists {
+			setIfAbsent(d, "user_playlist_total_incr", uplInc)
+			setIfAbsent(root, "user_playlist_total_incr", uplInc)
+		} else if uplShort, exists := summary["user_playlist_total_incr"]; exists {
+			setIfAbsent(d, "user_playlist_total_increment", uplShort)
+			setIfAbsent(root, "user_playlist_total_increment", uplShort)
+		}
 	}
 	if typ, exists := d["total_yesterday_play"]; exists {
 		setIfAbsent(d, "yesterday_play", typ)
@@ -1052,7 +1074,7 @@ func adaptGTTDailyReportData(root map[string]interface{}) {
 					continue
 				}
 				setIfAbsent(obj, "category", sectionKey)
-				if name := gttString(obj, "name", "song_name", "playlist_name", "play_list_name", "artist_name", "nickname"); name != "" {
+				if name := gttString(obj, "name", "song_name", "playlist_name", "play_list_name", "artist_name", "user_name", "nickname"); name != "" {
 					setIfAbsent(obj, "name", name)
 				}
 				if artistsText := joinStringSlice(obj["artist_names"]); artistsText != "" {
@@ -1067,11 +1089,11 @@ func adaptGTTDailyReportData(root map[string]interface{}) {
 						obj["yesterday_play_text"] = "+" + formatGTTMetric(yp)
 					}
 				}
-				if inc, ok := gttFirstFloat(obj, "increment", "play_count_increment", "total_increment", "total_play_incr"); ok {
+				if inc, ok := gttFirstFloat(obj, "increment", "play_count_increment", "total_increment", "total_play_incr", "yesterday_playlist_increment", "yesterday_increment"); ok {
 					setIfAbsent(obj, "increment", inc)
 					obj["increment_text"] = "+" + formatGTTMetric(inc)
 				}
-				if cover := gttString(obj, "cover_img_url", "avatar", "cover_url"); cover != "" {
+				if cover := gttString(obj, "cover_img_url", "avatar", "cover_url", "artist_avatar", "user_avatar"); cover != "" {
 					setIfAbsent(obj, "cover_img_url", cover)
 				}
 				if creator := gttString(obj, "creator_name", "create_user_name"); creator != "" {
@@ -1249,6 +1271,8 @@ func gttAccessDisplayName(rawName string) string {
 		return "用户歌单数据分析"
 	case "song_source_analysis":
 		return "歌曲溯源"
+	case "song_trend_detail":
+		return "歌曲趋势详情"
 	case "artist_shield":
 		return "歌手盾"
 	case "high_quality_playlist":
@@ -1297,9 +1321,8 @@ func adaptGTTUserInfo(root map[string]interface{}) {
 		startT, okStart := parseGTTTime(obj["start_time"])
 		expT, okExp := parseGTTTime(obj["expire_time"])
 		isValid := false
-		if okExp && now.Before(expT) && (!okStart || !now.Before(startT)) {
-			isValid = true
-		} else if !okExp && okStart && !now.Before(startT) {
+		// 与后端 GTTUserAccessGrant.IsActiveAt 保持严格一致：必须具备未过期的 expire_time（且若配置了 start_time 则须已生效）
+		if okExp && !now.After(expT) && (!okStart || !now.Before(startT)) {
 			isValid = true
 		}
 		obj["is_valid"] = isValid
@@ -1348,15 +1371,16 @@ func adaptGTTUserInfo(root map[string]interface{}) {
 	d["search_type_options"] = searchOptions
 	root["search_type_options"] = searchOptions
 
-	// 严格按原版判定 VIP 有效性（is_vip && vip_expire_time > now）并格式化起止时间。
+	// 严格与后端 GTTUserVIP.IsActiveAt 对齐：要求存在未过期 vip_expire_time 且若配置了 vip_start_time 则已生效。
 	rawVIPFlag, hasVIPFlag := d["is_vip"].(bool)
 	expTime, okVIPExp := parseGTTTime(d["vip_expire_time"])
 	startTime, okVIPStart := parseGTTTime(d["vip_start_time"])
+	vipTimeValid := okVIPExp && expTime.After(now) && (!okVIPStart || !now.Before(startTime))
 	isVIPValid := false
 	if hasVIPFlag {
-		isVIPValid = rawVIPFlag && (!okVIPExp || expTime.After(now))
-	} else if okVIPExp && expTime.After(now) {
-		isVIPValid = true
+		isVIPValid = rawVIPFlag && vipTimeValid
+	} else {
+		isVIPValid = vipTimeValid
 	}
 	d["is_vip"] = isVIPValid
 	root["is_vip"] = isVIPValid
@@ -2539,12 +2563,35 @@ func adaptGTTUserPlaylistsData(root map[string]interface{}) {
 	}
 }
 
-// formatGTTReportItemFields 1:1 对齐原版 analysisProfile/index.js 补齐报告状态中文、日期范围与北京时间。
+// formatGTTReportItemFields 1:1 对齐原版 analysisProfile/index.js 补齐报告状态中文、日期范围、通用任务字段投影与北京时间。
 func formatGTTReportItemFields(reports []interface{}) {
 	for _, raw := range reports {
 		obj, ok := raw.(map[string]interface{})
 		if !ok || obj == nil {
 			continue
+		}
+		// 兼容下游 /internal/v1/jobs 通用 JobMeta 字段（target_name / target_id / item_count / start_date）
+		// 投影到前端 SDUI 历史列表消费的专用别名字段，避免切流 Batch 5 后展示占位词或 0。
+		if targetName := gttString(obj, "target_name"); targetName != "" {
+			setIfAbsent(obj, "song_name", targetName)
+			setIfAbsent(obj, "name", targetName)
+			setIfAbsent(obj, "playlist_name", targetName)
+		}
+		if targetID := gttString(obj, "target_id"); targetID != "" {
+			setIfAbsent(obj, "song_id", targetID)
+			setIfAbsent(obj, "playlist_id", targetID)
+		}
+		if _, exists := obj["playlist_source_count"]; !exists {
+			if itemCnt, okCnt := obj["item_count"]; okCnt {
+				obj["playlist_source_count"] = itemCnt
+			}
+		}
+		if gttString(obj, "date") == "" {
+			if startDate := gttString(obj, "start_date"); startDate != "" {
+				obj["date"] = startDate
+			} else if dates, okD := obj["dates"].([]interface{}); okD && len(dates) > 0 {
+				obj["date"] = fmt.Sprintf("%v", dates[0])
+			}
 		}
 		status := gttString(obj, "status")
 		switch status {
@@ -2852,6 +2899,27 @@ func adaptGTTArtistShieldArtistReport(root map[string]interface{}) {
 	d := gttDataObj(root)
 	syncFieldPair(d, "artist_name", "name")
 	syncBoolPair(d, "is_monitored", "enabled")
+	// 兼容 gtt_bk ArtistReport 字段名（total_daily_play / total_hourly_play / artist_fans_diff / user_fans_diff）
+	if v, ok := gttFirstFloat(d, "today_total_play", "total_daily_play", "daily_play"); ok {
+		setIfAbsent(d, "today_total_play", v)
+		setIfAbsent(d, "daily_play", v)
+		setIfAbsent(root, "today_total_play", v)
+		setIfAbsent(root, "daily_play", v)
+	}
+	if v, ok := gttFirstFloat(d, "hourly_play", "total_hourly_play", "last_hour_play"); ok {
+		setIfAbsent(d, "hourly_play", v)
+		setIfAbsent(d, "last_hour_play", v)
+		setIfAbsent(root, "hourly_play", v)
+		setIfAbsent(root, "last_hour_play", v)
+	}
+	if v, ok := gttFirstFloat(d, "artist_fans_incr", "artist_fans_diff"); ok {
+		setIfAbsent(d, "artist_fans_incr", int64(v))
+		setIfAbsent(root, "artist_fans_incr", int64(v))
+	}
+	if v, ok := gttFirstFloat(d, "user_fans_incr", "user_fans_diff"); ok {
+		setIfAbsent(d, "user_fans_incr", int64(v))
+		setIfAbsent(root, "user_fans_incr", int64(v))
+	}
 	for _, key := range []string{"song_count", "is_abnormal", "daily_play", "hourly_play", "abnormal_score", "artist_fans", "artist_fans_incr", "user_fans", "user_fans_incr", "today_total_play"} {
 		if v, exists := d[key]; exists {
 			setIfAbsent(root, key, v)

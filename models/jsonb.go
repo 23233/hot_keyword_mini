@@ -9,18 +9,19 @@ import (
 )
 
 // NormalizeJSONBObject 将空字符串或空白串归一化为合法的 JSON 对象 "{}"，避免 PostgreSQL jsonb 写入报 22P02。
+// NormalizeJSONBObject 将空字符串、空白串或 JSON null 归一化为合法的 JSON 对象 "{}"，避免 PostgreSQL jsonb 写入报 22P02 或残留 null。
 func NormalizeJSONBObject(raw string) string {
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
+	if trimmed == "" || strings.EqualFold(trimmed, "null") {
 		return "{}"
 	}
 	return trimmed
 }
 
-// NormalizeJSONBArray 将空字符串或空白串归一化为合法的 JSON 数组 "[]"，避免 PostgreSQL jsonb 写入报 22P02。
+// NormalizeJSONBArray 将空字符串、空白串或 JSON null 归一化为合法的 JSON 数组 "[]"，避免 PostgreSQL jsonb 写入报 22P02 或残留 null。
 func NormalizeJSONBArray(raw string) string {
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
+	if trimmed == "" || strings.EqualFold(trimmed, "null") {
 		return "[]"
 	}
 	return trimmed

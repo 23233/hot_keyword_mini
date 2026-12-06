@@ -62,6 +62,19 @@ type Config struct {
 	CosBucketUrl string `yaml:"cos_bucket_url" mapstructure:"cos_bucket_url"`
 	// 默认 CDN 地址；小程序未单独配置时使用
 	CosCdnUrl string `yaml:"cos_cdn_url" mapstructure:"cos_cdn_url"`
+
+	// GTT 纯数据引擎 S2S 基础地址（可选，未设时回退租户 api_upstreams["gtt_analytics"].base_url）
+	GTTInternalBaseURL string `yaml:"gtt_internal_base_url" mapstructure:"gtt_internal_base_url"`
+	// GTT 纯数据引擎 S2S 共享访问令牌（X-Internal-Token，建议通过环境变量 GTT_INTERNAL_TOKEN 注入）
+	GTTInternalToken string `yaml:"gtt_internal_token" mapstructure:"gtt_internal_token"`
+	// GTT 纯数据引擎 S2S 可选 HMAC-SHA256 签名密钥（GTT_INTERNAL_HMAC_SECRET）
+	GTTInternalHMACSecret string `yaml:"gtt_internal_hmac_secret" mapstructure:"gtt_internal_hmac_secret"`
+	// GTT 出站 Webhook 验签密钥（GTT_WEBHOOK_SECRET）
+	GTTWebhookSecret string `yaml:"gtt_webhook_secret" mapstructure:"gtt_webhook_secret"`
+	// GTT 出站 Webhook 内网回调地址覆盖（GTT_WEBHOOK_CALLBACK_URL，可选；留空时由 gtt_bk 使用其内网默认 internal_api.webhook_url，严禁隐式回退公网 PUBLIC_BASE_URL）
+	GTTWebhookCallbackURL string `yaml:"gtt_webhook_callback_url" mapstructure:"gtt_webhook_callback_url"`
+	// 歌手盾 Cookie AES-256-GCM 加密密钥（GTT_COOKIE_ENC_KEY，支持 32B 原文 / 64 位 Hex / Base64）
+	GTTCookieEncKey string `yaml:"gtt_cookie_enc_key" mapstructure:"gtt_cookie_enc_key"`
 }
 
 func (c *Config) GetDefaultLang() string {
@@ -252,6 +265,24 @@ func LoadConfig() error {
 	}
 	if envCosCDNURL := os.Getenv("COS_CDN_URL"); envCosCDNURL != "" {
 		Cfg.CosCdnUrl = envCosCDNURL
+	}
+	if envGTTBaseURL := os.Getenv("GTT_INTERNAL_BASE_URL"); envGTTBaseURL != "" {
+		Cfg.GTTInternalBaseURL = envGTTBaseURL
+	}
+	if envGTTToken := os.Getenv("GTT_INTERNAL_TOKEN"); envGTTToken != "" {
+		Cfg.GTTInternalToken = envGTTToken
+	}
+	if envGTTHMAC := os.Getenv("GTT_INTERNAL_HMAC_SECRET"); envGTTHMAC != "" {
+		Cfg.GTTInternalHMACSecret = envGTTHMAC
+	}
+	if envGTTWebhookSecret := os.Getenv("GTT_WEBHOOK_SECRET"); envGTTWebhookSecret != "" {
+		Cfg.GTTWebhookSecret = envGTTWebhookSecret
+	}
+	if envGTTWebhookCallbackURL := os.Getenv("GTT_WEBHOOK_CALLBACK_URL"); envGTTWebhookCallbackURL != "" {
+		Cfg.GTTWebhookCallbackURL = envGTTWebhookCallbackURL
+	}
+	if envGTTCookieKey := os.Getenv("GTT_COOKIE_ENC_KEY"); envGTTCookieKey != "" {
+		Cfg.GTTCookieEncKey = envGTTCookieKey
 	}
 
 	// 生产环境凭据合规门禁检查

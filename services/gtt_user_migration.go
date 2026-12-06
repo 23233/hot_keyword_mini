@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"hot_keyword/db"
 	"hot_keyword/models"
+	"log"
 	"os"
 	"strings"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // GTTLegacyAccessItem 对应歌推推 MongoDB gtt_user.access_list 中的单条权限点（不保留敏感 Cookie）。
@@ -351,6 +353,14 @@ func ResolveOrClaimUpstreamUserLink(appID, upstream string, userID int64, openID
 	}
 
 	var link models.UpstreamUserLink
+	if userID > 0 {
+		// 先检查同租户同手机号是否存在由存量迁移脚本创建的 phone: 占位账号，若存在则在事务内无损合并全部 GTT 业务资产
+		if mergedLink, mergeErr := claimAndMergePlaceholderUserByPhone(appID, upstream, userID, openID); mergeErr != nil {
+			return nil, mergeErr
+		} else if mergedLink != nil {
+			return mergedLink, nil
+		}
+	}
 	if openID != "" {
 		if err := db.DB.Where("app_id = ? AND upstream = ? AND wechat_openid = ?", appID, upstream, openID).First(&link).Error; err == nil {
 			if userID > 0 && link.UserID == 0 {
@@ -424,6 +434,485 @@ func ResolveOrClaimUpstreamUserLink(appID, upstream string, userID int64, openID
 	return nil, nil
 }
 
+// claimAndMergePlaceholderUserByPhone 检测当前已绑手机号的真实用户是否存在同手机号的 phone: 占位迁移用户，
+// 若存在则在单事务内原子合并该占位用户下的全部 GTT 业务资产与上游映射，彻底避免老付费用户绑定手机号后资产孤立。
+func claimAndMergePlaceholderUserByPhone(appID, upstream string, realUserID int64, realOpenID string) (*models.UpstreamUserLink, error) {
+	if db.DB == nil || strings.TrimSpace(appID) == "" || realUserID <= 0 {
+		return nil, nil
+	}
+	var realUser models.User
+	if err := db.DB.Where("app_id = ? AND id = ?", appID, realUserID).First(&realUser).Error; err != nil {
+		return nil, nil
+	}
+	phone := strings.TrimSpace(realUser.PhoneNumber)
+	if phone == "" || strings.HasPrefix(realUser.WechatOpenID, "phone:") {
+		return nil, nil
+	}
+	if realOpenID == "" && !strings.HasPrefix(realUser.WechatOpenID, "guest_") {
+		realOpenID = strings.TrimSpace(realUser.WechatOpenID)
+	}
+
+	var placeholders []models.User
+	if err := db.DB.Where(
+		"app_id = ? AND id <> ? AND phone_number = ? AND wechat_openid LIKE ?",
+		appID, realUserID, phone, "phone:%",
+	).Order("id ASC").Find(&placeholders).Error; err != nil || len(placeholders) == 0 {
+		return nil, nil
+	}
+
+	var claimedLink *models.UpstreamUserLink
+	mergedShieldTargets := false
+	err := db.DB.Transaction(func(tx *gorm.DB) error {
+		for _, ph := range placeholders {
+			merged, hasShield, mergeErr := mergeGTTPlaceholderUserDataTx(tx, appID, upstream, ph.ID, realUserID, realOpenID)
+			if mergeErr != nil {
+				return mergeErr
+			}
+			if !merged {
+				// 并发请求中该占位用户已被先到事务完成认领并释放，直接跳过避免重复更新
+				continue
+			}
+			if hasShield {
+				mergedShieldTargets = true
+			}
+			// mergeGTTPlaceholderUserDataTx 已在事务内释放占位账号 phone_number 并改写 wechat_openid 标记，无需重复更新
+		}
+		var link models.UpstreamUserLink
+		if findErr := tx.Where("app_id = ? AND upstream = ? AND user_id = ?", appID, upstream, realUserID).First(&link).Error; findErr == nil {
+			claimedLink = &link
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	// 若本次占位认领合并了歌手盾监控目标，未处于全局熔断态时异步同步至 gtt_bk
+	if mergedShieldTargets && !IsGTTCutoverForceOff() {
+		go func(aID string, uID int64) {
+			syncCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			if syncErr := SyncUserArtistShieldTargetsToGTT(syncCtx, aID, uID); syncErr != nil {
+				log.Printf("[GTTUserMigration] 占位认领后同步歌手盾目标至 gtt_bk 失败: app=%s uid=%d err=%v", aID, uID, syncErr)
+			}
+		}(appID, realUserID)
+	}
+	return claimedLink, nil
+}
+
+// MergeGTTPlaceholderUserDataTx 在事务内将仅手机号占位用户（wechat_openid 以 phone: 开头）名下的全部 GTT 业务资产无损合并至真实用户。
+func MergeGTTPlaceholderUserDataTx(tx *gorm.DB, appID, upstream string, fromUserID, toUserID int64, realOpenID string) error {
+	_, _, err := mergeGTTPlaceholderUserDataTx(tx, appID, upstream, fromUserID, toUserID, realOpenID)
+	return err
+}
+
+// mergeGTTPlaceholderUserDataTx 执行占位用户全量业务资产合并，返回是否实际完成合并及是否涉及歌手盾监控目标迁移。
+func mergeGTTPlaceholderUserDataTx(tx *gorm.DB, appID, upstream string, fromUserID, toUserID int64, realOpenID string) (bool, bool, error) {
+	if tx == nil || strings.TrimSpace(appID) == "" || fromUserID <= 0 || toUserID <= 0 || fromUserID == toUserID {
+		return false, false, nil
+	}
+	// 并发安全守卫：按主键升序对源/目标用户行加 FOR UPDATE 悲观行锁，杜绝首屏并发请求触发重复认领或死锁
+	firstID, secondID := fromUserID, toUserID
+	if firstID > secondID {
+		firstID, secondID = secondID, firstID
+	}
+	var lockedUsers []models.User
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+		Where("app_id = ? AND id IN ?", appID, []int64{firstID, secondID}).
+		Order("id ASC").
+		Find(&lockedUsers).Error; err != nil {
+		return false, false, err
+	}
+	var fromUser *models.User
+	for i := range lockedUsers {
+		if lockedUsers[i].ID == fromUserID {
+			fromUser = &lockedUsers[i]
+			break
+		}
+	}
+	if fromUser == nil {
+		return false, false, nil
+	}
+	// 加锁后二次校验源用户必须是同租户的 phone: 占位记录，防止并发重复合并或误合并真实微信账号
+	if !strings.HasPrefix(strings.TrimSpace(fromUser.WechatOpenID), "phone:") {
+		return false, false, nil
+	}
+
+	now := time.Now()
+	mergedShieldTargets := false
+
+	// 1. 合并权威 VIP（保留最长到期时间与最早开始时间）
+	var fromVIP models.GTTUserVIP
+	if err := tx.Where("app_id = ? AND user_id = ?", appID, fromUserID).First(&fromVIP).Error; err == nil {
+		var toVIP models.GTTUserVIP
+		toErr := tx.Where("app_id = ? AND user_id = ?", appID, toUserID).First(&toVIP).Error
+		if errors.Is(toErr, gorm.ErrRecordNotFound) {
+			if err := tx.Model(&fromVIP).Updates(map[string]interface{}{
+				"user_id":    toUserID,
+				"updated_at": now,
+			}).Error; err != nil {
+				return false, false, err
+			}
+		} else if toErr == nil {
+			if fromVIP.IsVIP {
+				toVIP.IsVIP = true
+				if fromVIP.VIPExpireTime != nil && (toVIP.VIPExpireTime == nil || fromVIP.VIPExpireTime.After(*toVIP.VIPExpireTime)) {
+					toVIP.VIPExpireTime = fromVIP.VIPExpireTime
+				}
+				if fromVIP.VIPStartTime != nil && (toVIP.VIPStartTime == nil || fromVIP.VIPStartTime.Before(*toVIP.VIPStartTime)) {
+					toVIP.VIPStartTime = fromVIP.VIPStartTime
+				}
+			} else if !toVIP.IsVIP && toVIP.VIPExpireTime == nil && fromVIP.VIPExpireTime != nil {
+				toVIP.VIPExpireTime = fromVIP.VIPExpireTime
+			}
+			if toVIP.LegacyUID == "" && fromVIP.LegacyUID != "" {
+				toVIP.LegacyUID = fromVIP.LegacyUID
+			}
+			if toVIP.PhoneNumber == "" && fromVIP.PhoneNumber != "" {
+				toVIP.PhoneNumber = fromVIP.PhoneNumber
+			}
+			toVIP.UpdatedAt = now
+			if err := tx.Save(&toVIP).Error; err != nil {
+				return false, false, err
+			}
+			if err := tx.Delete(&fromVIP).Error; err != nil {
+				return false, false, err
+			}
+		} else {
+			return false, false, toErr
+		}
+	}
+
+	// 2. 合并 5 大权限点（仅采纳非 revoked 有效授权并取最长到期时间）
+	var fromGrants []models.GTTUserAccessGrant
+	if err := tx.Where("app_id = ? AND user_id = ?", appID, fromUserID).Find(&fromGrants).Error; err != nil {
+		return false, false, err
+	}
+	for _, g := range fromGrants {
+		var existing models.GTTUserAccessGrant
+		err := tx.Where("app_id = ? AND user_id = ? AND access_name = ?", appID, toUserID, g.AccessName).First(&existing).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			if err := tx.Model(&g).Updates(map[string]interface{}{"user_id": toUserID, "updated_at": now}).Error; err != nil {
+				return false, false, err
+			}
+		} else if err == nil {
+			fromRevoked := strings.EqualFold(strings.TrimSpace(g.Status), "revoked")
+			existingRevoked := strings.EqualFold(strings.TrimSpace(existing.Status), "revoked")
+			if !fromRevoked {
+				if existingRevoked {
+					// 主账号原记录处于 revoked 而占位账号持有非撤销授权时，以占位授权覆盖并恢复 active 状态
+					existing.Status = "active"
+					existing.ExpireTime = g.ExpireTime
+					existing.StartTime = g.StartTime
+				} else {
+					if g.ExpireTime != nil && (existing.ExpireTime == nil || g.ExpireTime.After(*existing.ExpireTime)) {
+						existing.ExpireTime = g.ExpireTime
+					}
+					if g.StartTime != nil && (existing.StartTime == nil || g.StartTime.Before(*existing.StartTime)) {
+						existing.StartTime = g.StartTime
+					}
+				}
+			}
+			if existing.LegacyUID == "" && g.LegacyUID != "" {
+				existing.LegacyUID = g.LegacyUID
+			}
+			existing.UpdatedAt = now
+			if err := tx.Save(&existing).Error; err != nil {
+				return false, false, err
+			}
+			if err := tx.Delete(&g).Error; err != nil {
+				return false, false, err
+			}
+		} else {
+			return false, false, err
+		}
+	}
+
+	// 3. 合并收藏（按 fav_type + target_id 去重）
+	var fromFavs []models.GTTFavorite
+	if err := tx.Where("app_id = ? AND user_id = ?", appID, fromUserID).Find(&fromFavs).Error; err != nil {
+		return false, false, err
+	}
+	for _, fav := range fromFavs {
+		var cnt int64
+		_ = tx.Model(&models.GTTFavorite{}).
+			Where("app_id = ? AND user_id = ? AND fav_type = ? AND target_id = ?", appID, toUserID, fav.FavType, fav.TargetID).
+			Count(&cnt).Error
+		if cnt == 0 {
+			if err := tx.Model(&fav).Update("user_id", toUserID).Error; err != nil {
+				return false, false, err
+			}
+		} else if err := tx.Delete(&fav).Error; err != nil {
+			return false, false, err
+		}
+	}
+
+	// 4. 合并订阅配置（并回填真实 OpenID）
+	var fromSubCfgs []models.GTTSubscriptionConfig
+	if err := tx.Where("app_id = ? AND user_id = ?", appID, fromUserID).Find(&fromSubCfgs).Error; err != nil {
+		return false, false, err
+	}
+	for _, cfg := range fromSubCfgs {
+		var existing models.GTTSubscriptionConfig
+		err := tx.Where("app_id = ? AND user_id = ? AND event_type = ?", appID, toUserID, cfg.EventType).First(&existing).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			updates := map[string]interface{}{"user_id": toUserID, "updated_at": now}
+			if realOpenID != "" {
+				updates["open_id"] = realOpenID
+			}
+			if err := tx.Model(&cfg).Updates(updates).Error; err != nil {
+				return false, false, err
+			}
+		} else if err == nil {
+			if cfg.IsEnabled {
+				existing.IsEnabled = true
+			}
+			if cfg.CheckFlag {
+				existing.CheckFlag = true
+			}
+			if (existing.Config == "" || existing.Config == "{}") && cfg.Config != "" && cfg.Config != "{}" {
+				existing.Config = cfg.Config
+			}
+			if realOpenID != "" {
+				existing.OpenID = realOpenID
+			}
+			existing.UpdatedAt = now
+			if err := tx.Save(&existing).Error; err != nil {
+				return false, false, err
+			}
+			if err := tx.Delete(&cfg).Error; err != nil {
+				return false, false, err
+			}
+		} else {
+			return false, false, err
+		}
+	}
+
+	// 5. 合并单次配额账户（加行锁并严格相加，保证资金/权益零差额且杜绝并发重复累加）
+	var fromAccounts []models.GTTQuotaAccount
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+		Where("app_id = ? AND user_id = ?", appID, fromUserID).
+		Order("id ASC").
+		Find(&fromAccounts).Error; err != nil {
+		return false, false, err
+	}
+	for _, acc := range fromAccounts {
+		var existing models.GTTQuotaAccount
+		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("app_id = ? AND user_id = ? AND ability = ?", appID, toUserID, acc.Ability).
+			First(&existing).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			if err := tx.Model(&acc).Updates(map[string]interface{}{"user_id": toUserID, "updated_at": now}).Error; err != nil {
+				return false, false, err
+			}
+		} else if err == nil {
+			existing.Balance += acc.Balance
+			existing.TotalGranted += acc.TotalGranted
+			existing.TotalConsumed += acc.TotalConsumed
+			existing.TotalRefunded += acc.TotalRefunded
+			existing.UpdatedAt = now
+			if err := tx.Save(&existing).Error; err != nil {
+				return false, false, err
+			}
+			if err := tx.Delete(&acc).Error; err != nil {
+				return false, false, err
+			}
+		} else {
+			return false, false, err
+		}
+	}
+
+	// 6. 合并歌手盾监控目标（冲突时优先保留启用态与有效加密 Cookie）
+	var fromShields []models.GTTArtistShieldTarget
+	if err := tx.Where("app_id = ? AND user_id = ?", appID, fromUserID).Find(&fromShields).Error; err != nil {
+		return false, false, err
+	}
+	for _, st := range fromShields {
+		mergedShieldTargets = true
+		var existing models.GTTArtistShieldTarget
+		err := tx.Where("app_id = ? AND user_id = ? AND artist_id = ?", appID, toUserID, st.ArtistID).First(&existing).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			if err := tx.Model(&st).Updates(map[string]interface{}{"user_id": toUserID, "updated_at": now}).Error; err != nil {
+				return false, false, err
+			}
+		} else if err == nil {
+			needUpdate := false
+			if st.Enabled && !existing.Enabled {
+				existing.Enabled = true
+				needUpdate = true
+			}
+			if strings.TrimSpace(st.CookieCiphertext) != "" && (strings.TrimSpace(existing.CookieCiphertext) == "" || (st.Enabled && existing.CookieStatus != "active")) {
+				existing.CookieCiphertext = st.CookieCiphertext
+				existing.CookieStatus = st.CookieStatus
+				existing.LastCookieError = st.LastCookieError
+				needUpdate = true
+			}
+			if existing.ArtistName == "" && st.ArtistName != "" {
+				existing.ArtistName = st.ArtistName
+				needUpdate = true
+			}
+			if needUpdate {
+				existing.UpdatedAt = now
+				if err := tx.Save(&existing).Error; err != nil {
+					return false, false, err
+				}
+			}
+			if err := tx.Delete(&st).Error; err != nil {
+				return false, false, err
+			}
+		} else {
+			return false, false, err
+		}
+	}
+
+	// 7. 合并每日限流计数（冲突则累加）
+	var fromCounters []models.GTTDailyLimitCounter
+	if err := tx.Where("app_id = ? AND user_id = ?", appID, fromUserID).Find(&fromCounters).Error; err != nil {
+		return false, false, err
+	}
+	for _, c := range fromCounters {
+		var existing models.GTTDailyLimitCounter
+		err := tx.Where("app_id = ? AND user_id = ? AND bucket = ? AND day_key = ?", appID, toUserID, c.Bucket, c.DayKey).First(&existing).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			if err := tx.Model(&c).Updates(map[string]interface{}{"user_id": toUserID, "updated_at": now}).Error; err != nil {
+				return false, false, err
+			}
+		} else if err == nil {
+			existing.UsedCount += c.UsedCount
+			existing.UpdatedAt = now
+			if err := tx.Save(&existing).Error; err != nil {
+				return false, false, err
+			}
+			if err := tx.Delete(&c).Error; err != nil {
+				return false, false, err
+			}
+		} else {
+			return false, false, err
+		}
+	}
+
+	// 7.5 安全迁移 gtt_subscription_auths（规避部分唯一索引 ux_gtt_sub_auth_delivery 冲突）
+	if err := mergeGTTSubscriptionAuthsTx(tx, appID, fromUserID, toUserID); err != nil {
+		return false, false, err
+	}
+
+	// 8. 其余无唯一键冲突的明细/配置/流水表直接迁移归属
+	for _, tbl := range []interface{}{
+		&models.GTTSubscriptionSendLog{},
+		&models.GTTCustomPlaylistRank{},
+		&models.GTTQuotaLedger{},
+		&models.GTTAsyncJob{},
+		&models.GTTPlaylistContactTicket{},
+	} {
+		if err := tx.Model(tbl).Where("app_id = ? AND user_id = ?", appID, fromUserID).Update("user_id", toUserID).Error; err != nil {
+			return false, false, err
+		}
+	}
+
+	// 9. 迁移 upstream_user_links（保持 X-Actor-Id 沿用老 gtt_user.uid，避免丢失上游监控映射）
+	var fromLinks []models.UpstreamUserLink
+	if err := tx.Where("app_id = ? AND user_id = ?", appID, fromUserID).Find(&fromLinks).Error; err != nil {
+		return false, false, err
+	}
+	for _, l := range fromLinks {
+		if upstream != "" && l.Upstream != upstream {
+			continue
+		}
+		var existing models.UpstreamUserLink
+		err := tx.Where("app_id = ? AND upstream = ? AND user_id = ?", appID, l.Upstream, toUserID).First(&existing).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			updates := map[string]interface{}{"user_id": toUserID, "updated_at": now}
+			if realOpenID != "" {
+				var openIDClash int64
+				_ = tx.Model(&models.UpstreamUserLink{}).
+					Where("app_id = ? AND upstream = ? AND wechat_openid = ? AND id <> ?", appID, l.Upstream, realOpenID, l.ID).
+					Count(&openIDClash).Error
+				if openIDClash == 0 {
+					updates["wechat_openid"] = realOpenID
+				}
+			}
+			if err := tx.Model(&l).Updates(updates).Error; err != nil {
+				return false, false, err
+			}
+		} else if err == nil {
+			// 目标已有映射时，若目标缺少老 upstream_uid（或仅是 hkm: 伪 ID）而占位链接携带老 UID，则继承老 UID 保证 actor_id 延续性
+			existUID := strings.TrimSpace(existing.UpstreamUID)
+			fromUID := strings.TrimSpace(l.UpstreamUID)
+			updates := map[string]interface{}{}
+			if fromUID != "" && !strings.HasPrefix(fromUID, "hkm:") && (existUID == "" || strings.HasPrefix(existUID, "hkm:")) {
+				updates["upstream_uid"] = fromUID
+			} else if fromUID != "" && existUID != "" && fromUID != existUID && !strings.HasPrefix(fromUID, "hkm:") && !strings.HasPrefix(existUID, "hkm:") {
+				log.Printf("[GTTUserClaim][AUDIT] 检测到同一用户双历史 upstream_uid 冲突，保留主 UID=%s 并归档合并占位 UID=%s (app=%s to_user_id=%d from_user_id=%d)",
+					existUID, fromUID, appID, toUserID, fromUserID)
+			}
+			if l.IsVIP && l.VIPExpireAt != nil && (!existing.IsVIP || existing.VIPExpireAt == nil || l.VIPExpireAt.After(*existing.VIPExpireAt)) {
+				updates["is_vip"] = true
+				updates["vip_expire_at"] = l.VIPExpireAt
+			}
+			if len(updates) > 0 {
+				updates["updated_at"] = now
+				_ = tx.Model(&existing).Updates(updates).Error
+			}
+			if err := tx.Delete(&l).Error; err != nil {
+				return false, false, err
+			}
+		} else {
+			return false, false, err
+		}
+	}
+
+	// 10. 清理已认领占位账号的 phone_number 并改写含 fromUserID 的 claimed: 唯一标记，避免后续二次增量迁移命中或同手机号撞唯一约束
+	claimedOpenID := strings.TrimSpace(fromUser.WechatOpenID)
+	if !strings.HasPrefix(claimedOpenID, "claimed:") {
+		claimedOpenID = fmt.Sprintf("claimed:%d:%s", fromUserID, claimedOpenID)
+	}
+	if err := tx.Model(&models.User{}).
+		Where("app_id = ? AND id = ?", appID, fromUserID).
+		Updates(map[string]interface{}{
+			"phone_number":  "",
+			"wechat_openid": claimedOpenID,
+			"updated_at":    now,
+		}).Error; err != nil {
+		return false, false, err
+	}
+
+	return true, mergedShieldTargets, nil
+}
+
+// mergeGTTSubscriptionAuthsTx 安全迁移订阅消息授权池：
+// 1. 未使用授权（delivery_key=''）不受部分唯一索引约束，直接迁移归属；
+// 2. 已消费授权（delivery_key<>''）先清理与目标用户 (template_id, delivery_key) 重复的行，再迁移不冲突行，
+//    彻底杜绝 ux_gtt_sub_auth_delivery 唯一索引冲突导致认领事务回滚。
+func mergeGTTSubscriptionAuthsTx(tx *gorm.DB, appID string, fromUserID, toUserID int64) error {
+	if err := tx.Model(&models.GTTSubscriptionAuth{}).
+		Where("app_id = ? AND user_id = ? AND (delivery_key = '' OR delivery_key IS NULL)", appID, fromUserID).
+		Update("user_id", toUserID).Error; err != nil {
+		return err
+	}
+	var consumedAuths []models.GTTSubscriptionAuth
+	if err := tx.Where("app_id = ? AND user_id = ? AND delivery_key <> ''", appID, fromUserID).
+		Find(&consumedAuths).Error; err != nil {
+		return err
+	}
+	for _, a := range consumedAuths {
+		var dupCount int64
+		if err := tx.Model(&models.GTTSubscriptionAuth{}).
+			Where("app_id = ? AND user_id = ? AND template_id = ? AND delivery_key = ?", appID, toUserID, a.TemplateID, a.DeliveryKey).
+			Count(&dupCount).Error; err != nil {
+			return err
+		}
+		if dupCount > 0 {
+			if err := tx.Delete(&a).Error; err != nil {
+				return err
+			}
+			continue
+		}
+		if err := tx.Model(&a).Update("user_id", toUserID).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // GetUpstreamUserSummary 返回指定用户在当前租户下的非敏感上游 VIP 摘要，供信封 viewer 使用。
 func GetUpstreamUserSummary(appID string, userID int64) *UpstreamUserSummary {
 	if db.DB == nil || strings.TrimSpace(appID) == "" || userID <= 0 {
@@ -434,10 +923,14 @@ func GetUpstreamUserSummary(appID string, userID int64) *UpstreamUserSummary {
 		return nil
 	}
 	link, err := ResolveOrClaimUpstreamUserLink(appID, "gtt_analytics", user.ID, user.WechatOpenID)
+	hasLocal, localVIP, localVIPExp, localAccess := loadLocalEntitlementSummary(appID, user.ID)
 	if err != nil || link == nil {
 		return &UpstreamUserSummary{
 			UpstreamLinked: false,
 			PhoneBound:     strings.TrimSpace(user.PhoneNumber) != "",
+			IsVIP:          localVIP,
+			VIPExpireAt:    localVIPExp,
+			AccessNames:    localAccess,
 		}
 	}
 	activeVIP := link.IsVIP
@@ -452,12 +945,20 @@ func GetUpstreamUserSummary(appID string, userID int64) *UpstreamUserSummary {
 		AccessNames []string `json:"access_names"`
 	}
 	_ = json.Unmarshal([]byte(link.AccessSummary), &accessObj)
+	accessNames := accessObj.AccessNames
+	if hasLocal {
+		activeVIP = localVIP
+		if localVIPExp != "" {
+			expireStr = localVIPExp
+		}
+		accessNames = localAccess
+	}
 	return &UpstreamUserSummary{
 		UpstreamLinked: true,
 		PhoneBound:     strings.TrimSpace(link.PhoneNumber) != "" || strings.TrimSpace(user.PhoneNumber) != "",
 		IsVIP:          activeVIP,
 		VIPExpireAt:    expireStr,
-		AccessNames:    accessObj.AccessNames,
+		AccessNames:    accessNames,
 	}
 }
 

@@ -37,3 +37,19 @@ func TestActionRouteKeepsTenantMiddleware(t *testing.T) {
 	}
 	t.Fatal("未找到 POST /api/v1/action/execute 路由")
 }
+
+// TestDataDownloadPublicShareRouteWhitelist 验证 P1-2：公开分享报告下载白名单不被强制登录中间件拦截，私人路径保持受保护。
+func TestDataDownloadPublicShareRouteWhitelist(t *testing.T) {
+	if !isPublicShareDownloadPath("gtt_analytics", "/mini_analysis/song_trace_report/download") {
+		t.Fatal("公开分享歌曲溯源下载应允许免登录")
+	}
+	if !isPublicShareDownloadPath("gtt_analytics", "/mini_analysis/playlist_export/download") {
+		t.Fatal("公开分享歌单导出下载应允许免登录")
+	}
+	if isPublicShareDownloadPath("gtt_analytics", "/mini_analysis/u/song_trace_report/download") {
+		t.Fatal("登录态 /u/ 下载路由严禁放行免登录")
+	}
+	if isPublicShareDownloadPath("other_upstream", "/mini_analysis/playlist_export/download") {
+		t.Fatal("非 gtt_analytics 上游严禁命中公开分享免登录白名单")
+	}
+}

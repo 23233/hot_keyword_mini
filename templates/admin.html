@@ -716,6 +716,7 @@
     </div>
 
     <div class="topbar-right">
+      <a class="btn" href="/admin/gtt" style="text-decoration:none;display:inline-flex;align-items:center;">歌推推运营台</a>
       <button class="btn" id="btnValidate">协议校验</button>
       <button class="btn" id="btnSaveDraft">保存草稿</button>
       <button class="btn btn-primary" id="btnPublish">发布上线</button>
@@ -924,7 +925,6 @@
 
       // ======================== 全局状态 ========================
       const state = {
-        token: localStorage.getItem('sdui_admin_token') || '',
         user: null,
         apps: [],
         currentAppId: '',
@@ -961,9 +961,6 @@
       // ======================== API 请求封装 ========================
       async function apiFetch(path, options = {}) {
         const headers = Object.assign({ 'Content-Type': 'application/json' }, options.headers || {});
-        if (state.token) {
-          headers['Authorization'] = 'Bearer ' + state.token;
-        }
         const resp = await fetch(path, {
           method: options.method || 'GET',
           headers,
@@ -973,7 +970,7 @@
         let data = {};
         try { data = await resp.json(); } catch (_) {}
         if (resp.status === 401 || data.code === 401) {
-          openModal('loginModal');
+          window.location.reload();
           throw new Error(data.msg || '请先登录管理员账户');
         }
         if (!resp.ok || (typeof data.code === 'number' && data.code !== 0)) {
@@ -2081,7 +2078,7 @@
           document.getElementById('btnAuthUser').textContent = (state.user.username || 'admin') + ' · 退出';
           await loadApps();
         } catch (_) {
-          openModal('loginModal');
+          window.location.reload();
         }
       }
 
@@ -2148,26 +2145,19 @@
         const password = document.getElementById('loginPassword').value;
         if (!username || !password) return showToast('请输入账号和密码', 'err');
         try {
-          const res = await apiFetch('/api/v1/admin/auth/login', { method: 'POST', body: { username, password } });
-          if (res.data && res.data.token) {
-            state.token = res.data.token;
-            localStorage.setItem('sdui_admin_token', state.token);
-          }
+          await apiFetch('/api/v1/admin/auth/login', { method: 'POST', body: { username, password } });
           closeModal('loginModal');
           showToast('登录成功', 'ok');
-          await checkAuthAndBoot();
+          window.location.reload();
         } catch (err) { showToast(err.message, 'err'); }
       });
 
       document.getElementById('btnAuthUser').addEventListener('click', async () => {
-        if (!state.user) { openModal('loginModal'); return; }
+        if (!state.user) { window.location.reload(); return; }
         if (!window.confirm('确认退出当前管理员账号？')) return;
         try { await apiFetch('/api/v1/admin/auth/logout', { method: 'POST' }); } catch (_) {}
-        state.token = '';
         state.user = null;
-        localStorage.removeItem('sdui_admin_token');
-        document.getElementById('btnAuthUser').textContent = '登录';
-        openModal('loginModal');
+        window.location.reload();
       });
 
       document.querySelectorAll('#inspectorTabs .tab-btn').forEach(btn => {

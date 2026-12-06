@@ -326,7 +326,7 @@ func (m *MCPService) GetToolDefinitions() []MCPToolDefinition {
 		},
 		{
 			Name:        "sdui.admin.execute",
-			Description: "内部高权限管理操作：配置小程序、能力、WebView、商品、会员、栏目、文章、评论、短剧和运营记录；管理员账号与 MCP Token 永不开放",
+			Description: "全租户高权限业务管理操作：覆盖所有小程序的配置、能力、WebView、主题、上游、歌推推运营（用户检索/画像、VIP、5大权限点、配额账本、订阅、歌手盾托管、定制榜、客服/推广/工单、数据引擎运维）、商品、会员、栏目、文章、评论和短剧；管理员账号与 MCP Token 管理永不开放",
 			InputSchema: map[string]interface{}{"type": "object", "required": []string{"app_id", "operation", "confirmed"}, "properties": map[string]interface{}{"app_id": map[string]interface{}{"type": "string"}, "operation": map[string]interface{}{"type": "string", "enum": AdminMCPOperations}, "payload": map[string]interface{}{"type": "object"}, "confirmed": map[string]interface{}{"type": "boolean", "description": "写操作必须为 true；只读操作可为 false"}}},
 		},
 		{
@@ -2254,25 +2254,46 @@ func sortedMapKeys(values map[string]bool) []string {
 	return keys
 }
 
-// sanitizeMCPArgs 对记录日志的 MCP 参数进行安全脱敏，防止凭据或大规模载荷泄漏
+// sanitizeMCPArgs 对记录日志的 MCP 参数进行安全脱敏，防止凭据（含 Cookie / Authorization / Secret / Token）或大规模载荷泄漏。
 func sanitizeMCPArgs(args map[string]interface{}) map[string]interface{} {
 	if args == nil {
 		return map[string]interface{}{}
 	}
-	sanitized := make(map[string]interface{})
+	sanitized := make(map[string]interface{}, len(args))
 	for k, v := range args {
 		lowerK := strings.ToLower(k)
-		if strings.Contains(lowerK, "secret") || strings.Contains(lowerK, "password") || strings.Contains(lowerK, "token") || strings.Contains(lowerK, "key") {
+		if strings.Contains(lowerK, "secret") ||
+			strings.Contains(lowerK, "password") ||
+			strings.Contains(lowerK, "token") ||
+			strings.Contains(lowerK, "key") ||
+			strings.Contains(lowerK, "cookie") ||
+			strings.Contains(lowerK, "authorization") {
 			sanitized[k] = "******"
-		} else if nested, ok := v.(map[string]interface{}); ok {
-			sanitized[k] = sanitizeMCPArgs(nested)
-		} else if str, ok := v.(string); ok && len(str) > 120 {
-			sanitized[k] = str[:120] + "...(截断)"
 		} else {
-			sanitized[k] = v
+			sanitized[k] = sanitizeMCPValue(v)
 		}
 	}
 	return sanitized
+}
+
+func sanitizeMCPValue(v interface{}) interface{} {
+	switch val := v.(type) {
+	case map[string]interface{}:
+		return sanitizeMCPArgs(val)
+	case []interface{}:
+		out := make([]interface{}, len(val))
+		for i, item := range val {
+			out[i] = sanitizeMCPValue(item)
+		}
+		return out
+	case string:
+		if len(val) > 120 {
+			return val[:120] + "...(截断)"
+		}
+		return val
+	default:
+		return v
+	}
 }
 
 // draftToDynamicPage 将页面草稿完整转换为动态页面实体，确保 DataSources 等字段在全链路不丢失。

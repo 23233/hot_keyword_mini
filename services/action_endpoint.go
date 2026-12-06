@@ -10,6 +10,7 @@ import (
 	"hot_keyword/db"
 	"hot_keyword/models"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"strings"
@@ -780,7 +781,7 @@ func (s *ActionEndpointService) handleUserBindPhoneWithContext(ctx context.Conte
 	var boundPhone string
 	targetUpstream := "gtt_analytics"
 
-	// 1. 优先使用当前租户 AppID/AppSecret 调用微信官方 getuserphonenumber 解密真实手机号
+	// 1. 使用当前租户 AppID/AppSecret 调用微信官方 getuserphonenumber 解密真实手机号
 	if db.DB != nil {
 		var app models.MiniApp
 		if err := db.DB.Where("app_id = ?", appID).First(&app).Error; err == nil {
@@ -794,39 +795,11 @@ func (s *ActionEndpointService) handleUserBindPhoneWithContext(ctx context.Conte
 		}
 	}
 
-	// 2. 若租户未配置真实 AppSecret，仅当租户配置了受信任绑定上游且上游返回 status_code==200 && code==0 时才采信
-	if boundPhone == "" && db.DB != nil {
-		configs, err := loadTenantUpstreams(appID)
-		if err == nil {
-			if cfg, ok := configs[targetUpstream]; ok && cfg.Enabled {
-				forwardPayload := map[string]interface{}{
-					"upstream": targetUpstream,
-					"path":     "/mini/u/bind_phone",
-					"method":   "POST",
-					"body": map[string]interface{}{
-						"code":            code,
-						"open_id":         openID,
-						"idempotency_key": idempotencyKey,
-					},
-				}
-				result, callErr := s.handleUpstreamCallWithContext(ctx, appID, openID, authHeader, forwardPayload, idempotencyKey)
-				if callErr != nil {
-					return nil, callErr
-				}
-				resMap, _ := result.(map[string]interface{})
-				if !isUpstreamBindResponseOK(resMap) {
-					return nil, domainError("UPSTREAM_ERROR", "受信任上游手机号绑定校验未通过")
-				}
-				boundPhone = extractBoundPhoneFromUpstreamData(resMap["data"])
-			}
-		}
-	}
-
 	if boundPhone == "" {
 		return nil, domainError("UNAVAILABLE", "当前租户未配置有效的微信手机号解密能力")
 	}
 
-	// 3. 落库 users.phone_number 并触发 ResolveOrClaimUpstreamUserLink 认领老 VIP 映射
+	// 2. 落库 users.phone_number 并触发 ResolveOrClaimUpstreamUserLink 认领老 VIP 映射
 	var claimedUpstreamUID string
 	if db.DB != nil {
 		var user models.User
@@ -839,8 +812,18 @@ func (s *ActionEndpointService) handleUserBindPhoneWithContext(ctx context.Conte
 		}).Error; err != nil {
 			return nil, domainError("INTERNAL_ERROR", "保存绑定手机号失败")
 		}
-		if link, err := ResolveOrClaimUpstreamUserLink(appID, targetUpstream, user.ID, openID); err == nil && link != nil {
+		if link, claimErr := ResolveOrClaimUpstreamUserLink(appID, targetUpstream, user.ID, openID); claimErr == nil && link != nil {
 			claimedUpstreamUID = link.UpstreamUID
+		} else if claimErr != nil {
+			log.Printf("[ActionEndpoint] 绑定手机号后触发上游老账号认领合并失败（将在后续请求自动补偿重试）: app=%s uid=%d err=%v", appID, user.ID, claimErr)
+		}
+		// 异步同步已绑定手机号至 gtt_bk 音乐用户表，保持听歌用户档案一致
+		if !IsGTTCutoverForceOff() {
+			go func(aID, up string, uid int64, oid, unid, phone string) {
+				bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_, _ = EnsureGTTMusicUserLink(bgCtx, aID, up, uid, oid, unid, phone)
+			}(appID, targetUpstream, user.ID, openID, user.WechatUnionID, boundPhone)
 		}
 	}
 

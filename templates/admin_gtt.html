@@ -1,0 +1,1800 @@
+<!-- templates/admin_gtt.html -->
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="robots" content="noindex, nofollow" />
+  <title>歌推推运营管理台</title>
+  <style>
+    :root {
+      --bg: #f5f5f7;
+      --surface: #ffffff;
+      --surface-subtle: #fbfbfd;
+      --border: rgba(0, 0, 0, 0.08);
+      --border-strong: rgba(0, 0, 0, 0.14);
+      --text: #1d1d1f;
+      --text-secondary: #6e6e73;
+      --text-tertiary: #86868b;
+      --accent: #0071e3;
+      --accent-hover: #0077ed;
+      --accent-soft: rgba(0, 113, 227, 0.1);
+      --green: #248a3d;
+      --green-bg: rgba(52, 199, 89, 0.14);
+      --orange: #b25000;
+      --orange-bg: rgba(255, 159, 10, 0.16);
+      --red: #d70015;
+      --red-bg: rgba(255, 59, 48, 0.12);
+      --radius-lg: 18px;
+      --radius-md: 12px;
+      --radius-sm: 8px;
+      --shadow-card: 0 2px 12px rgba(0, 0, 0, 0.04);
+      --shadow-pop: 0 18px 46px rgba(0, 0, 0, 0.14);
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      min-height: 100%;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "PingFang SC", "Helvetica Neue", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      font-size: 14px;
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* 顶部毛玻璃导航栏 */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      height: 58px;
+      padding: 0 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      background: rgba(255, 255, 255, 0.82);
+      backdrop-filter: saturate(180%) blur(20px);
+      -webkit-backdrop-filter: saturate(180%) blur(20px);
+      border-bottom: 1px solid var(--border);
+    }
+    .topbar-left, .topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 16px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+    }
+    .brand-dot {
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      background: linear-gradient(135deg, #0071e3, #5856d6);
+      color: #fff;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 13px;
+      font-weight: 700;
+    }
+    .select-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 10px;
+      background: rgba(0, 0, 0, 0.04);
+      border: 1px solid var(--border);
+    }
+    .select-pill label {
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+    .select-pill select {
+      border: none;
+      background: transparent;
+      color: var(--text);
+      font-size: 13px;
+      font-weight: 500;
+      outline: none;
+      cursor: pointer;
+    }
+
+    /* 苹果分段控件导航 */
+    .shell {
+      max-width: 1320px;
+      margin: 0 auto;
+      padding: 20px 24px 64px;
+    }
+    .seg-nav {
+      display: inline-flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      padding: 4px;
+      border-radius: 14px;
+      background: rgba(0, 0, 0, 0.055);
+      margin-bottom: 20px;
+    }
+    .seg-btn {
+      border: none;
+      background: transparent;
+      color: var(--text-secondary);
+      padding: 8px 16px;
+      border-radius: 10px;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .seg-btn:hover { color: var(--text); }
+    .seg-btn.active {
+      background: var(--surface);
+      color: var(--text);
+      font-weight: 600;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+    }
+
+    /* 通用卡片与排版 */
+    .section { display: none; }
+    .section.active { display: block; }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      box-shadow: var(--shadow-card);
+      padding: 20px 22px;
+      margin-bottom: 18px;
+    }
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    .card-title {
+      font-size: 16px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+    .card-sub {
+      font-size: 12px;
+      color: var(--text-secondary);
+      margin-top: 2px;
+    }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 18px;
+    }
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+    }
+    .grid-4 {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+    }
+    @media (max-width: 980px) {
+      .grid-2, .grid-3, .grid-4 { grid-template-columns: 1fr; }
+    }
+
+    /* 按钮、输入与徽章 */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      height: 34px;
+      padding: 0 14px;
+      border-radius: 10px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--text);
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      text-decoration: none;
+      transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+      white-space: nowrap;
+    }
+    .btn:hover { background: #f2f2f7; }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn-sm { height: 28px; padding: 0 10px; font-size: 12px; border-radius: 8px; }
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+    .btn-primary:hover { background: var(--accent-hover); }
+    .btn-danger {
+      background: var(--red-bg);
+      border-color: rgba(255, 59, 48, 0.25);
+      color: var(--red);
+    }
+    .btn-danger:hover { background: rgba(255, 59, 48, 0.2); }
+
+    .input, .select, .textarea {
+      width: 100%;
+      padding: 8px 12px;
+      border-radius: 10px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface-subtle);
+      color: var(--text);
+      font-size: 13px;
+      outline: none;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
+    }
+    .input, .select { height: 36px; }
+    .textarea { min-height: 92px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; resize: vertical; }
+    .input:focus, .select:focus, .textarea:focus {
+      background: #ffffff;
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px var(--accent-soft);
+    }
+    .field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
+    .field label { font-size: 12px; font-weight: 500; color: var(--text-secondary); }
+    .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .badge-green { background: var(--green-bg); color: var(--green); }
+    .badge-orange { background: var(--orange-bg); color: var(--orange); }
+    .badge-red { background: var(--red-bg); color: var(--red); }
+    .badge-gray { background: rgba(0, 0, 0, 0.06); color: var(--text-secondary); }
+    .badge-blue { background: var(--accent-soft); color: var(--accent); }
+
+    /* KPI 指标块 */
+    .kpi-box {
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 14px 16px;
+    }
+    .kpi-label { font-size: 12px; color: var(--text-secondary); }
+    .kpi-value { font-size: 22px; font-weight: 700; letter-spacing: -0.02em; margin-top: 4px; }
+    .kpi-sub { font-size: 12px; color: var(--text-tertiary); margin-top: 3px; }
+
+    /* 表格 */
+    .table-wrap { overflow-x: auto; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+    th, td {
+      text-align: left;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: middle;
+    }
+    th {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      background: var(--surface-subtle);
+      white-space: nowrap;
+    }
+    tr:hover td { background: rgba(0, 113, 227, 0.025); }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+    .muted { color: var(--text-secondary); font-size: 12px; }
+
+    /* 搜索栏 */
+    .search-bar {
+      display: flex;
+      gap: 10px;
+      align-items: center;
+    }
+    .search-bar .input {
+      height: 42px;
+      font-size: 14px;
+      padding: 0 14px;
+    }
+    .search-bar .btn { height: 42px; padding: 0 20px; }
+
+    .user-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 12px;
+      border-radius: 12px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-size: 13px;
+      font-weight: 600;
+    }
+
+    /* 结果预格式化区 */
+    .code-box {
+      background: #1d1d1f;
+      color: #f5f5f7;
+      border-radius: 12px;
+      padding: 14px 16px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      max-height: 360px;
+      overflow: auto;
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+
+    /* Toast */
+    .toast {
+      position: fixed;
+      top: 72px;
+      right: 24px;
+      z-index: 100;
+      min-width: 240px;
+      max-width: 420px;
+      padding: 12px 16px;
+      border-radius: 14px;
+      background: rgba(29, 29, 31, 0.92);
+      color: #ffffff;
+      font-size: 13px;
+      box-shadow: var(--shadow-pop);
+      opacity: 0;
+      transform: translateY(-8px);
+      pointer-events: none;
+      transition: opacity 0.2s ease, transform 0.2s ease;
+    }
+    .toast.show { opacity: 1; transform: translateY(0); }
+    .toast.err { background: rgba(215, 0, 21, 0.94); }
+    .toast.ok { background: rgba(36, 138, 61, 0.94); }
+
+    .empty-state {
+      text-align: center;
+      padding: 36px 20px;
+      color: var(--text-secondary);
+      font-size: 13px;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand">
+        <span class="brand-dot">G</span>
+        <span>歌推推运营管理台</span>
+      </div>
+      <div class="select-pill">
+        <label for="appSelect">租户</label>
+        <select id="appSelect"></select>
+      </div>
+    </div>
+    <div class="topbar-right">
+      <a class="btn" href="/admin">SDUI 页面编辑器</a>
+      <button class="btn" id="btnLogout">退出</button>
+    </div>
+  </header>
+
+  <main class="shell">
+    <nav class="seg-nav" id="mainTabs" role="tablist">
+      <button class="seg-btn active" data-tab="users">用户权益与配额</button>
+      <button class="seg-btn" data-tab="shield">歌手盾托管</button>
+      <button class="seg-btn" data-tab="custom_ranks">定制歌单榜</button>
+      <button class="seg-btn" data-tab="ops_config">客服 / 推广 / 工单</button>
+      <button class="seg-btn" data-tab="engine_ops">数据引擎运维</button>
+      <button class="seg-btn" data-tab="mcp_tokens">MCP 令牌管理</button>
+    </nav>
+
+    <!-- Tab 1: 用户权益与配额（1:1 承接老 vip_admin / access_admin） -->
+    <section class="section active" id="sec-users">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <div class="card-title">按手机号 / UserID / OpenID 检索用户</div>
+            <div class="card-sub">输入手机号、用户 ID、OpenID、昵称或历史 UID 一键查全量权益、配额、订阅、收藏与歌手盾</div>
+          </div>
+          <div id="activeUserChip"></div>
+        </div>
+        <div class="search-bar">
+          <input class="input" id="userSearchInput" placeholder="输入手机号（如 13800138000）、UserID、OpenID 或留空查看最新用户" />
+          <button class="btn btn-primary" id="btnSearchUsers">搜索用户</button>
+        </div>
+        <div class="table-wrap" style="margin-top:14px;" id="userSearchResults"></div>
+      </div>
+
+      <div id="userProfilePanel" style="display:none;">
+        <!-- 基础信息与核心指标 -->
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <div class="card-title" id="pfTitle">用户画像</div>
+              <div class="card-sub mono" id="pfSub"></div>
+            </div>
+            <button class="btn btn-sm" id="btnRefreshProfile">刷新画像</button>
+          </div>
+          <div class="grid-4" id="pfKpis"></div>
+        </div>
+
+        <div class="grid-2">
+          <!-- VIP 管理 -->
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <div class="card-title">VIP 会员管理</div>
+                <div class="card-sub" id="vipCurrentInfo">未开通</div>
+              </div>
+              <span class="badge badge-gray" id="vipBadge">非 VIP</span>
+            </div>
+            <div class="row" style="margin-bottom:14px;">
+              <button class="btn btn-primary btn-sm" data-vip-extend="30">+30 天</button>
+              <button class="btn btn-primary btn-sm" data-vip-extend="90">+90 天</button>
+              <button class="btn btn-primary btn-sm" data-vip-extend="365">+365 天</button>
+              <input class="input" id="vipCustomDays" type="number" min="1" placeholder="自定义天数" style="width:110px;height:28px;" />
+              <button class="btn btn-sm" id="btnVipExtendCustom">顺延天数</button>
+              <button class="btn btn-danger btn-sm" id="btnVipRevoke">取消 VIP</button>
+            </div>
+            <div class="grid-2" style="gap:10px;">
+              <div class="field">
+                <label>指定开始时间（可选，CST）</label>
+                <input class="input" id="vipStartInput" placeholder="YYYY-MM-DD HH:mm:ss" />
+              </div>
+              <div class="field">
+                <label>指定到期时间（CST）</label>
+                <input class="input" id="vipExpireInput" placeholder="YYYY-MM-DD 23:59:59" />
+              </div>
+            </div>
+            <div class="row">
+              <input class="input" id="vipRemarkInput" placeholder="操作备注（可选）" style="flex:1;" />
+              <button class="btn btn-primary" id="btnVipSaveExact">按指定时间保存 VIP</button>
+            </div>
+          </div>
+
+          <!-- 单次付费配额发放 -->
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <div class="card-title">单次付费配额账本</div>
+                <div class="card-sub">支持单曲溯源（song_trace_report）与歌单导出（playlist_export）幂等发放</div>
+              </div>
+              <button class="btn btn-sm" id="btnLoadUserLedgers">刷新流水</button>
+            </div>
+            <div class="grid-2" style="gap:10px;margin-bottom:12px;" id="quotaSummaryBoxes"></div>
+            <div class="grid-3" style="gap:10px;">
+              <div class="field">
+                <label>能力类型</label>
+                <select class="select" id="quotaAbilitySelect">
+                  <option value="song_trace_report">单曲溯源 (song_trace_report)</option>
+                  <option value="playlist_export">歌单导出 (playlist_export)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>增加次数</label>
+                <input class="input" id="quotaDeltaInput" type="number" min="1" value="1" />
+              </div>
+              <div class="field">
+                <label>发放备注</label>
+                <input class="input" id="quotaRemarkInput" placeholder="例如：线下转账充值" />
+              </div>
+            </div>
+            <div class="row">
+              <button class="btn btn-primary" id="btnGrantQuota">确认发放配额</button>
+            </div>
+            <div class="table-wrap" style="margin-top:12px;max-height:180px;overflow:auto;" id="userQuotaLedgers"></div>
+          </div>
+        </div>
+
+        <!-- 5 大功能权限点 -->
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <div class="card-title">5 大功能权限点管理</div>
+              <div class="card-sub">快捷顺延从现有未过期时间起算；修改「歌手盾」权限会自动同步下游监控目标</div>
+            </div>
+          </div>
+          <div class="table-wrap" id="accessTableWrap"></div>
+        </div>
+
+        <!-- 订阅消息与收藏排查 -->
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <div class="card-title">微信订阅消息与剩余授权池</div>
+                <div class="card-sub" id="subAuthSummary"></div>
+              </div>
+            </div>
+            <div class="table-wrap" id="subConfigTableWrap"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <div class="card-title">用户收藏明细</div>
+                <div class="card-sub" id="favStatsSummary"></div>
+              </div>
+            </div>
+            <div class="table-wrap" style="max-height:300px;overflow:auto;" id="favTableWrap"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 2: 歌手盾目标与 Cookie 托管 -->
+    <section class="section" id="sec-shield">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <div class="card-title">新增 / 更新歌手盾监控目标</div>
+              <div class="card-sub">Cookie 经 AES-256-GCM 加密落库并自动全量同步至 gtt_bk 数据引擎</div>
+            </div>
+          </div>
+          <div class="grid-2" style="gap:10px;">
+            <div class="field">
+              <label>用户 ID (user_id)</label>
+              <input class="input" id="shUserId" type="number" placeholder="可在 Tab1 搜索自动带入" />
+            </div>
+            <div class="field">
+              <label>网易云歌手 ID (artist_id)</label>
+              <input class="input" id="shArtistId" placeholder="例如 123456" />
+            </div>
+            <div class="field">
+              <label>歌手名称</label>
+              <input class="input" id="shArtistName" placeholder="歌手展示名" />
+            </div>
+            <div class="field">
+              <label>监控状态</label>
+              <select class="select" id="shEnabled">
+                <option value="true">启用监控</option>
+                <option value="false">停用监控</option>
+              </select>
+            </div>
+          </div>
+          <div class="field">
+            <label>网易云音乐人后台 Cookie（更新已有目标留空则保留原密文）</label>
+            <textarea class="textarea" id="shCookie" placeholder="粘贴完整 Cookie 字符串"></textarea>
+          </div>
+          <div class="row">
+            <button class="btn btn-primary" id="btnSaveShieldTarget">保存并同步至数据引擎</button>
+            <button class="btn" id="btnSyncUserShield">强制重同步该用户全部目标</button>
+            <button class="btn" id="btnQueryShieldSummary">查看该用户实时汇总报告</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <div class="card-title">歌手盾实时小时报告排查</div>
+              <div class="card-sub">直查 gtt_bk /internal/v1/artist-shield/reports/summary</div>
+            </div>
+            <div class="row">
+              <input class="input" id="shWindowTime" placeholder="窗口如 16:00（留空当前）" style="width:170px;height:30px;" />
+            </div>
+          </div>
+          <div class="code-box" id="shieldSummaryOutput">选择用户后点击「查看该用户实时汇总报告」...</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <div class="card-title">已托管歌手盾目标列表</div>
+            <div class="card-sub">Cookie 密文绝不下发至前端，仅展示健康状态与最近失效告警</div>
+          </div>
+          <div class="row">
+            <input class="input" id="shFilterUserId" type="number" placeholder="按 user_id 筛选（留空全部）" style="width:200px;height:32px;" />
+            <button class="btn btn-sm" id="btnLoadShieldTargets">刷新列表</button>
+          </div>
+        </div>
+        <div class="table-wrap" id="shieldTargetsWrap"></div>
+      </div>
+    </section>
+
+    <!-- Tab 3: 定制歌单榜 -->
+    <section class="section" id="sec-custom_ranks">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <div class="card-title">新建 / 编辑定制歌单排行榜</div>
+            <div class="card-sub">保存启用后自动异步预热 Redis 缓存；条件 JSON 与 gtt_bk CustomPlaylistRankCondition 保持一致</div>
+          </div>
+          <button class="btn btn-primary" id="btnWarmAllCustomRanks">全量预热定制榜缓存</button>
+        </div>
+        <div class="grid-3" style="gap:10px;">
+          <div class="field">
+            <label>RankID（新建留空自动生成）</label>
+            <input class="input" id="crRankId" placeholder="留空自动生成" />
+          </div>
+          <div class="field">
+            <label>归属用户 ID (user_id)</label>
+            <input class="input" id="crUserId" type="number" placeholder="必填" />
+          </div>
+          <div class="field">
+            <label>榜单名称</label>
+            <input class="input" id="crName" placeholder="例如：高增流行歌单 Top50" />
+          </div>
+          <div class="field">
+            <label>开始时间（可选，CST）</label>
+            <input class="input" id="crStartTime" placeholder="YYYY-MM-DD HH:mm:ss" />
+          </div>
+          <div class="field">
+            <label>到期时间（CST）</label>
+            <input class="input" id="crExpireTime" placeholder="YYYY-MM-DD 23:59:59" />
+          </div>
+          <div class="field">
+            <label>排序权重 / 状态</label>
+            <div class="row">
+              <input class="input" id="crSortWeight" type="number" value="0" style="width:86px;" />
+              <label style="display:inline-flex;align-items:center;gap:4px;"><input type="checkbox" id="crEnabled" checked /> 启用</label>
+              <label style="display:inline-flex;align-items:center;gap:4px;"><input type="checkbox" id="crAllowSwitch" /> 允许切日</label>
+            </div>
+          </div>
+        </div>
+        <div class="grid-2" style="gap:10px;">
+          <div class="field">
+            <label>榜单描述</label>
+            <input class="input" id="crDesc" placeholder="面向用户展示的说明" />
+          </div>
+          <div class="field">
+            <label>内部备注</label>
+            <input class="input" id="crRemark" placeholder="运营备注" />
+          </div>
+        </div>
+        <div class="field">
+          <label>筛选与排序条件 JSON（condition）</label>
+          <textarea class="textarea" id="crCondition">{
+  "sort_by": "play_count_increment",
+  "sort_order": "desc",
+  "max_limit": 50
+}</textarea>
+        </div>
+        <div class="row">
+          <button class="btn btn-primary" id="btnSaveCustomRank">保存定制榜</button>
+          <button class="btn" id="btnResetCustomRankForm">清空表单</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <div class="card-title">租户定制歌单榜列表</div>
+          </div>
+          <button class="btn btn-sm" id="btnLoadCustomRanks">刷新列表</button>
+        </div>
+        <div class="table-wrap" id="customRanksWrap"></div>
+      </div>
+    </section>
+
+    <!-- Tab 4: 客服 / 推广 / 工单 -->
+    <section class="section" id="sec-ops_config">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <div class="card-title">客服与榜单更新时间配置</div>
+              <div class="card-sub">对应小程序 /mini/kf_info</div>
+            </div>
+            <button class="btn btn-sm" id="btnLoadKF">重新加载</button>
+          </div>
+          <div class="field">
+            <label>客服微信号 (wx)</label>
+            <input class="input" id="kfWx" placeholder="微信号" />
+          </div>
+          <div class="field">
+            <label>客服二维码图片 URL 或 Base64 (img)</label>
+            <textarea class="textarea" id="kfImg" style="min-height:68px;" placeholder="https://... 或 base64"></textarea>
+          </div>
+          <div class="grid-2" style="gap:10px;">
+            <div class="field">
+              <label>榜单更新时间文案</label>
+              <input class="input" id="kfRankText" placeholder="每日10点更新" />
+            </div>
+            <div class="field">
+              <label>榜单更新小时 (0-23)</label>
+              <input class="input" id="kfRankHour" type="number" min="0" max="23" value="10" />
+            </div>
+          </div>
+          <button class="btn btn-primary" id="btnSaveKF">保存客服配置</button>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <div class="card-title">推广页面 Tab 配置</div>
+              <div class="card-sub">对应小程序 /mini/promotion/config</div>
+            </div>
+            <button class="btn btn-sm" id="btnLoadPromotions">刷新配置</button>
+          </div>
+          <div class="grid-2" style="gap:10px;">
+            <div class="field">
+              <label>配置名 (config_name)</label>
+              <input class="input" id="promoName" value="default" />
+            </div>
+            <div class="field">
+              <label>开关</label>
+              <div class="row" style="height:36px;">
+                <label style="display:inline-flex;align-items:center;gap:4px;"><input type="checkbox" id="promoDefault" checked /> 设为默认</label>
+                <label style="display:inline-flex;align-items:center;gap:4px;"><input type="checkbox" id="promoActive" checked /> 启用</label>
+              </div>
+            </div>
+          </div>
+          <div class="field">
+            <label>描述</label>
+            <input class="input" id="promoDesc" placeholder="配置说明" />
+          </div>
+          <div class="field">
+            <label>Tabs JSON 数组</label>
+            <textarea class="textarea" id="promoTabs">[]</textarea>
+          </div>
+          <button class="btn btn-primary" id="btnSavePromotion">保存推广配置</button>
+          <div class="table-wrap" style="margin-top:14px;" id="promoListWrap"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <div class="card-title">歌单联系工单队列</div>
+            <div class="card-sub">处理小程序用户提交的歌单合作/联系申请</div>
+          </div>
+          <div class="row">
+            <select class="select" id="ticketStatusFilter" style="width:140px;height:32px;">
+              <option value="">全部状态</option>
+              <option value="pending">待处理 (pending)</option>
+              <option value="contacted">已联系 (contacted)</option>
+              <option value="closed">已关闭 (closed)</option>
+            </select>
+            <button class="btn btn-sm" id="btnLoadTickets">刷新工单</button>
+          </div>
+        </div>
+        <div class="table-wrap" id="ticketsWrap"></div>
+      </div>
+    </section>
+
+    <!-- Tab 5: 数据引擎运维 -->
+    <section class="section" id="sec-engine_ops">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <div class="card-title">一键快捷运维指令</div>
+              <div class="card-sub">经签名 S2S 通道安全调用 gtt_bk /internal/v1/ops/*</div>
+            </div>
+          </div>
+          <div class="row" style="margin-bottom:16px;">
+            <button class="btn btn-primary" data-ops="artist_shield_run_once">手动执行一次歌手盾采集</button>
+            <button class="btn btn-primary" data-ops="playlist_snapshot_backfill">触发歌单快照补跑</button>
+            <button class="btn" data-ops="ranks_sync">手动触发排行榜入库</button>
+            <button class="btn" data-ops="ranks_cache_clear">清除排行榜 Redis 缓存</button>
+          </div>
+
+          <div class="grid-2" style="gap:10px;border-top:1px solid var(--border);padding-top:14px;">
+            <div>
+              <div class="field">
+                <label>重建歌单增量：开始日期</label>
+                <input class="input" id="opsStartDate" placeholder="YYYY-MM-DD（留空默认昨日）" />
+              </div>
+              <div class="field">
+                <label>结束日期</label>
+                <input class="input" id="opsEndDate" placeholder="YYYY-MM-DD（可选）" />
+              </div>
+              <button class="btn" id="btnRebuildIncr">重建指定范围歌单增量</button>
+            </div>
+            <div>
+              <div class="field">
+                <label>核验近 N 天歌单增量完整性 (1-30)</label>
+                <input class="input" id="opsVerifyDays" type="number" min="1" max="30" value="7" />
+              </div>
+              <button class="btn" id="btnVerifyIncr">执行完整性核验</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <div class="card-title">运维执行输出</div>
+              <div class="card-sub">实时回显下游引擎返回结果</div>
+            </div>
+          </div>
+          <div class="code-box" id="opsOutput">等待执行运维指令...</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 6: MCP 令牌管理（仅人工浏览器登录可见，MCP 通道永久禁止访问） -->
+    <section class="section" id="sec-mcp_tokens">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <div class="card-title">签发全租户运营 MCP 令牌</div>
+              <div class="card-sub">可跨所有小程序执行全部业务操作；管理员账号与 MCP 令牌本身在服务端永久隔离禁止通过 MCP 访问</div>
+            </div>
+          </div>
+          <div class="field">
+            <label>令牌名称（便于审计识别，例如：claude-ops-agent）</label>
+            <input class="input" id="mcpTokenName" placeholder="例如：ops-agent-prod" />
+          </div>
+          <div class="field">
+            <label>授权作用域（全业务操作建议全选）</label>
+            <div class="row" style="padding:6px 0;">
+              <label style="display:inline-flex;align-items:center;gap:5px;"><input type="checkbox" id="mcpScopeRead" checked /> read（全部只读）</label>
+              <label style="display:inline-flex;align-items:center;gap:5px;"><input type="checkbox" id="mcpScopeDraft" checked /> write:draft（草稿/配置）</label>
+              <label style="display:inline-flex;align-items:center;gap:5px;"><input type="checkbox" id="mcpScopeRelease" checked /> release（发布与全业务写入）</label>
+            </div>
+          </div>
+          <div class="row">
+            <button class="btn btn-primary" id="btnCreateMcpToken">签发新令牌</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <div class="card-title">Agent 接入配置（令牌明文仅展示一次）</div>
+              <div class="card-sub">签发成功后请立即复制保存，刷新页面后无法再次查看明文</div>
+            </div>
+            <button class="btn btn-sm" id="btnCopyMcpConfig">复制接入 JSON</button>
+          </div>
+          <div class="code-box" id="mcpCreatedBox">点击左侧「签发新令牌」生成线上 MCP 接入配置...</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <div class="card-title">已签发 MCP 令牌列表</div>
+            <div class="card-sub">发现泄露可随时点击「吊销」秒级失效</div>
+          </div>
+          <button class="btn btn-sm" id="btnLoadMcpTokens">刷新列表</button>
+        </div>
+        <div class="table-wrap" id="mcpTokensWrap"></div>
+      </div>
+    </section>
+  </main>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    (function () {
+      const DEFAULT_GTT_APP_ID = 'wx65fe7dea9481f691';
+      const ACCESS_DEFS = [
+        { key: 'artist_data_analysis', label: '歌手数据分析' },
+        { key: 'user_playlist_data_analysis', label: '用户歌单数据分析' },
+        { key: 'song_source_analysis', label: '歌曲溯源' },
+        { key: 'song_trend_detail', label: '歌曲趋势详情' },
+        { key: 'artist_shield', label: '歌手盾' }
+      ];
+      const SUB_EVENTS = [
+        { key: 'favorite_daily_report', label: '每日收藏日报（11:00）' },
+        { key: 'artist_shield_report', label: '歌手盾每小时汇总' },
+        { key: 'artist_shield_alert', label: '歌手盾异常流量告警' },
+        { key: 'task_complete', label: '异步任务完成提醒' }
+      ];
+      const FAV_LABELS = {
+        song: '歌曲',
+        playlist: '歌单',
+        artist: '歌手',
+        user_playlist: '用户歌单'
+      };
+
+      const state = {
+        appId: '',
+        user: null,
+        selectedUserId: 0,
+        profile: null,
+        promoList: [],
+        customRanks: []
+      };
+
+      function showToast(msg, type) {
+        const el = document.getElementById('toast');
+        el.textContent = msg;
+        el.className = 'toast show' + (type ? ' ' + type : '');
+        clearTimeout(el._timer);
+        el._timer = setTimeout(function () { el.className = 'toast'; }, 3000);
+      }
+
+      function esc(val) {
+        const s = val == null ? '' : String(val);
+        return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+      }
+
+      function fmtTime(raw) {
+        if (!raw) return '-';
+        const d = new Date(raw);
+        if (isNaN(d.getTime())) return String(raw);
+        const pad = function (n) { return n < 10 ? '0' + n : String(n); };
+        return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+      }
+
+      async function apiFetch(path, options) {
+        options = options || {};
+        const headers = Object.assign({ 'Content-Type': 'application/json' }, options.headers || {});
+        const resp = await fetch(path, {
+          method: options.method || 'GET',
+          credentials: 'same-origin',
+          headers: headers,
+          body: options.body !== undefined ? JSON.stringify(options.body) : undefined
+        });
+        let data = {};
+        try { data = await resp.json(); } catch (_) {}
+        if (resp.status === 401 || data.code === 401) {
+          window.location.reload();
+          throw new Error('登录已失效，请重新登录');
+        }
+        if (!resp.ok || (typeof data.code === 'number' && data.code !== 0)) {
+          throw new Error((data && data.msg) || ('请求失败 (' + resp.status + ')'));
+        }
+        return data;
+      }
+
+      function currentAppId() {
+        return state.appId || document.getElementById('appSelect').value || DEFAULT_GTT_APP_ID;
+      }
+
+      async function boot() {
+        try {
+          const me = await apiFetch('/api/v1/admin/auth/me');
+          state.user = me.data || {};
+          document.getElementById('btnLogout').textContent = (state.user.username || 'admin') + ' · 退出';
+          const role = String(state.user.role || '');
+          const mcpTabBtn = document.querySelector('#mainTabs [data-tab="mcp_tokens"]');
+          if (mcpTabBtn && role !== 'super_admin' && role !== 'admin') {
+            mcpTabBtn.style.display = 'none';
+          }
+        } catch (_) {
+          return;
+        }
+        await loadApps();
+        await searchUsers();
+      }
+
+      async function loadApps() {
+        const select = document.getElementById('appSelect');
+        select.innerHTML = '';
+        let apps = [];
+        try {
+          const res = await apiFetch('/api/v1/admin/apps');
+          apps = Array.isArray(res.data) ? res.data : [];
+        } catch (_) {}
+        if (!apps.some(function (a) { return a.app_id === DEFAULT_GTT_APP_ID; })) {
+          apps.unshift({ app_id: DEFAULT_GTT_APP_ID, app_name: '歌推推（默认）' });
+        }
+        apps.forEach(function (a) {
+          const opt = document.createElement('option');
+          opt.value = a.app_id;
+          opt.textContent = (a.app_name ? a.app_name + ' · ' : '') + a.app_id;
+          select.appendChild(opt);
+        });
+        state.appId = apps.some(function (a) { return a.app_id === DEFAULT_GTT_APP_ID; }) ? DEFAULT_GTT_APP_ID : apps[0].app_id;
+        select.value = state.appId;
+      }
+
+      // ======================== Tab 1: 用户检索与画像 ========================
+      async function searchUsers() {
+        const kw = document.getElementById('userSearchInput').value.trim();
+        const wrap = document.getElementById('userSearchResults');
+        wrap.innerHTML = '<div class="empty-state">检索中...</div>';
+        try {
+          const res = await apiFetch('/api/v1/admin/gtt/users/search?app_id=' + encodeURIComponent(currentAppId()) + '&keyword=' + encodeURIComponent(kw) + '&limit=30');
+          const list = Array.isArray(res.data) ? res.data : [];
+          if (list.length === 0) {
+            wrap.innerHTML = '<div class="empty-state">未找到匹配用户</div>';
+            return;
+          }
+          let html = '<table><thead><tr><th>UserID</th><th>手机号</th><th>昵称 / OpenID</th><th>VIP</th><th>有效权限点</th><th>溯源 / 导出余量</th><th>操作</th></tr></thead><tbody>';
+          list.forEach(function (u) {
+            const vipHtml = u.is_vip
+              ? '<span class="badge badge-green">有效</span><div class="muted">' + esc(fmtTime(u.vip_expire_time)) + '</div>'
+              : '<span class="badge badge-gray">非 VIP</span>';
+            const accHtml = (u.active_access && u.active_access.length > 0)
+              ? u.active_access.map(function (k) {
+                  const found = ACCESS_DEFS.find(function (d) { return d.key === k; });
+                  return '<span class="badge badge-blue" style="margin:2px;">' + esc(found ? found.label : k) + '</span>';
+                }).join('')
+              : '<span class="muted">无</span>';
+            html += '<tr>'
+              + '<td class="mono">' + esc(u.user_id) + '</td>'
+              + '<td class="mono">' + esc(u.phone_number || '-') + '</td>'
+              + '<td><div>' + esc(u.nick_name || '未命名') + '</div><div class="muted mono">' + esc(u.wechat_open_id || '') + '</div></td>'
+              + '<td>' + vipHtml + '</td>'
+              + '<td>' + accHtml + '</td>'
+              + '<td class="mono">' + esc(u.song_trace_balance || 0) + ' / ' + esc(u.playlist_export_balance || 0) + '</td>'
+              + '<td><button class="btn btn-primary btn-sm" data-select-uid="' + esc(u.user_id) + '">管理该用户</button></td>'
+              + '</tr>';
+          });
+          html += '</tbody></table>';
+          wrap.innerHTML = html;
+          wrap.querySelectorAll('[data-select-uid]').forEach(function (btn) {
+            btn.addEventListener('click', function () {
+              loadUserProfile(Number(btn.getAttribute('data-select-uid')));
+            });
+          });
+          if (kw && list.length === 1) {
+            await loadUserProfile(list[0].user_id);
+          }
+        } catch (err) {
+          wrap.innerHTML = '<div class="empty-state">' + esc(err.message) + '</div>';
+          showToast(err.message, 'err');
+        }
+      }
+
+      async function loadUserProfile(userId) {
+        if (!userId) return;
+        state.selectedUserId = userId;
+        try {
+          const res = await apiFetch('/api/v1/admin/gtt/users/' + userId + '/profile?app_id=' + encodeURIComponent(currentAppId()));
+          state.profile = res.data;
+          renderUserProfile();
+          await loadUserLedgers();
+          // 同步填充其他 Tab 的 user_id 快捷输入框
+          document.getElementById('shUserId').value = userId;
+          document.getElementById('crUserId').value = userId;
+        } catch (err) {
+          showToast(err.message, 'err');
+        }
+      }
+
+      function renderUserProfile() {
+        const p = state.profile;
+        if (!p) return;
+        document.getElementById('userProfilePanel').style.display = 'block';
+        const u = p.user || {};
+        const chip = document.getElementById('activeUserChip');
+        chip.innerHTML = '<span class="user-chip">当前操作用户 #' + esc(u.user_id) + ' · ' + esc(u.phone_number || u.nick_name || '未绑手机') + '</span>';
+
+        document.getElementById('pfTitle').textContent = (u.nick_name || '未命名用户') + '（UserID: ' + u.user_id + '）';
+        document.getElementById('pfSub').textContent = '手机号: ' + (u.phone_number || '未绑定')
+          + '  |  OpenID: ' + (u.wechat_open_id || '-')
+          + '  |  X-Actor-Id: ' + (p.actor_id || '-')
+          + (p.legacy_uid ? '  |  老UID: ' + p.legacy_uid : '');
+
+        const ent = p.entitlements || {};
+        const quotas = p.quotas || {};
+        const traceAcc = quotas.song_trace_report || {};
+        const expAcc = quotas.playlist_export || {};
+        const activeAccessCount = Object.keys(ent.active_access || {}).filter(function (k) { return ent.active_access[k]; }).length;
+
+        document.getElementById('pfKpis').innerHTML =
+          '<div class="kpi-box"><div class="kpi-label">VIP 状态</div><div class="kpi-value">' + (ent.is_vip ? '有效会员' : '普通用户') + '</div><div class="kpi-sub">到期：' + esc(fmtTime(ent.vip_expire_time)) + '</div></div>'
+          + '<div class="kpi-box"><div class="kpi-label">有效权限点</div><div class="kpi-value">' + activeAccessCount + ' / 5</div><div class="kpi-sub">歌手盾目标：' + ((p.shield_targets || []).length) + ' 个</div></div>'
+          + '<div class="kpi-box"><div class="kpi-label">单次配额余额</div><div class="kpi-value">' + (traceAcc.balance || 0) + ' / ' + (expAcc.balance || 0) + '</div><div class="kpi-sub">单曲溯源 / 歌单导出</div></div>'
+          + '<div class="kpi-box"><div class="kpi-label">收藏与定制榜</div><div class="kpi-value">' + (p.favorites_total || 0) + ' / ' + ((p.custom_ranks || []).length) + '</div><div class="kpi-sub">收藏总数 / 定制榜数</div></div>';
+
+        // VIP 卡片
+        const vipBadge = document.getElementById('vipBadge');
+        vipBadge.textContent = ent.is_vip ? 'VIP 有效' : '非 VIP';
+        vipBadge.className = 'badge ' + (ent.is_vip ? 'badge-green' : 'badge-gray');
+        document.getElementById('vipCurrentInfo').textContent = '生效：' + fmtTime(ent.vip_start_time) + '  →  到期：' + fmtTime(ent.vip_expire_time);
+
+        // 配额卡片
+        document.getElementById('quotaSummaryBoxes').innerHTML =
+          '<div class="kpi-box"><div class="kpi-label">单曲溯源 (song_trace_report)</div><div class="kpi-value">' + (traceAcc.balance || 0) + '</div><div class="kpi-sub">发 ' + (traceAcc.total_granted || 0) + ' · 耗 ' + (traceAcc.total_consumed || 0) + ' · 退 ' + (traceAcc.total_refunded || 0) + '</div></div>'
+          + '<div class="kpi-box"><div class="kpi-label">歌单导出 (playlist_export)</div><div class="kpi-value">' + (expAcc.balance || 0) + '</div><div class="kpi-sub">发 ' + (expAcc.total_granted || 0) + ' · 耗 ' + (expAcc.total_consumed || 0) + ' · 退 ' + (expAcc.total_refunded || 0) + '</div></div>';
+
+        // 5 大权限点表
+        const grantMap = {};
+        (ent.access_list || []).forEach(function (g) { grantMap[g.access_name] = g; });
+        let accHtml = '<table><thead><tr><th>权限点</th><th>当前状态</th><th>生效 / 到期时间 (CST)</th><th>快捷续期</th><th>指定到期时间 / 撤销</th></tr></thead><tbody>';
+        ACCESS_DEFS.forEach(function (def) {
+          const g = grantMap[def.key];
+          const active = !!(ent.active_access && ent.active_access[def.key]);
+          const badge = active ? '<span class="badge badge-green">有效</span>' : (g ? '<span class="badge badge-orange">已过期/停用</span>' : '<span class="badge badge-gray">未开通</span>');
+          accHtml += '<tr>'
+            + '<td><strong>' + esc(def.label) + '</strong><div class="muted mono">' + esc(def.key) + '</div></td>'
+            + '<td>' + badge + '</td>'
+            + '<td class="mono">' + (g ? esc(fmtTime(g.start_time)) + '<br>' + esc(fmtTime(g.expire_time)) : '-') + '</td>'
+            + '<td><div class="row">'
+            + '<button class="btn btn-primary btn-sm" data-acc-ext="' + esc(def.key) + '" data-days="30">+30天</button>'
+            + '<button class="btn btn-primary btn-sm" data-acc-ext="' + esc(def.key) + '" data-days="90">+90天</button>'
+            + '<button class="btn btn-sm" data-acc-ext="' + esc(def.key) + '" data-days="365">+365天</button>'
+            + '</div></td>'
+            + '<td><div class="row">'
+            + '<input class="input" data-acc-exp-input="' + esc(def.key) + '" placeholder="YYYY-MM-DD 23:59:59" style="width:170px;height:28px;" />'
+            + '<button class="btn btn-sm" data-acc-save="' + esc(def.key) + '">保存</button>'
+            + '<button class="btn btn-danger btn-sm" data-acc-revoke="' + esc(def.key) + '">撤销</button>'
+            + '</div></td>'
+            + '</tr>';
+        });
+        accHtml += '</tbody></table>';
+        const accWrap = document.getElementById('accessTableWrap');
+        accWrap.innerHTML = accHtml;
+        accWrap.querySelectorAll('[data-acc-ext]').forEach(function (btn) {
+          btn.addEventListener('click', function () {
+            saveAccess({ access_name: btn.getAttribute('data-acc-ext'), extend_days: Number(btn.getAttribute('data-days')) });
+          });
+        });
+        accWrap.querySelectorAll('[data-acc-save]').forEach(function (btn) {
+          btn.addEventListener('click', function () {
+            const key = btn.getAttribute('data-acc-save');
+            const input = accWrap.querySelector('[data-acc-exp-input="' + key + '"]');
+            const expVal = input ? input.value.trim() : '';
+            if (!expVal) { showToast('请输入到期时间', 'err'); return; }
+            saveAccess({ access_name: key, expire_time: expVal, status: 'active' });
+          });
+        });
+        accWrap.querySelectorAll('[data-acc-revoke]').forEach(function (btn) {
+          btn.addEventListener('click', function () {
+            const key = btn.getAttribute('data-acc-revoke');
+            if (!window.confirm('确认撤销该权限点？')) return;
+            saveAccess({ access_name: key, status: 'revoked' });
+          });
+        });
+
+        // 订阅配置与授权次数
+        const ac = p.auth_counts || {};
+        document.getElementById('subAuthSummary').textContent =
+          '剩余授权：日报 ' + (ac.daily_report || 0) + ' 次 · 歌手盾告警 ' + (ac.artist_shield_alert || 0) + ' 次 · 任务完成 ' + (ac.task_complete || 0) + ' 次';
+        const subMap = {};
+        (p.subscriptions || []).forEach(function (s) { subMap[s.event_type] = s; });
+        let subHtml = '<table><thead><tr><th>订阅事件</th><th>开启</th><th>持续勾选</th><th>最近发送</th><th>操作</th></tr></thead><tbody>';
+        SUB_EVENTS.forEach(function (ev) {
+          const cur = subMap[ev.key] || {};
+          subHtml += '<tr>'
+            + '<td><div>' + esc(ev.label) + '</div><div class="muted mono">' + esc(ev.key) + '</div></td>'
+            + '<td><input type="checkbox" data-sub-en="' + esc(ev.key) + '"' + (cur.is_enabled ? ' checked' : '') + ' /></td>'
+            + '<td><input type="checkbox" data-sub-chk="' + esc(ev.key) + '"' + (cur.check_flag ? ' checked' : '') + ' /></td>'
+            + '<td class="mono muted">' + esc(fmtTime(cur.last_sent_at)) + '</td>'
+            + '<td><button class="btn btn-sm" data-sub-save="' + esc(ev.key) + '">保存</button></td>'
+            + '</tr>';
+        });
+        subHtml += '</tbody></table>';
+        const subWrap = document.getElementById('subConfigTableWrap');
+        subWrap.innerHTML = subHtml;
+        subWrap.querySelectorAll('[data-sub-save]').forEach(function (btn) {
+          btn.addEventListener('click', async function () {
+            const evKey = btn.getAttribute('data-sub-save');
+            const isEnabled = !!subWrap.querySelector('[data-sub-en="' + evKey + '"]').checked;
+            const checkFlag = !!subWrap.querySelector('[data-sub-chk="' + evKey + '"]').checked;
+            try {
+              await apiFetch('/api/v1/admin/gtt/subscriptions', {
+                method: 'POST',
+                body: { app_id: currentAppId(), user_id: state.selectedUserId, event_type: evKey, is_enabled: isEnabled, check_flag: checkFlag }
+              });
+              showToast('订阅配置已更新', 'ok');
+              await loadUserProfile(state.selectedUserId);
+            } catch (err) { showToast(err.message, 'err'); }
+          });
+        });
+
+        // 收藏明细
+        const fbt = p.favorites_by_type || {};
+        document.getElementById('favStatsSummary').textContent =
+          '共 ' + (p.favorites_total || 0) + ' 条（歌曲 ' + (fbt.song || 0) + ' · 歌单 ' + (fbt.playlist || 0) + ' · 歌手 ' + (fbt.artist || 0) + ' · 用户歌单 ' + (fbt.user_playlist || 0) + '）';
+        const favs = p.favorites || [];
+        if (favs.length === 0) {
+          document.getElementById('favTableWrap').innerHTML = '<div class="empty-state">暂无收藏记录</div>';
+        } else {
+          let fHtml = '<table><thead><tr><th>类型</th><th>目标 ID</th><th>收藏时间</th></tr></thead><tbody>';
+          favs.forEach(function (f) {
+            fHtml += '<tr><td><span class="badge badge-gray">' + esc(FAV_LABELS[f.type] || f.type) + '</span></td>'
+              + '<td class="mono">' + esc(f.target_id) + '</td>'
+              + '<td class="mono muted">' + esc(fmtTime(f.favorite_time)) + '</td></tr>';
+          });
+          fHtml += '</tbody></table>';
+          document.getElementById('favTableWrap').innerHTML = fHtml;
+        }
+      }
+
+      async function saveVIP(payload) {
+        if (!state.selectedUserId) { showToast('请先选择用户', 'err'); return; }
+        try {
+          await apiFetch('/api/v1/admin/gtt/vip', {
+            method: 'POST',
+            body: Object.assign({ app_id: currentAppId(), user_id: state.selectedUserId }, payload)
+          });
+          showToast('VIP 权益已保存', 'ok');
+          await loadUserProfile(state.selectedUserId);
+        } catch (err) { showToast(err.message, 'err'); }
+      }
+
+      async function saveAccess(payload) {
+        if (!state.selectedUserId) { showToast('请先选择用户', 'err'); return; }
+        try {
+          await apiFetch('/api/v1/admin/gtt/access', {
+            method: 'POST',
+            body: Object.assign({ app_id: currentAppId(), user_id: state.selectedUserId }, payload)
+          });
+          showToast('权限点已更新', 'ok');
+          await loadUserProfile(state.selectedUserId);
+        } catch (err) { showToast(err.message, 'err'); }
+      }
+
+      async function loadUserLedgers() {
+        if (!state.selectedUserId) return;
+        const wrap = document.getElementById('userQuotaLedgers');
+        try {
+          const res = await apiFetch('/api/v1/admin/gtt/quotas/ledgers?app_id=' + encodeURIComponent(currentAppId()) + '&user_id=' + state.selectedUserId);
+          const list = Array.isArray(res.data) ? res.data : [];
+          if (list.length === 0) {
+            wrap.innerHTML = '<div class="muted" style="padding:8px 0;">暂无配额变动流水</div>';
+            return;
+          }
+          let html = '<table><thead><tr><th>时间</th><th>能力</th><th>类型</th><th>变动</th><th>结余</th><th>操作人/备注</th></tr></thead><tbody>';
+          list.slice(0, 20).forEach(function (l) {
+            html += '<tr>'
+              + '<td class="mono muted">' + esc(fmtTime(l.created_at)) + '</td>'
+              + '<td class="mono">' + esc(l.ability) + '</td>'
+              + '<td>' + esc(l.tx_type) + '</td>'
+              + '<td class="mono">' + esc(l.delta > 0 ? '+' + l.delta : l.delta) + '</td>'
+              + '<td class="mono">' + esc(l.balance_after) + '</td>'
+              + '<td class="muted">' + esc((l.operator || '') + (l.remark ? ' · ' + l.remark : '')) + '</td>'
+              + '</tr>';
+          });
+          html += '</tbody></table>';
+          wrap.innerHTML = html;
+        } catch (err) {
+          wrap.innerHTML = '<div class="muted">' + esc(err.message) + '</div>';
+        }
+      }
+
+      // ======================== Tab 2: 歌手盾 ========================
+      async function loadShieldTargets() {
+        const uid = document.getElementById('shFilterUserId').value.trim();
+        const wrap = document.getElementById('shieldTargetsWrap');
+        wrap.innerHTML = '<div class="empty-state">加载中...</div>';
+        try {
+          let url = '/api/v1/admin/gtt/artist-shield/targets?app_id=' + encodeURIComponent(currentAppId());
+          if (uid) url += '&user_id=' + encodeURIComponent(uid);
+          const res = await apiFetch(url);
+          const list = Array.isArray(res.data) ? res.data : [];
+          if (list.length === 0) {
+            wrap.innerHTML = '<div class="empty-state">暂无歌手盾保护目标</div>';
+            return;
+          }
+          let html = '<table><thead><tr><th>ID</th><th>UserID</th><th>歌手</th><th>启用状态</th><th>Cookie 状态</th><th>最近同步/报错</th><th>操作</th></tr></thead><tbody>';
+          list.forEach(function (t) {
+            const cookieBadge = t.cookie_status === 'active'
+              ? '<span class="badge badge-green">正常</span>'
+              : '<span class="badge badge-red">' + esc(t.cookie_status || '异常') + '</span>';
+            html += '<tr>'
+              + '<td class="mono">' + esc(t.id) + '</td>'
+              + '<td class="mono">' + esc(t.user_id) + '</td>'
+              + '<td><div>' + esc(t.artist_name || '-') + '</div><div class="muted mono">' + esc(t.artist_id) + '</div></td>'
+              + '<td>' + (t.enabled ? '<span class="badge badge-green">已启用</span>' : '<span class="badge badge-gray">已停用</span>') + '</td>'
+              + '<td>' + cookieBadge + '</td>'
+              + '<td class="muted">' + esc(fmtTime(t.last_synced_at || t.updated_at)) + (t.last_cookie_error ? '<div style="color:var(--red);">' + esc(t.last_cookie_error) + '</div>' : '') + '</td>'
+              + '<td><div class="row">'
+              + '<button class="btn btn-sm" data-sh-edit="' + esc(t.id) + '">编辑</button>'
+              + '<button class="btn btn-danger btn-sm" data-sh-del="' + esc(t.id) + '">删除</button>'
+              + '</div></td></tr>';
+          });
+          html += '</tbody></table>';
+          wrap.innerHTML = html;
+          wrap.querySelectorAll('[data-sh-edit]').forEach(function (btn) {
+            btn.addEventListener('click', function () {
+              const target = list.find(function (x) { return String(x.id) === btn.getAttribute('data-sh-edit'); });
+              if (!target) return;
+              document.getElementById('shUserId').value = target.user_id;
+              document.getElementById('shArtistId').value = target.artist_id;
+              document.getElementById('shArtistName').value = target.artist_name || '';
+              document.getElementById('shEnabled').value = target.enabled ? 'true' : 'false';
+              document.getElementById('shCookie').value = '';
+              showToast('已载入编辑表单，留空 Cookie 可仅改状态或名称', 'ok');
+            });
+          });
+          wrap.querySelectorAll('[data-sh-del]').forEach(function (btn) {
+            btn.addEventListener('click', async function () {
+              if (!window.confirm('确认删除该歌手盾目标并立即同步至下游数据引擎？')) return;
+              try {
+                await apiFetch('/api/v1/admin/gtt/artist-shield/targets/' + btn.getAttribute('data-sh-del') + '?app_id=' + encodeURIComponent(currentAppId()), { method: 'DELETE' });
+                showToast('歌手盾目标已删除并同步', 'ok');
+                await loadShieldTargets();
+              } catch (err) { showToast(err.message, 'err'); }
+            });
+          });
+        } catch (err) {
+          wrap.innerHTML = '<div class="empty-state">' + esc(err.message) + '</div>';
+        }
+      }
+
+      // ======================== Tab 3: 定制歌单榜 ========================
+      async function loadCustomRanks() {
+        const wrap = document.getElementById('customRanksWrap');
+        wrap.innerHTML = '<div class="empty-state">加载中...</div>';
+        try {
+          const res = await apiFetch('/api/v1/admin/gtt/custom-ranks?app_id=' + encodeURIComponent(currentAppId()));
+          const list = Array.isArray(res.data) ? res.data : [];
+          state.customRanks = list;
+          if (list.length === 0) {
+            wrap.innerHTML = '<div class="empty-state">暂无定制歌单榜</div>';
+            return;
+          }
+          let html = '<table><thead><tr><th>RankID</th><th>UserID</th><th>名称</th><th>状态</th><th>生效 / 到期</th><th>操作</th></tr></thead><tbody>';
+          list.forEach(function (r) {
+            html += '<tr>'
+              + '<td class="mono">' + esc(r.rank_id) + '</td>'
+              + '<td class="mono">' + esc(r.user_id) + '</td>'
+              + '<td><strong>' + esc(r.name) + '</strong><div class="muted">' + esc(r.description || '') + '</div></td>'
+              + '<td>' + (r.enabled ? '<span class="badge badge-green">启用</span>' : '<span class="badge badge-gray">停用</span>') + '</td>'
+              + '<td class="mono muted">' + esc(fmtTime(r.start_time)) + '<br>' + esc(fmtTime(r.expire_time)) + '</td>'
+              + '<td><div class="row">'
+              + '<button class="btn btn-sm" data-cr-edit="' + esc(r.rank_id) + '">编辑</button>'
+              + '<button class="btn btn-danger btn-sm" data-cr-del="' + esc(r.rank_id) + '">删除</button>'
+              + '</div></td></tr>';
+          });
+          html += '</tbody></table>';
+          wrap.innerHTML = html;
+          wrap.querySelectorAll('[data-cr-edit]').forEach(function (btn) {
+            btn.addEventListener('click', function () {
+              const r = state.customRanks.find(function (x) { return x.rank_id === btn.getAttribute('data-cr-edit'); });
+              if (!r) return;
+              document.getElementById('crRankId').value = r.rank_id || '';
+              document.getElementById('crUserId').value = r.user_id || '';
+              document.getElementById('crName').value = r.name || '';
+              document.getElementById('crDesc').value = r.description || '';
+              document.getElementById('crRemark').value = r.remark || '';
+              document.getElementById('crSortWeight').value = r.sort_weight || 0;
+              document.getElementById('crEnabled').checked = !!r.enabled;
+              document.getElementById('crAllowSwitch').checked = !!r.allow_date_switch;
+              document.getElementById('crStartTime').value = r.start_time ? fmtTime(r.start_time) : '';
+              document.getElementById('crExpireTime').value = r.expire_time ? fmtTime(r.expire_time) : '';
+              try {
+                const parsed = typeof r.condition === 'string' ? JSON.parse(r.condition || '{}') : (r.condition || {});
+                document.getElementById('crCondition').value = JSON.stringify(parsed, null, 2);
+              } catch (_) {
+                document.getElementById('crCondition').value = r.condition || '{}';
+              }
+              showToast('已载入定制榜编辑表单', 'ok');
+            });
+          });
+          wrap.querySelectorAll('[data-cr-del]').forEach(function (btn) {
+            btn.addEventListener('click', async function () {
+              const rid = btn.getAttribute('data-cr-del');
+              if (!window.confirm('确认删除定制榜 ' + rid + '？')) return;
+              try {
+                await apiFetch('/api/v1/admin/gtt/custom-ranks/' + encodeURIComponent(rid) + '?app_id=' + encodeURIComponent(currentAppId()), { method: 'DELETE' });
+                showToast('定制歌单榜已删除', 'ok');
+                await loadCustomRanks();
+              } catch (err) { showToast(err.message, 'err'); }
+            });
+          });
+        } catch (err) {
+          wrap.innerHTML = '<div class="empty-state">' + esc(err.message) + '</div>';
+        }
+      }
+
+      // ======================== Tab 4: 客服 / 推广 / 工单 ========================
+      async function loadKF() {
+        try {
+          const res = await apiFetch('/api/v1/admin/gtt/kf-config?app_id=' + encodeURIComponent(currentAppId()));
+          const d = res.data || {};
+          document.getElementById('kfWx').value = d.wx || '';
+          document.getElementById('kfImg').value = d.img || '';
+          document.getElementById('kfRankText').value = d.ranking_update_time_text || '';
+          document.getElementById('kfRankHour').value = d.ranking_update_hour != null ? d.ranking_update_hour : 10;
+        } catch (err) { showToast(err.message, 'err'); }
+      }
+
+      async function loadPromotions() {
+        const wrap = document.getElementById('promoListWrap');
+        try {
+          const res = await apiFetch('/api/v1/admin/gtt/promotion-configs?app_id=' + encodeURIComponent(currentAppId()));
+          const list = Array.isArray(res.data) ? res.data : [];
+          state.promoList = list;
+          if (list.length === 0) {
+            wrap.innerHTML = '<div class="muted">暂无推广配置</div>';
+            return;
+          }
+          let html = '<table><thead><tr><th>配置名</th><th>默认</th><th>启用</th><th>操作</th></tr></thead><tbody>';
+          list.forEach(function (p) {
+            html += '<tr><td class="mono">' + esc(p.config_name) + '</td>'
+              + '<td>' + (p.is_default ? '<span class="badge badge-blue">默认</span>' : '-') + '</td>'
+              + '<td>' + (p.is_active ? '<span class="badge badge-green">启用</span>' : '<span class="badge badge-gray">停用</span>') + '</td>'
+              + '<td><button class="btn btn-sm" data-promo-edit="' + esc(p.config_name) + '">载入编辑</button></td></tr>';
+          });
+          html += '</tbody></table>';
+          wrap.innerHTML = html;
+          wrap.querySelectorAll('[data-promo-edit]').forEach(function (btn) {
+            btn.addEventListener('click', function () {
+              const p = state.promoList.find(function (x) { return x.config_name === btn.getAttribute('data-promo-edit'); });
+              if (!p) return;
+              document.getElementById('promoName').value = p.config_name || 'default';
+              document.getElementById('promoDesc').value = p.description || '';
+              document.getElementById('promoDefault').checked = !!p.is_default;
+              document.getElementById('promoActive').checked = !!p.is_active;
+              try {
+                const parsed = typeof p.tabs === 'string' ? JSON.parse(p.tabs || '[]') : (p.tabs || []);
+                document.getElementById('promoTabs').value = JSON.stringify(parsed, null, 2);
+              } catch (_) {
+                document.getElementById('promoTabs').value = p.tabs || '[]';
+              }
+            });
+          });
+        } catch (err) { wrap.innerHTML = '<div class="muted">' + esc(err.message) + '</div>'; }
+      }
+
+      async function loadTickets() {
+        const wrap = document.getElementById('ticketsWrap');
+        const st = document.getElementById('ticketStatusFilter').value;
+        wrap.innerHTML = '<div class="empty-state">加载中...</div>';
+        try {
+          let url = '/api/v1/admin/gtt/contact-tickets?app_id=' + encodeURIComponent(currentAppId());
+          if (st) url += '&status=' + encodeURIComponent(st);
+          const res = await apiFetch(url);
+          const list = Array.isArray(res.data) ? res.data : [];
+          if (list.length === 0) {
+            wrap.innerHTML = '<div class="empty-state">暂无歌单联系工单</div>';
+            return;
+          }
+          let html = '<table><thead><tr><th>ID</th><th>UserID</th><th>歌单 ID</th><th>状态</th><th>备注</th><th>提交时间</th><th>处理</th></tr></thead><tbody>';
+          list.forEach(function (tk) {
+            const stCls = tk.status === 'pending' ? 'badge-orange' : (tk.status === 'contacted' ? 'badge-blue' : 'badge-green');
+            html += '<tr>'
+              + '<td class="mono">' + esc(tk.id) + '</td>'
+              + '<td class="mono">' + esc(tk.user_id) + '</td>'
+              + '<td class="mono">' + esc(tk.playlist_id) + '</td>'
+              + '<td><span class="badge ' + stCls + '">' + esc(tk.status) + '</span></td>'
+              + '<td class="muted">' + esc(tk.remark || '-') + '</td>'
+              + '<td class="mono muted">' + esc(fmtTime(tk.created_at)) + '</td>'
+              + '<td><div class="row">'
+              + '<button class="btn btn-sm" data-tk-id="' + esc(tk.id) + '" data-tk-st="contacted">已联系</button>'
+              + '<button class="btn btn-sm" data-tk-id="' + esc(tk.id) + '" data-tk-st="closed">关闭</button>'
+              + '</div></td></tr>';
+          });
+          html += '</tbody></table>';
+          wrap.innerHTML = html;
+          wrap.querySelectorAll('[data-tk-id]').forEach(function (btn) {
+            btn.addEventListener('click', async function () {
+              const id = btn.getAttribute('data-tk-id');
+              const status = btn.getAttribute('data-tk-st');
+              const remark = window.prompt('填写处理备注（可留空）：', '') || '';
+              try {
+                await apiFetch('/api/v1/admin/gtt/contact-tickets/' + id + '/status', {
+                  method: 'POST',
+                  body: { app_id: currentAppId(), status: status, remark: remark }
+                });
+                showToast('工单状态已更新', 'ok');
+                await loadTickets();
+              } catch (err) { showToast(err.message, 'err'); }
+            });
+          });
+        } catch (err) { wrap.innerHTML = '<div class="empty-state">' + esc(err.message) + '</div>'; }
+      }
+
+      // ======================== Tab 5: 数据引擎运维 ========================
+      async function runEngineOps(action, extraBody) {
+        const out = document.getElementById('opsOutput');
+        out.textContent = '执行中: ' + action + ' ...';
+        try {
+          const res = await apiFetch('/api/v1/admin/gtt/ops/' + encodeURIComponent(action), {
+            method: 'POST',
+            body: Object.assign({ app_id: currentAppId() }, extraBody || {})
+          });
+          out.textContent = JSON.stringify(res, null, 2);
+          showToast('运维指令执行成功', 'ok');
+        } catch (err) {
+          out.textContent = '执行失败: ' + err.message;
+          showToast(err.message, 'err');
+        }
+      }
+
+      // ======================== Tab 6: MCP 令牌管理 ========================
+      async function loadMcpTokens() {
+        const wrap = document.getElementById('mcpTokensWrap');
+        wrap.innerHTML = '<div class="empty-state">加载中...</div>';
+        try {
+          const res = await apiFetch('/api/v1/admin/mcp-tokens');
+          const list = Array.isArray(res.data) ? res.data : [];
+          if (list.length === 0) {
+            wrap.innerHTML = '<div class="empty-state">暂无已签发的 MCP 令牌</div>';
+            return;
+          }
+          let html = '<table><thead><tr><th>ID</th><th>名称</th><th>令牌前缀</th><th>作用域</th><th>最后使用</th><th>创建时间</th><th>操作</th></tr></thead><tbody>';
+          list.forEach(function (tk) {
+            html += '<tr>'
+              + '<td class="mono">' + esc(tk.id) + '</td>'
+              + '<td><strong>' + esc(tk.name) + '</strong></td>'
+              + '<td class="mono">' + esc(tk.token_prefix) + '...</td>'
+              + '<td><span class="badge badge-blue">' + esc(tk.scopes) + '</span></td>'
+              + '<td class="mono muted">' + esc(fmtTime(tk.last_used_at)) + '</td>'
+              + '<td class="mono muted">' + esc(fmtTime(tk.created_at)) + '</td>'
+              + '<td><button class="btn btn-danger btn-sm" data-mcp-del="' + esc(tk.id) + '">吊销</button></td>'
+              + '</tr>';
+          });
+          html += '</tbody></table>';
+          wrap.innerHTML = html;
+          wrap.querySelectorAll('[data-mcp-del]').forEach(function (btn) {
+            btn.addEventListener('click', async function () {
+              const id = btn.getAttribute('data-mcp-del');
+              if (!window.confirm('确认永久吊销该 MCP 令牌？吊销后使用该令牌的 Agent 将立即失去访问权限。')) return;
+              try {
+                await apiFetch('/api/v1/admin/mcp-tokens/' + id, { method: 'DELETE' });
+                showToast('MCP 令牌已吊销', 'ok');
+                await loadMcpTokens();
+              } catch (err) { showToast(err.message, 'err'); }
+            });
+          });
+        } catch (err) {
+          wrap.innerHTML = '<div class="empty-state">' + esc(err.message) + '</div>';
+        }
+      }
+
+      // ======================== 事件绑定 ========================
+      document.querySelectorAll('#mainTabs .seg-btn').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          document.querySelectorAll('#mainTabs .seg-btn').forEach(function (b) { b.classList.remove('active'); });
+          document.querySelectorAll('.section').forEach(function (s) { s.classList.remove('active'); });
+          btn.classList.add('active');
+          const tab = btn.getAttribute('data-tab');
+          document.getElementById('sec-' + tab).classList.add('active');
+          if (tab === 'shield') loadShieldTargets();
+          if (tab === 'custom_ranks') loadCustomRanks();
+          if (tab === 'ops_config') { loadKF(); loadPromotions(); loadTickets(); }
+          if (tab === 'mcp_tokens') loadMcpTokens();
+        });
+      });
+
+      document.getElementById('appSelect').addEventListener('change', function (e) {
+        state.appId = e.target.value;
+        state.selectedUserId = 0;
+        state.profile = null;
+        document.getElementById('userProfilePanel').style.display = 'none';
+        document.getElementById('activeUserChip').innerHTML = '';
+        searchUsers();
+      });
+
+      document.getElementById('btnLogout').addEventListener('click', async function () {
+        if (!window.confirm('确认退出管理员登录？')) return;
+        try { await apiFetch('/api/v1/admin/auth/logout', { method: 'POST' }); } catch (_) {}
+        window.location.reload();
+      });
+
+      document.getElementById('btnSearchUsers').addEventListener('click', searchUsers);
+      document.getElementById('userSearchInput').addEventListener('keydown', function (e) {
+        if (e.key === 'Enter') searchUsers();
+      });
+      document.getElementById('btnRefreshProfile').addEventListener('click', function () {
+        if (state.selectedUserId) loadUserProfile(state.selectedUserId);
+      });
+      document.getElementById('btnLoadUserLedgers').addEventListener('click', loadUserLedgers);
+
+      // VIP 按钮
+      document.querySelectorAll('[data-vip-extend]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          saveVIP({ is_vip: true, extend_days: Number(btn.getAttribute('data-vip-extend')), remark: document.getElementById('vipRemarkInput').value.trim() });
+        });
+      });
+      document.getElementById('btnVipExtendCustom').addEventListener('click', function () {
+        const days = Number(document.getElementById('vipCustomDays').value);
+        if (!days || days <= 0) { showToast('请输入大于 0 的顺延天数', 'err'); return; }
+        saveVIP({ is_vip: true, extend_days: days, remark: document.getElementById('vipRemarkInput').value.trim() });
+      });
+      document.getElementById('btnVipRevoke').addEventListener('click', function () {
+        if (!window.confirm('确认取消该用户的 VIP 会员资格？')) return;
+        saveVIP({ is_vip: false, remark: document.getElementById('vipRemarkInput').value.trim() || '后台取消VIP' });
+      });
+      document.getElementById('btnVipSaveExact').addEventListener('click', function () {
+        const exp = document.getElementById('vipExpireInput').value.trim();
+        if (!exp) { showToast('请填写到期时间', 'err'); return; }
+        saveVIP({
+          is_vip: true,
+          vip_start_time: document.getElementById('vipStartInput').value.trim(),
+          vip_expire_time: exp,
+          remark: document.getElementById('vipRemarkInput').value.trim()
+        });
+      });
+
+      // 配额发放
+      document.getElementById('btnGrantQuota').addEventListener('click', async function () {
+        if (!state.selectedUserId) { showToast('请先选择用户', 'err'); return; }
+        const ability = document.getElementById('quotaAbilitySelect').value;
+        const delta = Number(document.getElementById('quotaDeltaInput').value);
+        const remark = document.getElementById('quotaRemarkInput').value.trim();
+        if (!delta || delta <= 0) { showToast('发放次数必须大于 0', 'err'); return; }
+        try {
+          await apiFetch('/api/v1/admin/gtt/quotas/grant', {
+            method: 'POST',
+            body: { app_id: currentAppId(), user_id: state.selectedUserId, ability: ability, delta: delta, remark: remark }
+          });
+          showToast('配额发放成功', 'ok');
+          await loadUserProfile(state.selectedUserId);
+        } catch (err) { showToast(err.message, 'err'); }
+      });
+
+      // 歌手盾按钮
+      document.getElementById('btnLoadShieldTargets').addEventListener('click', loadShieldTargets);
+      document.getElementById('btnSaveShieldTarget').addEventListener('click', async function () {
+        const uid = Number(document.getElementById('shUserId').value);
+        const artistId = document.getElementById('shArtistId').value.trim();
+        const artistName = document.getElementById('shArtistName').value.trim();
+        const cookie = document.getElementById('shCookie').value.trim();
+        const enabled = document.getElementById('shEnabled').value === 'true';
+        if (!uid || !artistId) { showToast('请填写 user_id 与 artist_id', 'err'); return; }
+        try {
+          await apiFetch('/api/v1/admin/gtt/artist-shield/targets', {
+            method: 'POST',
+            body: { app_id: currentAppId(), user_id: uid, artist_id: artistId, artist_name: artistName, cookie: cookie, enabled: enabled }
+          });
+          document.getElementById('shCookie').value = '';
+          showToast('歌手盾目标已加密保存并同步', 'ok');
+          await loadShieldTargets();
+        } catch (err) { showToast(err.message, 'err'); }
+      });
+      document.getElementById('btnSyncUserShield').addEventListener('click', async function () {
+        const uid = Number(document.getElementById('shUserId').value);
+        if (!uid) { showToast('请填写 user_id', 'err'); return; }
+        try {
+          await apiFetch('/api/v1/admin/gtt/artist-shield/sync', {
+            method: 'POST',
+            body: { app_id: currentAppId(), user_id: uid }
+          });
+          showToast('已强制同步该用户全部歌手盾目标至 gtt_bk', 'ok');
+        } catch (err) { showToast(err.message, 'err'); }
+      });
+      document.getElementById('btnQueryShieldSummary').addEventListener('click', async function () {
+        const uid = Number(document.getElementById('shUserId').value);
+        const wt = document.getElementById('shWindowTime').value.trim();
+        if (!uid) { showToast('请填写 user_id', 'err'); return; }
+        const box = document.getElementById('shieldSummaryOutput');
+        box.textContent = '查询中...';
+        try {
+          let url = '/api/v1/admin/gtt/artist-shield/summary?app_id=' + encodeURIComponent(currentAppId()) + '&user_id=' + uid;
+          if (wt) url += '&window_time=' + encodeURIComponent(wt);
+          const res = await apiFetch(url);
+          box.textContent = JSON.stringify(res.data, null, 2);
+        } catch (err) {
+          box.textContent = '查询失败: ' + err.message;
+          showToast(err.message, 'err');
+        }
+      });
+
+      // 定制榜按钮
+      document.getElementById('btnLoadCustomRanks').addEventListener('click', loadCustomRanks);
+      document.getElementById('btnWarmAllCustomRanks').addEventListener('click', async function () {
+        try {
+          const res = await apiFetch('/api/v1/admin/gtt/custom-ranks/warm', { method: 'POST', body: { app_id: currentAppId() } });
+          showToast('预热完成，已刷新条件数：' + ((res.data && res.data.warmed_conditions) || 0), 'ok');
+        } catch (err) { showToast(err.message, 'err'); }
+      });
+      document.getElementById('btnSaveCustomRank').addEventListener('click', async function () {
+        let cond = {};
+        try { cond = JSON.parse(document.getElementById('crCondition').value || '{}'); }
+        catch (_) { showToast('条件 JSON 格式不合法', 'err'); return; }
+        const body = {
+          app_id: currentAppId(),
+          rank_id: document.getElementById('crRankId').value.trim(),
+          user_id: Number(document.getElementById('crUserId').value),
+          name: document.getElementById('crName').value.trim(),
+          description: document.getElementById('crDesc').value.trim(),
+          remark: document.getElementById('crRemark').value.trim(),
+          sort_weight: Number(document.getElementById('crSortWeight').value || 0),
+          enabled: document.getElementById('crEnabled').checked,
+          allow_date_switch: document.getElementById('crAllowSwitch').checked,
+          start_time: document.getElementById('crStartTime').value.trim(),
+          expire_time: document.getElementById('crExpireTime').value.trim(),
+          condition: cond
+        };
+        if (!body.user_id || !body.name) { showToast('请填写 user_id 与榜单名称', 'err'); return; }
+        try {
+          await apiFetch('/api/v1/admin/gtt/custom-ranks', { method: 'POST', body: body });
+          showToast('定制歌单榜已保存', 'ok');
+          await loadCustomRanks();
+        } catch (err) { showToast(err.message, 'err'); }
+      });
+      document.getElementById('btnResetCustomRankForm').addEventListener('click', function () {
+        document.getElementById('crRankId').value = '';
+        document.getElementById('crName').value = '';
+        document.getElementById('crDesc').value = '';
+        document.getElementById('crRemark').value = '';
+        document.getElementById('crStartTime').value = '';
+        document.getElementById('crExpireTime').value = '';
+      });
+
+      // 客服 / 推广 / 工单按钮
+      document.getElementById('btnLoadKF').addEventListener('click', loadKF);
+      document.getElementById('btnSaveKF').addEventListener('click', async function () {
+        try {
+          await apiFetch('/api/v1/admin/gtt/kf-config', {
+            method: 'POST',
+            body: {
+              app_id: currentAppId(),
+              wx: document.getElementById('kfWx').value.trim(),
+              img: document.getElementById('kfImg').value.trim(),
+              ranking_update_time_text: document.getElementById('kfRankText').value.trim(),
+              ranking_update_hour: Number(document.getElementById('kfRankHour').value || 10)
+            }
+          });
+          showToast('客服配置已保存', 'ok');
+        } catch (err) { showToast(err.message, 'err'); }
+      });
+      document.getElementById('btnLoadPromotions').addEventListener('click', loadPromotions);
+      document.getElementById('btnSavePromotion').addEventListener('click', async function () {
+        let tabs = [];
+        try { tabs = JSON.parse(document.getElementById('promoTabs').value || '[]'); }
+        catch (_) { showToast('Tabs JSON 格式不合法', 'err'); return; }
+        try {
+          await apiFetch('/api/v1/admin/gtt/promotion-configs', {
+            method: 'POST',
+            body: {
+              app_id: currentAppId(),
+              config_name: document.getElementById('promoName').value.trim(),
+              description: document.getElementById('promoDesc').value.trim(),
+              is_default: document.getElementById('promoDefault').checked,
+              is_active: document.getElementById('promoActive').checked,
+              tabs: tabs
+            }
+          });
+          showToast('推广配置已保存', 'ok');
+          await loadPromotions();
+        } catch (err) { showToast(err.message, 'err'); }
+      });
+      document.getElementById('btnLoadTickets').addEventListener('click', loadTickets);
+      document.getElementById('ticketStatusFilter').addEventListener('change', loadTickets);
+
+      // 引擎运维按钮
+      document.querySelectorAll('[data-ops]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          const act = btn.getAttribute('data-ops');
+          if (!window.confirm('确认执行运维操作：' + act + '？')) return;
+          runEngineOps(act, {});
+        });
+      });
+      document.getElementById('btnRebuildIncr').addEventListener('click', function () {
+        runEngineOps('playlist_increment_rebuild', {
+          start_date: document.getElementById('opsStartDate').value.trim(),
+          end_date: document.getElementById('opsEndDate').value.trim()
+        });
+      });
+      document.getElementById('btnVerifyIncr').addEventListener('click', function () {
+        runEngineOps('playlist_increment_verify', { days: Number(document.getElementById('opsVerifyDays').value || 7) });
+      });
+
+      // MCP 令牌管理按钮
+      document.getElementById('btnLoadMcpTokens').addEventListener('click', loadMcpTokens);
+      document.getElementById('btnCreateMcpToken').addEventListener('click', async function () {
+        const name = document.getElementById('mcpTokenName').value.trim();
+        if (!name) { showToast('请输入令牌名称', 'err'); return; }
+        const scopes = [];
+        if (document.getElementById('mcpScopeRead').checked) scopes.push('read');
+        if (document.getElementById('mcpScopeDraft').checked) scopes.push('write:draft');
+        if (document.getElementById('mcpScopeRelease').checked) scopes.push('release');
+        if (scopes.length === 0) { showToast('请至少选择一个作用域', 'err'); return; }
+        try {
+          const res = await apiFetch('/api/v1/admin/mcp-tokens', {
+            method: 'POST',
+            body: { name: name, scopes: scopes }
+          });
+          const rawToken = (res.data && res.data.token) || '';
+          const mcpURL = window.location.origin + '/api/v1/mcp';
+          const cfg = {
+            mcpServers: {
+              hot_keyword_mini_ops: {
+                url: mcpURL,
+                headers: {
+                  'X-MCP-Key': rawToken
+                }
+              }
+            }
+          };
+          document.getElementById('mcpCreatedBox').textContent = JSON.stringify(cfg, null, 2);
+          document.getElementById('mcpTokenName').value = '';
+          showToast('MCP 令牌签发成功，请立即复制保存', 'ok');
+          await loadMcpTokens();
+        } catch (err) { showToast(err.message, 'err'); }
+      });
+      document.getElementById('btnCopyMcpConfig').addEventListener('click', async function () {
+        const text = document.getElementById('mcpCreatedBox').textContent || '';
+        if (!text || text.indexOf('X-MCP-Key') === -1) { showToast('请先签发令牌后再复制', 'err'); return; }
+        try {
+          await navigator.clipboard.writeText(text);
+          showToast('已复制到剪贴板', 'ok');
+        } catch (_) {
+          showToast('复制失败，请手动选中复制', 'err');
+        }
+      });
+
+      boot();
+    })();
+  </script>
+</body>
+</html>
