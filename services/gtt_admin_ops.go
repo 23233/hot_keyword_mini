@@ -9,8 +9,10 @@ import (
 	"hot_keyword/db"
 	"hot_keyword/models"
 	"log"
+	"math"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -18,6 +20,43 @@ import (
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
+
+// gttOrderedAccessNames 歌推推 5 大功能权限点固定展示顺序。
+var gttOrderedAccessNames = []string{
+	models.GTTAccessArtistDataAnalysis,
+	models.GTTAccessUserPlaylistDataAnalysis,
+	models.GTTAccessSongSourceAnalysis,
+	models.GTTAccessSongTrendDetail,
+	models.GTTAccessArtistShield,
+}
+
+// GTTAdminUserSummary 运营后台通用客户身份摘要（内嵌于各业务列表，取代裸 user_id 展示）。
+type GTTAdminUserSummary struct {
+	// 本地用户 ID。
+	UserID int64 `json:"user_id"`
+	// 用户昵称。
+	NickName string `json:"nick_name"`
+	// 绑定手机号。
+	PhoneNumber string `json:"phone_number"`
+	// 面向运营的友好主显示名（优先昵称，其次手机号，兜底“客户 #ID”）。
+	DisplayName string `json:"display_name"`
+	// 当前 VIP 是否有效。
+	IsVIP bool `json:"is_vip"`
+	// VIP 运营状态：active（有效）/ expiring（7天内到期）/ expired（已过期）/ none（未开通）。
+	VIPStatus string `json:"vip_status"`
+	// VIP 剩余有效天数（已过期或未开通时为 0）。
+	VIPDaysLeft int `json:"vip_days_left"`
+	// VIP 到期时间。
+	VIPExpireTime *time.Time `json:"vip_expire_time,omitempty"`
+	// 当前生效的功能权限点列表。
+	ActiveAccess []string `json:"active_access"`
+	// 历史已过期或已撤销的功能权限点列表。
+	ExpiredAccess []string `json:"expired_access,omitempty"`
+	// 单曲溯源剩余次数。
+	SongTraceBalance int64 `json:"song_trace_balance"`
+	// 歌单导出剩余次数。
+	PlaylistExportBalance int64 `json:"playlist_export_balance"`
+}
 
 // GTTAdminUserSearchItem 运营后台用户搜索列表项。
 type GTTAdminUserSearchItem struct {
@@ -27,6 +66,8 @@ type GTTAdminUserSearchItem struct {
 	AppID string `json:"app_id"`
 	// 用户昵称。
 	NickName string `json:"nick_name"`
+	// 面向运营的友好主显示名。
+	DisplayName string `json:"display_name"`
 	// 绑定手机号。
 	PhoneNumber string `json:"phone_number"`
 	// 微信 OpenID。
@@ -35,16 +76,140 @@ type GTTAdminUserSearchItem struct {
 	LegacyUID string `json:"legacy_uid,omitempty"`
 	// 当前 VIP 是否有效。
 	IsVIP bool `json:"is_vip"`
+	// VIP 运营状态：active / expiring / expired / none。
+	VIPStatus string `json:"vip_status"`
+	// VIP 剩余天数。
+	VIPDaysLeft int `json:"vip_days_left"`
 	// VIP 到期时间。
 	VIPExpireTime *time.Time `json:"vip_expire_time,omitempty"`
 	// 当前生效的权限点名称列表。
 	ActiveAccess []string `json:"active_access"`
+	// 历史已过期或已撤销的权限点名称列表。
+	ExpiredAccess []string `json:"expired_access,omitempty"`
 	// 单曲溯源剩余次数。
 	SongTraceBalance int64 `json:"song_trace_balance"`
 	// 歌单导出剩余次数。
 	PlaylistExportBalance int64 `json:"playlist_export_balance"`
 	// 注册时间。
 	CreatedAt time.Time `json:"created_at"`
+}
+
+// GTTAdminUserSearchResult 运营后台客户检索分页与计数封装。
+type GTTAdminUserSearchResult struct {
+	// 当前筛选命中的客户列表。
+	Items []GTTAdminUserSearchItem `json:"items"`
+	// 命中总人数（不受单页 limit 截断）。
+	Total int `json:"total"`
+	// 生效的筛选分组名称。
+	Filter string `json:"filter"`
+}
+
+// GTTAdminOverview 歌推推租户全局运营概览指标。
+type GTTAdminOverview struct {
+	// 租户总注册用户数。
+	TotalUsers int64 `json:"total_users"`
+	// 已绑定手机号用户数。
+	BoundPhoneUsers int64 `json:"bound_phone_users"`
+	// 核心付费/有权益客户数（含有效/历史 VIP、有效/历史权限或有配额余额）。
+	PayingUsers int64 `json:"paying_users"`
+	// 当前生效 VIP 客户数。
+	ActiveVIPUsers int64 `json:"active_vip_users"`
+	// 7 天内即将到期 VIP 客户数。
+	ExpiringVIPUsers int64 `json:"expiring_vip_users"`
+	// 历史已过期 VIP 客户数。
+	ExpiredVIPUsers int64 `json:"expired_vip_users"`
+	// 拥有任意生效功能权限的客户数。
+	ActiveAccessUsers int64 `json:"active_access_users"`
+	// 拥有单次配额余额（>0）的客户数。
+	HasQuotaUsers int64 `json:"has_quota_users"`
+	// 待处理歌单联系工单数。
+	PendingTickets int64 `json:"pending_tickets"`
+	// 全部歌单联系工单数。
+	TotalTickets int64 `json:"total_tickets"`
+	// 当前真正生效中的歌手盾目标数（权限有效且已启用）。
+	ActiveShieldTargets int64 `json:"active_shield_targets"`
+	// 生效中但 Cookie 异常需紧急处理的歌手盾目标数。
+	CookieAlertShieldTargets int64 `json:"cookie_alert_shield_targets"`
+	// 历史已停用或权限已过期的歌手盾目标数。
+	InactiveShieldTargets int64 `json:"inactive_shield_targets"`
+	// 歌手盾目标总数。
+	TotalShieldTargets int64 `json:"total_shield_targets"`
+	// 当前生效中的定制歌单榜数。
+	ActiveCustomRanks int64 `json:"active_custom_ranks"`
+	// 历史已过期/未开始/已停用的定制歌单榜数。
+	InactiveCustomRanks int64 `json:"inactive_custom_ranks"`
+	// 定制歌单榜总数。
+	TotalCustomRanks int64 `json:"total_custom_ranks"`
+}
+
+// GTTAdminArtistShieldTargetItem 附带客户身份摘要与真实生效状态的歌手盾目标列表项。
+type GTTAdminArtistShieldTargetItem struct {
+	models.GTTArtistShieldTarget
+	// 归属客户身份摘要。
+	UserSummary *GTTAdminUserSummary `json:"user_summary"`
+	// 真实业务状态：active / cookie_expired / access_expired / disabled。
+	EffectiveStatus string `json:"effective_status"`
+	// 真实业务状态中文标签。
+	EffectiveStatusLabel string `json:"effective_status_label"`
+	// 归属客户当前是否拥有有效的歌手盾功能权限。
+	ShieldAccessActive bool `json:"shield_access_active"`
+	// 归属客户的歌手盾权限到期时间（若存在）。
+	ShieldAccessExpireTime *time.Time `json:"shield_access_expire_time,omitempty"`
+}
+
+// GTTAdminArtistShieldTargetListResult 歌手盾托管列表与分态统计封装。
+type GTTAdminArtistShieldTargetListResult struct {
+	// 筛选后的列表项。
+	Items []GTTAdminArtistShieldTargetItem `json:"items"`
+	// 当前生效中目标数（含生效但 Cookie 异常）。
+	ActiveCount int `json:"active_count"`
+	// 历史停用或权限已过期目标数。
+	InactiveCount int `json:"inactive_count"`
+	// Cookie 异常告警目标数。
+	CookieAlertCount int `json:"cookie_alert_count"`
+	// 总条数。
+	TotalCount int `json:"total_count"`
+}
+
+// GTTAdminCustomRankItem 附带客户身份摘要与有效状态的定制歌单榜列表项。
+type GTTAdminCustomRankItem struct {
+	models.GTTCustomPlaylistRank
+	// 归属客户身份摘要。
+	UserSummary *GTTAdminUserSummary `json:"user_summary"`
+	// 实时有效状态：valid / not_started / expired / disabled。
+	EffectiveStatus string `json:"effective_status"`
+	// 实时有效状态中文标签。
+	EffectiveStatusLabel string `json:"effective_status_label"`
+	// 距离到期剩余天数（无到期时间或已过期时为 0）。
+	DaysLeft int `json:"days_left"`
+}
+
+// GTTAdminCustomRankListResult 定制歌单榜列表与分态统计封装。
+type GTTAdminCustomRankListResult struct {
+	// 筛选后的列表项。
+	Items []GTTAdminCustomRankItem `json:"items"`
+	// 生效中榜单数。
+	ActiveCount int `json:"active_count"`
+	// 非生效（已过期/未开始/已停用）榜单数。
+	InactiveCount int `json:"inactive_count"`
+	// 总条数。
+	TotalCount int `json:"total_count"`
+}
+
+// GTTAdminContactTicketItem 附带客户身份摘要的歌单联系工单列表项。
+type GTTAdminContactTicketItem struct {
+	models.GTTPlaylistContactTicket
+	// 兼容别名字段，确保前后端统一读取歌单 ID。
+	PlaylistIDCompat string `json:"playlist_id"`
+	// 提单客户身份摘要。
+	UserSummary *GTTAdminUserSummary `json:"user_summary"`
+}
+
+// GTTAdminQuotaLedgerItem 附带客户身份摘要的单次配额变动流水项。
+type GTTAdminQuotaLedgerItem struct {
+	models.GTTQuotaLedger
+	// 归属客户身份摘要。
+	UserSummary *GTTAdminUserSummary `json:"user_summary"`
 }
 
 // GTTAdminUserBasic 运营后台用户基础资料。
@@ -114,8 +279,343 @@ func ComputeGTTExtendWindow(existingStart, existingExpire *time.Time, extendDays
 	return nowCST, nowCST.AddDate(0, 0, extendDays)
 }
 
-// SearchGTTAdminUsers 按手机号、本地 UserID、OpenID、昵称或历史 UID 检索租户用户并聚合关键权益摘要。
+// FormatGTTAdminUserDisplayName 生成面向运营人员的友好客户称呼（优先昵称，其次手机号，兜底“客户 #ID”）。
+func FormatGTTAdminUserDisplayName(nickName, phone string, userID int64) string {
+	if n := strings.TrimSpace(nickName); n != "" {
+		return n
+	}
+	if p := strings.TrimSpace(phone); p != "" {
+		return p
+	}
+	if userID > 0 {
+		return fmt.Sprintf("客户 #%d", userID)
+	}
+	return "未命名客户"
+}
+
+// ComputeGTTDaysLeft 计算距离到期时间的剩余天数（向上取整，已过期或空值返回 0）。
+func ComputeGTTDaysLeft(expire *time.Time, now time.Time) int {
+	if expire == nil || expire.IsZero() || !expire.After(now) {
+		return 0
+	}
+	days := int(math.Ceil(expire.Sub(now).Hours() / 24.0))
+	if days < 1 {
+		days = 1
+	}
+	return days
+}
+
+// ComputeGTTVIPDisplayStatus 计算面向运营的 VIP 状态（active/expiring/expired/none）及剩余天数。
+func ComputeGTTVIPDisplayStatus(isActive bool, expire *time.Time, now time.Time) (string, int) {
+	if isActive {
+		days := ComputeGTTDaysLeft(expire, now)
+		if days <= 7 {
+			return "expiring", days
+		}
+		return "active", days
+	}
+	if expire != nil && !expire.IsZero() && now.After(*expire) {
+		return "expired", 0
+	}
+	return "none", 0
+}
+
+// ComputeGTTArtistShieldEffectiveStatus 结合配置开关、客户歌手盾权限有效期与 Cookie 健康度计算真实业务状态。
+func ComputeGTTArtistShieldEffectiveStatus(target models.GTTArtistShieldTarget, shieldAccessActive bool) (status, label string, isEffective bool) {
+	if !target.Enabled {
+		return "disabled", "已手动停用", false
+	}
+	if !shieldAccessActive {
+		return "access_expired", "权限已过期（未生效）", false
+	}
+	if strings.ToLower(strings.TrimSpace(target.CookieStatus)) != "active" {
+		return "cookie_expired", "Cookie 异常", true
+	}
+	return "active", "监控生效中", true
+}
+
+// ComputeGTTCustomRankEffectiveStatus 计算定制歌单榜实时有效状态、中文文案及距离到期剩余天数。
+func ComputeGTTCustomRankEffectiveStatus(rank models.GTTCustomPlaylistRank, now time.Time) (status, label string, isEffective bool, daysLeft int) {
+	st, ok := rank.StatusAt(now)
+	switch st {
+	case "valid":
+		return "valid", "生效中", ok, ComputeGTTDaysLeft(rank.ExpireTime, now)
+	case "not_started":
+		return "not_started", "未开始", ok, ComputeGTTDaysLeft(rank.ExpireTime, now)
+	case "expired":
+		return "expired", "已过期", ok, 0
+	default:
+		return "disabled", "已停用", ok, 0
+	}
+}
+
+// gttAdminUserBatchBundle 批量客户摘要聚合结果（同时携带历史 UID 与歌手盾权限到期信息，零 N+1）。
+type gttAdminUserBatchBundle struct {
+	Summaries         map[int64]*GTTAdminUserSummary
+	LegacyUIDs        map[int64]string
+	ShieldAccessValid map[int64]bool
+	ShieldAccessExp   map[int64]*time.Time
+}
+
+// batchBuildGTTAdminUserSummaries 一次批量查询并组装指定 userIDs 的完整运营客户身份摘要。
+func batchBuildGTTAdminUserSummaries(appID string, userIDs []int64, now time.Time) *gttAdminUserBatchBundle {
+	bundle := &gttAdminUserBatchBundle{
+		Summaries:         map[int64]*GTTAdminUserSummary{},
+		LegacyUIDs:        map[int64]string{},
+		ShieldAccessValid: map[int64]bool{},
+		ShieldAccessExp:   map[int64]*time.Time{},
+	}
+	cleanAppID := strings.TrimSpace(appID)
+	if db.DB == nil || cleanAppID == "" || len(userIDs) == 0 {
+		return bundle
+	}
+
+	// 去重 userIDs
+	seen := make(map[int64]struct{}, len(userIDs))
+	uniqIDs := make([]int64, 0, len(userIDs))
+	for _, uid := range userIDs {
+		if uid <= 0 {
+			continue
+		}
+		if _, ok := seen[uid]; !ok {
+			seen[uid] = struct{}{}
+			uniqIDs = append(uniqIDs, uid)
+		}
+	}
+	if len(uniqIDs) == 0 {
+		return bundle
+	}
+
+	var users []models.User
+	_ = db.DB.Where("app_id = ? AND id IN ?", cleanAppID, uniqIDs).Find(&users).Error
+	userMap := make(map[int64]models.User, len(users))
+	for _, u := range users {
+		userMap[u.ID] = u
+	}
+
+	var vips []models.GTTUserVIP
+	_ = db.DB.Where("app_id = ? AND user_id IN ?", cleanAppID, uniqIDs).Find(&vips).Error
+	vipMap := make(map[int64]models.GTTUserVIP, len(vips))
+	for _, v := range vips {
+		vipMap[v.UserID] = v
+	}
+
+	var links []models.UpstreamUserLink
+	_ = db.DB.Where("app_id = ? AND upstream = ? AND user_id IN ?", cleanAppID, "gtt_analytics", uniqIDs).Find(&links).Error
+	linkMap := make(map[int64]models.UpstreamUserLink, len(links))
+	for _, l := range links {
+		linkMap[l.UserID] = l
+		bundle.LegacyUIDs[l.UserID] = l.UpstreamUID
+	}
+
+	var grants []models.GTTUserAccessGrant
+	_ = db.DB.Where("app_id = ? AND user_id IN ?", cleanAppID, uniqIDs).Order("id ASC").Find(&grants).Error
+	grantMap := make(map[int64]map[string]models.GTTUserAccessGrant, len(uniqIDs))
+	for _, g := range grants {
+		if grantMap[g.UserID] == nil {
+			grantMap[g.UserID] = map[string]models.GTTUserAccessGrant{}
+		}
+		grantMap[g.UserID][strings.TrimSpace(g.AccessName)] = g
+	}
+
+	var accounts []models.GTTQuotaAccount
+	_ = db.DB.Where("app_id = ? AND user_id IN ?", cleanAppID, uniqIDs).Find(&accounts).Error
+	quotaMap := make(map[int64]map[string]int64, len(uniqIDs))
+	for _, acc := range accounts {
+		if quotaMap[acc.UserID] == nil {
+			quotaMap[acc.UserID] = map[string]int64{}
+		}
+		quotaMap[acc.UserID][acc.Ability] = acc.Balance
+	}
+
+	for _, uid := range uniqIDs {
+		u := userMap[uid]
+		isVIP := false
+		var vipExp *time.Time
+		if v, ok := vipMap[uid]; ok {
+			isVIP = v.IsActiveAt(now)
+			vipExp = v.VIPExpireTime
+		} else if l, ok := linkMap[uid]; ok {
+			// 与 GetGTTUserEntitlementSnapshot 保持完全一致的过渡兜底口径
+			isVIP = l.IsVIP && l.VIPExpireAt != nil && !l.VIPExpireAt.IsZero() && !now.After(*l.VIPExpireAt)
+			vipExp = l.VIPExpireAt
+		}
+		vipStatus, vipDaysLeft := ComputeGTTVIPDisplayStatus(isVIP, vipExp, now)
+
+		activeAccess := make([]string, 0)
+		expiredAccess := make([]string, 0)
+		uGrants := grantMap[uid]
+		for _, accName := range gttOrderedAccessNames {
+			g, exists := uGrants[accName]
+			if !exists {
+				continue
+			}
+			if g.IsActiveAt(now) {
+				activeAccess = append(activeAccess, accName)
+				if accName == models.GTTAccessArtistShield {
+					bundle.ShieldAccessValid[uid] = true
+					bundle.ShieldAccessExp[uid] = g.ExpireTime
+				}
+			} else {
+				expiredAccess = append(expiredAccess, accName)
+				if accName == models.GTTAccessArtistShield {
+					bundle.ShieldAccessExp[uid] = g.ExpireTime
+				}
+			}
+		}
+
+		bundle.Summaries[uid] = &GTTAdminUserSummary{
+			UserID:                uid,
+			NickName:              u.NickName,
+			PhoneNumber:           u.PhoneNumber,
+			DisplayName:           FormatGTTAdminUserDisplayName(u.NickName, u.PhoneNumber, uid),
+			IsVIP:                 isVIP,
+			VIPStatus:             vipStatus,
+			VIPDaysLeft:           vipDaysLeft,
+			VIPExpireTime:         vipExp,
+			ActiveAccess:          activeAccess,
+			ExpiredAccess:         expiredAccess,
+			SongTraceBalance:      quotaMap[uid][models.GTTAbilitySongTraceReport],
+			PlaylistExportBalance: quotaMap[uid][models.GTTAbilityPlaylistExport],
+		}
+	}
+	return bundle
+}
+
+// GetGTTAdminOverview 汇总租户全局运营 KPI（有效 VIP、临期提醒、权限客户、待办工单、生效中歌手盾/定制榜）。
+func GetGTTAdminOverview(appID string) (*GTTAdminOverview, error) {
+	if db.DB == nil {
+		return nil, errors.New("数据库未初始化")
+	}
+	cleanAppID := strings.TrimSpace(appID)
+	if cleanAppID == "" {
+		return nil, domainError("INVALID_ARGUMENT", "app_id 不能为空")
+	}
+	now := time.Now()
+	ov := &GTTAdminOverview{}
+
+	_ = db.DB.Model(&models.User{}).Where("app_id = ?", cleanAppID).Count(&ov.TotalUsers).Error
+	_ = db.DB.Model(&models.User{}).Where("app_id = ? AND phone_number <> ''", cleanAppID).Count(&ov.BoundPhoneUsers).Error
+
+	// 聚合 VIP / 权限 / 配额关联的客户集合
+	payingSet := map[int64]struct{}{}
+	activeAccessSet := map[int64]struct{}{}
+	hasQuotaSet := map[int64]struct{}{}
+	shieldValidSet := map[int64]bool{}
+
+	var vips []models.GTTUserVIP
+	_ = db.DB.Where("app_id = ?", cleanAppID).Find(&vips).Error
+	vipSeen := map[int64]bool{}
+	for _, v := range vips {
+		vipSeen[v.UserID] = true
+		active := v.IsActiveAt(now)
+		st, _ := ComputeGTTVIPDisplayStatus(active, v.VIPExpireTime, now)
+		switch st {
+		case "active":
+			ov.ActiveVIPUsers++
+			payingSet[v.UserID] = struct{}{}
+		case "expiring":
+			ov.ActiveVIPUsers++
+			ov.ExpiringVIPUsers++
+			payingSet[v.UserID] = struct{}{}
+		case "expired":
+			ov.ExpiredVIPUsers++
+			payingSet[v.UserID] = struct{}{}
+		}
+	}
+
+	// 过渡兜底：检查未建档 gtt_user_vips 但 upstream_user_links 标记 VIP 的用户
+	var links []models.UpstreamUserLink
+	_ = db.DB.Where("app_id = ? AND upstream = ? AND is_vip = ?", cleanAppID, "gtt_analytics", true).Find(&links).Error
+	for _, l := range links {
+		if vipSeen[l.UserID] {
+			continue
+		}
+		active := l.VIPExpireAt != nil && !l.VIPExpireAt.IsZero() && !now.After(*l.VIPExpireAt)
+		st, _ := ComputeGTTVIPDisplayStatus(active, l.VIPExpireAt, now)
+		switch st {
+		case "active":
+			ov.ActiveVIPUsers++
+			payingSet[l.UserID] = struct{}{}
+		case "expiring":
+			ov.ActiveVIPUsers++
+			ov.ExpiringVIPUsers++
+			payingSet[l.UserID] = struct{}{}
+		case "expired":
+			ov.ExpiredVIPUsers++
+			payingSet[l.UserID] = struct{}{}
+		}
+	}
+
+	var grants []models.GTTUserAccessGrant
+	_ = db.DB.Where("app_id = ?", cleanAppID).Find(&grants).Error
+	for _, g := range grants {
+		payingSet[g.UserID] = struct{}{}
+		if g.IsActiveAt(now) {
+			activeAccessSet[g.UserID] = struct{}{}
+			if strings.TrimSpace(g.AccessName) == models.GTTAccessArtistShield {
+				shieldValidSet[g.UserID] = true
+			}
+		}
+	}
+
+	var accounts []models.GTTQuotaAccount
+	_ = db.DB.Where("app_id = ? AND balance > 0", cleanAppID).Find(&accounts).Error
+	for _, acc := range accounts {
+		hasQuotaSet[acc.UserID] = struct{}{}
+		payingSet[acc.UserID] = struct{}{}
+	}
+
+	ov.ActiveAccessUsers = int64(len(activeAccessSet))
+	ov.HasQuotaUsers = int64(len(hasQuotaSet))
+	ov.PayingUsers = int64(len(payingSet))
+
+	// 工单统计
+	_ = db.DB.Model(&models.GTTPlaylistContactTicket{}).Where("app_id = ?", cleanAppID).Count(&ov.TotalTickets).Error
+	_ = db.DB.Model(&models.GTTPlaylistContactTicket{}).Where("app_id = ? AND status = ?", cleanAppID, "pending").Count(&ov.PendingTickets).Error
+
+	// 歌手盾目标按真实生效状态统计
+	var targets []models.GTTArtistShieldTarget
+	_ = db.DB.Where("app_id = ?", cleanAppID).Find(&targets).Error
+	ov.TotalShieldTargets = int64(len(targets))
+	for _, t := range targets {
+		st, _, isEff := ComputeGTTArtistShieldEffectiveStatus(t, shieldValidSet[t.UserID])
+		if isEff {
+			ov.ActiveShieldTargets++
+			if st == "cookie_expired" {
+				ov.CookieAlertShieldTargets++
+			}
+		} else {
+			ov.InactiveShieldTargets++
+		}
+	}
+
+	// 定制歌单榜按实时状态统计
+	var ranks []models.GTTCustomPlaylistRank
+	_ = db.DB.Where("app_id = ?", cleanAppID).Find(&ranks).Error
+	ov.TotalCustomRanks = int64(len(ranks))
+	for _, r := range ranks {
+		if _, ok := r.StatusAt(now); ok {
+			ov.ActiveCustomRanks++
+		} else {
+			ov.InactiveCustomRanks++
+		}
+	}
+
+	return ov, nil
+}
+
+// SearchGTTAdminUsers 按手机号、本地 UserID、OpenID、昵称或历史 UID 检索租户用户并聚合关键权益摘要（保持 MCP 签名兼容）。
 func SearchGTTAdminUsers(appID, keyword string, limit int) ([]GTTAdminUserSearchItem, error) {
+	res, err := SearchGTTAdminUsersWithOptions(appID, keyword, "all", limit)
+	if err != nil {
+		return nil, err
+	}
+	return res.Items, nil
+}
+
+// SearchGTTAdminUsersWithOptions 支持按运营客户分组筛选（paying/vip/vip_expiring/vip_expired/has_access/has_quota/bound_phone/all）与关键词检索。
+func SearchGTTAdminUsersWithOptions(appID, keyword, filter string, limit int) (*GTTAdminUserSearchResult, error) {
 	if db.DB == nil {
 		return nil, errors.New("数据库未初始化")
 	}
@@ -123,14 +623,22 @@ func SearchGTTAdminUsers(appID, keyword string, limit int) ([]GTTAdminUserSearch
 	if cleanAppID == "" {
 		return nil, errors.New("app_id 不能为空")
 	}
-	if limit <= 0 || limit > 100 {
-		limit = 30
+	if limit <= 0 || limit > 200 {
+		limit = 50
 	}
 	kw := strings.TrimSpace(keyword)
+	cleanFilter := strings.ToLower(strings.TrimSpace(filter))
+	if cleanFilter == "" {
+		cleanFilter = "all"
+	}
+	now := time.Now()
 
+	// 先构建基础用户查询（支持按手机号/昵称/OpenID/UserID/历史 UID 检索）
 	q := db.DB.Model(&models.User{}).Where("app_id = ?", cleanAppID)
+	if cleanFilter == "bound_phone" {
+		q = q.Where("phone_number <> ''")
+	}
 	if kw != "" {
-		// 同步检索 upstream_user_links.upstream_uid 命中的用户 ID，便于用老 UID 查询
 		var linkUserIDs []int64
 		_ = db.DB.Model(&models.UpstreamUserLink{}).
 			Where("app_id = ? AND upstream = ? AND upstream_uid = ?", cleanAppID, "gtt_analytics", kw).
@@ -152,71 +660,391 @@ func SearchGTTAdminUsers(appID, keyword string, limit int) ([]GTTAdminUserSearch
 		}
 	}
 
-	var users []models.User
-	if err := q.Order("id DESC").Limit(limit).Find(&users).Error; err != nil {
-		return nil, fmt.Errorf("查询用户列表失败: %w", err)
-	}
-	if len(users) == 0 {
-		return []GTTAdminUserSearchItem{}, nil
+	// 若按权益/付费分组筛选，先在权益表收窄候选 user_id 集合，避免在大表全扫
+	isEntitlementFilter := cleanFilter == "paying" || cleanFilter == "vip" || cleanFilter == "vip_expiring" ||
+		cleanFilter == "vip_expired" || cleanFilter == "has_access" || cleanFilter == "has_quota" ||
+		strings.HasPrefix(cleanFilter, "access:")
+	if isEntitlementFilter {
+		candSet := map[int64]struct{}{}
+		addIDs := func(ids []int64) {
+			for _, id := range ids {
+				if id > 0 {
+					candSet[id] = struct{}{}
+				}
+			}
+		}
+		if cleanFilter == "paying" || cleanFilter == "vip" || cleanFilter == "vip_expiring" || cleanFilter == "vip_expired" {
+			var ids []int64
+			_ = db.DB.Model(&models.GTTUserVIP{}).Where("app_id = ?", cleanAppID).Pluck("user_id", &ids).Error
+			addIDs(ids)
+			var linkIDs []int64
+			_ = db.DB.Model(&models.UpstreamUserLink{}).Where("app_id = ? AND upstream = ? AND is_vip = ?", cleanAppID, "gtt_analytics", true).Pluck("user_id", &linkIDs).Error
+			addIDs(linkIDs)
+		}
+		if cleanFilter == "paying" || cleanFilter == "has_access" || strings.HasPrefix(cleanFilter, "access:") {
+			var ids []int64
+			gq := db.DB.Model(&models.GTTUserAccessGrant{}).Where("app_id = ?", cleanAppID)
+			if strings.HasPrefix(cleanFilter, "access:") {
+				gq = gq.Where("access_name = ?", strings.TrimPrefix(cleanFilter, "access:"))
+			}
+			_ = gq.Pluck("user_id", &ids).Error
+			addIDs(ids)
+		}
+		if cleanFilter == "paying" || cleanFilter == "has_quota" {
+			var ids []int64
+			_ = db.DB.Model(&models.GTTQuotaAccount{}).Where("app_id = ? AND balance > 0", cleanAppID).Pluck("user_id", &ids).Error
+			addIDs(ids)
+		}
+		if len(candSet) == 0 {
+			return &GTTAdminUserSearchResult{Items: []GTTAdminUserSearchItem{}, Total: 0, Filter: cleanFilter}, nil
+		}
+		candIDs := make([]int64, 0, len(candSet))
+		for id := range candSet {
+			candIDs = append(candIDs, id)
+		}
+		q = q.Where("id IN ?", candIDs)
 	}
 
+	var users []models.User
+	if isEntitlementFilter {
+		// 权益候选人数通常不大，拉全量后做精准状态判定与运营价值排序，再按 limit 截断
+		if err := q.Order("id DESC").Limit(1000).Find(&users).Error; err != nil {
+			return nil, fmt.Errorf("查询用户列表失败: %w", err)
+		}
+	} else {
+		var totalCount int64
+		_ = q.Count(&totalCount).Error
+		if err := q.Order("id DESC").Limit(limit).Find(&users).Error; err != nil {
+			return nil, fmt.Errorf("查询用户列表失败: %w", err)
+		}
+		if len(users) == 0 {
+			return &GTTAdminUserSearchResult{Items: []GTTAdminUserSearchItem{}, Total: int(totalCount), Filter: cleanFilter}, nil
+		}
+		userIDs := make([]int64, 0, len(users))
+		for _, u := range users {
+			userIDs = append(userIDs, u.ID)
+		}
+		bundle := batchBuildGTTAdminUserSummaries(cleanAppID, userIDs, now)
+		items := make([]GTTAdminUserSearchItem, 0, len(users))
+		for _, u := range users {
+			sum := bundle.Summaries[u.ID]
+			items = append(items, buildGTTAdminUserSearchItem(u, sum, bundle.LegacyUIDs[u.ID]))
+		}
+		return &GTTAdminUserSearchResult{Items: items, Total: int(totalCount), Filter: cleanFilter}, nil
+	}
+
+	if len(users) == 0 {
+		return &GTTAdminUserSearchResult{Items: []GTTAdminUserSearchItem{}, Total: 0, Filter: cleanFilter}, nil
+	}
 	userIDs := make([]int64, 0, len(users))
 	for _, u := range users {
 		userIDs = append(userIDs, u.ID)
 	}
+	bundle := batchBuildGTTAdminUserSummaries(cleanAppID, userIDs, now)
 
-	// 批量查询历史 UID 映射与配额余额，避免列表 N+1 查询膨胀
-	legacyUIDMap := map[int64]string{}
-	var links []models.UpstreamUserLink
-	_ = db.DB.Where("app_id = ? AND upstream = ? AND user_id IN ?", cleanAppID, "gtt_analytics", userIDs).Find(&links).Error
-	for _, l := range links {
-		legacyUIDMap[l.UserID] = l.UpstreamUID
-	}
-
-	quotaMap := map[int64]map[string]int64{}
-	var accounts []models.GTTQuotaAccount
-	_ = db.DB.Where("app_id = ? AND user_id IN ?", cleanAppID, userIDs).Find(&accounts).Error
-	for _, acc := range accounts {
-		if quotaMap[acc.UserID] == nil {
-			quotaMap[acc.UserID] = map[string]int64{}
-		}
-		quotaMap[acc.UserID][acc.Ability] = acc.Balance
-	}
-
-	items := make([]GTTAdminUserSearchItem, 0, len(users))
+	filtered := make([]GTTAdminUserSearchItem, 0, len(users))
 	for _, u := range users {
-		snap, _ := GetGTTUserEntitlementSnapshot(cleanAppID, u.ID)
-		activeList := make([]string, 0)
-		isVIP := false
-		var vipExp *time.Time
-		if snap != nil {
-			isVIP = snap.IsVIP
-			vipExp = snap.VIPExpireTime
-			for _, accName := range []string{
-				models.GTTAccessArtistDataAnalysis,
-				models.GTTAccessUserPlaylistDataAnalysis,
-				models.GTTAccessSongSourceAnalysis,
-				models.GTTAccessSongTrendDetail,
-				models.GTTAccessArtistShield,
-			} {
-				if snap.ActiveAccess[accName] {
-					activeList = append(activeList, accName)
+		sum := bundle.Summaries[u.ID]
+		if sum == nil {
+			continue
+		}
+		matched := false
+		switch {
+		case cleanFilter == "paying":
+			matched = sum.VIPStatus != "none" || len(sum.ActiveAccess) > 0 || len(sum.ExpiredAccess) > 0 ||
+				sum.SongTraceBalance > 0 || sum.PlaylistExportBalance > 0
+		case cleanFilter == "vip":
+			matched = sum.IsVIP
+		case cleanFilter == "vip_expiring":
+			matched = sum.VIPStatus == "expiring"
+		case cleanFilter == "vip_expired":
+			matched = sum.VIPStatus == "expired"
+		case cleanFilter == "has_access":
+			matched = len(sum.ActiveAccess) > 0
+		case cleanFilter == "has_quota":
+			matched = sum.SongTraceBalance > 0 || sum.PlaylistExportBalance > 0
+		case strings.HasPrefix(cleanFilter, "access:"):
+			targetAcc := strings.TrimPrefix(cleanFilter, "access:")
+			for _, a := range sum.ActiveAccess {
+				if a == targetAcc {
+					matched = true
+					break
 				}
 			}
+		default:
+			matched = true
 		}
-		items = append(items, GTTAdminUserSearchItem{
-			UserID:                u.ID,
-			AppID:                 u.AppID,
-			NickName:              u.NickName,
-			PhoneNumber:           u.PhoneNumber,
-			WechatOpenID:          u.WechatOpenID,
-			LegacyUID:             legacyUIDMap[u.ID],
-			IsVIP:                 isVIP,
-			VIPExpireTime:         vipExp,
-			ActiveAccess:          activeList,
-			SongTraceBalance:      quotaMap[u.ID][models.GTTAbilitySongTraceReport],
-			PlaylistExportBalance: quotaMap[u.ID][models.GTTAbilityPlaylistExport],
-			CreatedAt:             u.CreatedAt,
+		if matched {
+			filtered = append(filtered, buildGTTAdminUserSearchItem(u, sum, bundle.LegacyUIDs[u.ID]))
+		}
+	}
+
+	// 按运营优先级排序：临期 VIP > 有效 VIP > 有有效权限 > 有配额余额 > 历史过期，同类按快到期优先/ID 倒序
+	sort.SliceStable(filtered, func(i, j int) bool {
+		pi := gttAdminUserSortPriority(filtered[i])
+		pj := gttAdminUserSortPriority(filtered[j])
+		if pi != pj {
+			return pi < pj
+		}
+		if filtered[i].IsVIP && filtered[j].IsVIP && filtered[i].VIPExpireTime != nil && filtered[j].VIPExpireTime != nil {
+			if !filtered[i].VIPExpireTime.Equal(*filtered[j].VIPExpireTime) {
+				return filtered[i].VIPExpireTime.Before(*filtered[j].VIPExpireTime)
+			}
+		}
+		return filtered[i].UserID > filtered[j].UserID
+	})
+
+	total := len(filtered)
+	if len(filtered) > limit {
+		filtered = filtered[:limit]
+	}
+	return &GTTAdminUserSearchResult{
+		Items:  filtered,
+		Total:  total,
+		Filter: cleanFilter,
+	}, nil
+}
+
+func buildGTTAdminUserSearchItem(u models.User, sum *GTTAdminUserSummary, legacyUID string) GTTAdminUserSearchItem {
+	item := GTTAdminUserSearchItem{
+		UserID:       u.ID,
+		AppID:        u.AppID,
+		NickName:     u.NickName,
+		DisplayName:  FormatGTTAdminUserDisplayName(u.NickName, u.PhoneNumber, u.ID),
+		PhoneNumber:  u.PhoneNumber,
+		WechatOpenID: u.WechatOpenID,
+		LegacyUID:    legacyUID,
+		VIPStatus:    "none",
+		ActiveAccess: []string{},
+		CreatedAt:    u.CreatedAt,
+	}
+	if sum != nil {
+		item.DisplayName = sum.DisplayName
+		item.IsVIP = sum.IsVIP
+		item.VIPStatus = sum.VIPStatus
+		item.VIPDaysLeft = sum.VIPDaysLeft
+		item.VIPExpireTime = sum.VIPExpireTime
+		item.ActiveAccess = sum.ActiveAccess
+		item.ExpiredAccess = sum.ExpiredAccess
+		item.SongTraceBalance = sum.SongTraceBalance
+		item.PlaylistExportBalance = sum.PlaylistExportBalance
+	}
+	return item
+}
+
+func gttAdminUserSortPriority(it GTTAdminUserSearchItem) int {
+	switch {
+	case it.VIPStatus == "expiring":
+		return 0
+	case it.VIPStatus == "active":
+		return 1
+	case len(it.ActiveAccess) > 0:
+		return 2
+	case it.SongTraceBalance > 0 || it.PlaylistExportBalance > 0:
+		return 3
+	case it.VIPStatus == "expired" || len(it.ExpiredAccess) > 0:
+		return 4
+	default:
+		return 5
+	}
+}
+
+// ListGTTAdminArtistShieldTargets 查询歌手盾托管列表，批量注入客户身份摘要与真实生效状态（支持 active/inactive/all 过滤）。
+func ListGTTAdminArtistShieldTargets(appID string, userID int64, scope string) (*GTTAdminArtistShieldTargetListResult, error) {
+	if db.DB == nil {
+		return nil, errors.New("数据库未初始化")
+	}
+	cleanAppID := strings.TrimSpace(appID)
+	q := db.DB.Model(&models.GTTArtistShieldTarget{})
+	if cleanAppID != "" {
+		q = q.Where("app_id = ?", cleanAppID)
+	}
+	if userID > 0 {
+		q = q.Where("user_id = ?", userID)
+	}
+	var rows []models.GTTArtistShieldTarget
+	if err := q.Order("id DESC").Limit(300).Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	res := &GTTAdminArtistShieldTargetListResult{
+		Items:      make([]GTTAdminArtistShieldTargetItem, 0, len(rows)),
+		TotalCount: len(rows),
+	}
+	if len(rows) == 0 {
+		return res, nil
+	}
+
+	userIDs := make([]int64, 0, len(rows))
+	for _, r := range rows {
+		userIDs = append(userIDs, r.UserID)
+	}
+	now := time.Now()
+	bundle := batchBuildGTTAdminUserSummaries(cleanAppID, userIDs, now)
+	cleanScope := strings.ToLower(strings.TrimSpace(scope))
+	if cleanScope == "" {
+		cleanScope = "all"
+	}
+
+	for _, r := range rows {
+		shieldValid := bundle.ShieldAccessValid[r.UserID]
+		st, label, isEff := ComputeGTTArtistShieldEffectiveStatus(r, shieldValid)
+		if isEff {
+			res.ActiveCount++
+			if st == "cookie_expired" {
+				res.CookieAlertCount++
+			}
+		} else {
+			res.InactiveCount++
+		}
+		if cleanScope == "active" && !isEff {
+			continue
+		}
+		if cleanScope == "inactive" && isEff {
+			continue
+		}
+		res.Items = append(res.Items, GTTAdminArtistShieldTargetItem{
+			GTTArtistShieldTarget:  r,
+			UserSummary:            bundle.Summaries[r.UserID],
+			EffectiveStatus:        st,
+			EffectiveStatusLabel:   label,
+			ShieldAccessActive:     shieldValid,
+			ShieldAccessExpireTime: bundle.ShieldAccessExp[r.UserID],
+		})
+	}
+	return res, nil
+}
+
+// ListGTTAdminCustomRanks 查询定制歌单榜列表，批量注入客户身份摘要与实时有效状态（支持 active/inactive/all 过滤）。
+func ListGTTAdminCustomRanks(appID string, userID int64, scope string) (*GTTAdminCustomRankListResult, error) {
+	if db.DB == nil {
+		return nil, errors.New("数据库未初始化")
+	}
+	cleanAppID := strings.TrimSpace(appID)
+	q := db.DB.Model(&models.GTTCustomPlaylistRank{})
+	if cleanAppID != "" {
+		q = q.Where("app_id = ?", cleanAppID)
+	}
+	if userID > 0 {
+		q = q.Where("user_id = ?", userID)
+	}
+	var rows []models.GTTCustomPlaylistRank
+	if err := q.Order("sort_weight ASC, id DESC").Limit(300).Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	res := &GTTAdminCustomRankListResult{
+		Items:      make([]GTTAdminCustomRankItem, 0, len(rows)),
+		TotalCount: len(rows),
+	}
+	if len(rows) == 0 {
+		return res, nil
+	}
+
+	userIDs := make([]int64, 0, len(rows))
+	for _, r := range rows {
+		userIDs = append(userIDs, r.UserID)
+	}
+	now := time.Now()
+	bundle := batchBuildGTTAdminUserSummaries(cleanAppID, userIDs, now)
+	cleanScope := strings.ToLower(strings.TrimSpace(scope))
+	if cleanScope == "" {
+		cleanScope = "all"
+	}
+
+	for _, r := range rows {
+		st, label, isEff, daysLeft := ComputeGTTCustomRankEffectiveStatus(r, now)
+		if isEff {
+			res.ActiveCount++
+		} else {
+			res.InactiveCount++
+		}
+		if cleanScope == "active" && !isEff {
+			continue
+		}
+		if cleanScope == "inactive" && isEff {
+			continue
+		}
+		res.Items = append(res.Items, GTTAdminCustomRankItem{
+			GTTCustomPlaylistRank: r,
+			UserSummary:           bundle.Summaries[r.UserID],
+			EffectiveStatus:       st,
+			EffectiveStatusLabel:  label,
+			DaysLeft:              daysLeft,
+		})
+	}
+	return res, nil
+}
+
+// ListGTTAdminContactTickets 查询歌单联系工单并批量注入提单客户身份摘要。
+func ListGTTAdminContactTickets(appID, status string) ([]GTTAdminContactTicketItem, error) {
+	if db.DB == nil {
+		return nil, errors.New("数据库未初始化")
+	}
+	cleanAppID := strings.TrimSpace(appID)
+	cleanStatus := strings.TrimSpace(status)
+	q := db.DB.Model(&models.GTTPlaylistContactTicket{})
+	if cleanAppID != "" {
+		q = q.Where("app_id = ?", cleanAppID)
+	}
+	if cleanStatus != "" {
+		q = q.Where("status = ?", cleanStatus)
+	}
+	var rows []models.GTTPlaylistContactTicket
+	if err := q.Order("id DESC").Limit(150).Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return []GTTAdminContactTicketItem{}, nil
+	}
+	userIDs := make([]int64, 0, len(rows))
+	for _, r := range rows {
+		userIDs = append(userIDs, r.UserID)
+	}
+	bundle := batchBuildGTTAdminUserSummaries(cleanAppID, userIDs, time.Now())
+	items := make([]GTTAdminContactTicketItem, 0, len(rows))
+	for _, r := range rows {
+		items = append(items, GTTAdminContactTicketItem{
+			GTTPlaylistContactTicket: r,
+			PlaylistIDCompat:         r.PlaylistID,
+			UserSummary:              bundle.Summaries[r.UserID],
+		})
+	}
+	return items, nil
+}
+
+// ListGTTAdminQuotaLedgers 查询配额变动流水并批量注入归属客户身份摘要。
+func ListGTTAdminQuotaLedgers(appID string, userID int64, ability string) ([]GTTAdminQuotaLedgerItem, error) {
+	if db.DB == nil {
+		return nil, errors.New("数据库未初始化")
+	}
+	cleanAppID := strings.TrimSpace(appID)
+	cleanAbility := strings.TrimSpace(ability)
+	q := db.DB.Model(&models.GTTQuotaLedger{})
+	if cleanAppID != "" {
+		q = q.Where("app_id = ?", cleanAppID)
+	}
+	if userID > 0 {
+		q = q.Where("user_id = ?", userID)
+	}
+	if cleanAbility != "" {
+		q = q.Where("ability = ?", cleanAbility)
+	}
+	var rows []models.GTTQuotaLedger
+	if err := q.Order("id DESC").Limit(100).Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return []GTTAdminQuotaLedgerItem{}, nil
+	}
+	userIDs := make([]int64, 0, len(rows))
+	for _, r := range rows {
+		userIDs = append(userIDs, r.UserID)
+	}
+	bundle := batchBuildGTTAdminUserSummaries(cleanAppID, userIDs, time.Now())
+	items := make([]GTTAdminQuotaLedgerItem, 0, len(rows))
+	for _, r := range rows {
+		items = append(items, GTTAdminQuotaLedgerItem{
+			GTTQuotaLedger: r,
+			UserSummary:    bundle.Summaries[r.UserID],
 		})
 	}
 	return items, nil
@@ -700,6 +1528,13 @@ func SaveGTTAdminCustomRank(in GTTAdminCustomRankSaveInput) (*models.GTTCustomPl
 	if err != nil {
 		return nil, err
 	}
+	phoneSnapshot := strings.TrimSpace(in.PhoneNumber)
+	if phoneSnapshot == "" {
+		var u models.User
+		if uErr := db.DB.Select("phone_number").Where("app_id = ? AND id = ?", cleanAppID, uid).First(&u).Error; uErr == nil {
+			phoneSnapshot = strings.TrimSpace(u.PhoneNumber)
+		}
+	}
 	startT, err := ParseGTTAdminOptionalTime(in.StartTime)
 	if err != nil {
 		return nil, domainError("INVALID_ARGUMENT", "start_time "+err.Error())
@@ -726,7 +1561,7 @@ func SaveGTTAdminCustomRank(in GTTAdminCustomRankSaveInput) (*models.GTTCustomPl
 			AppID:           cleanAppID,
 			RankID:          rankID,
 			UserID:          uid,
-			PhoneNumber:     strings.TrimSpace(in.PhoneNumber),
+			PhoneNumber:     phoneSnapshot,
 			Name:            cleanName,
 			Description:     strings.TrimSpace(in.Description),
 			Condition:       condJSON,
@@ -747,7 +1582,7 @@ func SaveGTTAdminCustomRank(in GTTAdminCustomRankSaveInput) (*models.GTTCustomPl
 			row.LegacyUID = ""
 		}
 		row.UserID = uid
-		row.PhoneNumber = strings.TrimSpace(in.PhoneNumber)
+		row.PhoneNumber = phoneSnapshot
 		row.Name = cleanName
 		row.Description = strings.TrimSpace(in.Description)
 		row.Condition = condJSON

@@ -18,18 +18,36 @@ func RegisterGTTAdminRoutes(adminParty iris.Party) {
 	gtt := adminParty.Party("/gtt")
 	requireWrite := middleware.RequireAdminRole("super_admin", "admin")
 
-	// 1. 用户检索与一站式业务画像（1:1 承接旧 vip_admin/query）
+	// 0. 租户全局运营概览 KPI
+	gtt.Get("/overview", func(ctx iris.Context) {
+		appID := strings.TrimSpace(ctx.URLParam("app_id"))
+		ov, err := services.GetGTTAdminOverview(appID)
+		if err != nil {
+			writeGTTAdminErr(ctx, err)
+			return
+		}
+		_ = ctx.JSON(iris.Map{"code": 0, "msg": "success", "data": ov})
+	})
+
+	// 1. 用户检索与一站式业务画像（支持运营分组筛选与客户身份摘要）
 	gtt.Get("/users/search", func(ctx iris.Context) {
 		appID := strings.TrimSpace(ctx.URLParam("app_id"))
 		keyword := strings.TrimSpace(ctx.URLParam("keyword"))
-		limit := ctx.URLParamIntDefault("limit", 30)
-		list, err := services.SearchGTTAdminUsers(appID, keyword, limit)
+		filter := strings.TrimSpace(ctx.URLParam("filter"))
+		limit := ctx.URLParamIntDefault("limit", 50)
+		res, err := services.SearchGTTAdminUsersWithOptions(appID, keyword, filter, limit)
 		if err != nil {
 			ctx.StatusCode(iris.StatusBadRequest)
 			_ = ctx.JSON(iris.Map{"code": 400, "msg": err.Error()})
 			return
 		}
-		_ = ctx.JSON(iris.Map{"code": 0, "msg": "success", "data": list})
+		_ = ctx.JSON(iris.Map{
+			"code":   0,
+			"msg":    "success",
+			"data":   res.Items,
+			"total":  res.Total,
+			"filter": res.Filter,
+		})
 	})
 
 	gtt.Get("/users/{user_id:int64}/profile", func(ctx iris.Context) {
@@ -191,22 +209,13 @@ func RegisterGTTAdminRoutes(adminParty iris.Party) {
 	})
 
 	gtt.Get("/contact-tickets", func(ctx iris.Context) {
-		if db.DB == nil {
-			ctx.StatusCode(iris.StatusServiceUnavailable)
-			_ = ctx.JSON(iris.Map{"code": 503, "msg": "数据库未初始化"})
-			return
-		}
 		appID := strings.TrimSpace(ctx.URLParam("app_id"))
 		status := strings.TrimSpace(ctx.URLParam("status"))
-		q := db.DB.Model(&models.GTTPlaylistContactTicket{})
-		if appID != "" {
-			q = q.Where("app_id = ?", appID)
+		list, err := services.ListGTTAdminContactTickets(appID, status)
+		if err != nil {
+			writeGTTAdminErr(ctx, err)
+			return
 		}
-		if status != "" {
-			q = q.Where("status = ?", status)
-		}
-		var list []models.GTTPlaylistContactTicket
-		_ = q.Order("id DESC").Limit(100).Find(&list).Error
 		_ = ctx.JSON(iris.Map{"code": 0, "msg": "success", "data": list})
 	})
 
@@ -231,23 +240,24 @@ func RegisterGTTAdminRoutes(adminParty iris.Party) {
 
 	// 4. 定制歌单排行榜 CRUD 与缓存预热
 	gtt.Get("/custom-ranks", func(ctx iris.Context) {
-		if db.DB == nil {
-			ctx.StatusCode(iris.StatusServiceUnavailable)
-			_ = ctx.JSON(iris.Map{"code": 503, "msg": "数据库未初始化"})
-			return
-		}
 		appID := strings.TrimSpace(ctx.URLParam("app_id"))
 		userID := ctx.URLParamInt64Default("user_id", 0)
-		q := db.DB.Model(&models.GTTCustomPlaylistRank{})
-		if appID != "" {
-			q = q.Where("app_id = ?", appID)
+		scope := strings.TrimSpace(ctx.URLParam("scope"))
+		res, err := services.ListGTTAdminCustomRanks(appID, userID, scope)
+		if err != nil {
+			writeGTTAdminErr(ctx, err)
+			return
 		}
-		if userID > 0 {
-			q = q.Where("user_id = ?", userID)
-		}
-		var list []models.GTTCustomPlaylistRank
-		_ = q.Order("sort_weight ASC, id DESC").Limit(200).Find(&list).Error
-		_ = ctx.JSON(iris.Map{"code": 0, "msg": "success", "data": list})
+		_ = ctx.JSON(iris.Map{
+			"code": 0,
+			"msg":  "success",
+			"data": res.Items,
+			"counts": iris.Map{
+				"active":   res.ActiveCount,
+				"inactive": res.InactiveCount,
+				"total":    res.TotalCount,
+			},
+		})
 	})
 
 	gtt.Post("/custom-ranks", requireWrite, func(ctx iris.Context) {
@@ -350,48 +360,38 @@ func RegisterGTTAdminRoutes(adminParty iris.Party) {
 	})
 
 	gtt.Get("/quotas/ledgers", func(ctx iris.Context) {
-		if db.DB == nil {
-			ctx.StatusCode(iris.StatusServiceUnavailable)
-			_ = ctx.JSON(iris.Map{"code": 503, "msg": "数据库未初始化"})
-			return
-		}
 		appID := strings.TrimSpace(ctx.URLParam("app_id"))
 		userID := ctx.URLParamInt64Default("user_id", 0)
 		ability := strings.TrimSpace(ctx.URLParam("ability"))
-		q := db.DB.Model(&models.GTTQuotaLedger{})
-		if appID != "" {
-			q = q.Where("app_id = ?", appID)
+		list, err := services.ListGTTAdminQuotaLedgers(appID, userID, ability)
+		if err != nil {
+			writeGTTAdminErr(ctx, err)
+			return
 		}
-		if userID > 0 {
-			q = q.Where("user_id = ?", userID)
-		}
-		if ability != "" {
-			q = q.Where("ability = ?", ability)
-		}
-		var list []models.GTTQuotaLedger
-		_ = q.Order("id DESC").Limit(100).Find(&list).Error
 		_ = ctx.JSON(iris.Map{"code": 0, "msg": "success", "data": list})
 	})
 
 	// 6. 歌手盾保护目标、Cookie 加密托管与实时报告排查
 	gtt.Get("/artist-shield/targets", func(ctx iris.Context) {
-		if db.DB == nil {
-			ctx.StatusCode(iris.StatusServiceUnavailable)
-			_ = ctx.JSON(iris.Map{"code": 503, "msg": "数据库未初始化"})
-			return
-		}
 		appID := strings.TrimSpace(ctx.URLParam("app_id"))
 		userID := ctx.URLParamInt64Default("user_id", 0)
-		q := db.DB.Model(&models.GTTArtistShieldTarget{})
-		if appID != "" {
-			q = q.Where("app_id = ?", appID)
+		scope := strings.TrimSpace(ctx.URLParam("scope"))
+		res, err := services.ListGTTAdminArtistShieldTargets(appID, userID, scope)
+		if err != nil {
+			writeGTTAdminErr(ctx, err)
+			return
 		}
-		if userID > 0 {
-			q = q.Where("user_id = ?", userID)
-		}
-		var list []models.GTTArtistShieldTarget
-		_ = q.Order("id DESC").Limit(200).Find(&list).Error
-		_ = ctx.JSON(iris.Map{"code": 0, "msg": "success", "data": list})
+		_ = ctx.JSON(iris.Map{
+			"code": 0,
+			"msg":  "success",
+			"data": res.Items,
+			"counts": iris.Map{
+				"active":       res.ActiveCount,
+				"inactive":     res.InactiveCount,
+				"cookie_alert": res.CookieAlertCount,
+				"total":        res.TotalCount,
+			},
+		})
 	})
 
 	gtt.Post("/artist-shield/targets", requireWrite, func(ctx iris.Context) {
