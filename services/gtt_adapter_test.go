@@ -649,7 +649,7 @@ func TestGTTMultiArtistAndFavoriteNavigationAdaptation(t *testing.T) {
 	}`)
 	AdaptGTTAnalyticsResponse("/mini_analysis/u/favorite/list", favArtistResp)
 	favArt0 := favArtistResp["artists"].([]interface{})[0].(map[string]interface{})
-	if favArt0["artist_id"] != "6452" || favArt0["incrementFormatted"] != "52000" {
+	if favArt0["artist_id"] != "6452" || favArt0["incrementFormatted"] != "5.2万" {
 		t.Fatalf("favorite/list 歌手收藏适配失败: %#v", favArt0)
 	}
 
@@ -717,5 +717,71 @@ func TestGTTMultiArtistAndFavoriteNavigationAdaptation(t *testing.T) {
 	}
 	if arts, okA := traceDetail["artist_items"].([]interface{}); !okA || len(arts) != 2 {
 		t.Fatalf("song_trace_report/detail artist_items 期望 2 位歌手，实际: %#v", traceDetail["artist_items"])
+	}
+}
+
+// TestGTTProcessingStateAndMetricFormatting 验证后台采集中状态识别与全站播放量万/亿格式化。
+func TestGTTProcessingStateAndMetricFormatting(t *testing.T) {
+	// 1. 歌手作品列表播放量按万/亿格式化（4705687 -> 470.6万，14589 -> 1.5万，2014 -> 2014）
+	artistResp := mustUnmarshalJSON(t, `{
+		"artist_id": "6452",
+		"artist_name": "测试歌手",
+		"songs": [
+			{"song_id": "1", "song_name": "譬如我", "total_play": 4705687},
+			{"song_id": "2", "song_name": "伴奏", "total_play": 14589},
+			{"song_id": "3", "song_name": "小众", "total_play": 2014}
+		]
+	}`)
+	AdaptGTTAnalyticsResponse("/mini_analysis/u/artist/songs_data", artistResp)
+	if artistResp["has_data"] != true || artistResp["is_processing"] != false {
+		t.Fatalf("artist/songs_data 就绪状态标记异常: %#v", artistResp)
+	}
+	songs := artistResp["songs"].([]interface{})
+	if songs[0].(map[string]interface{})["total_format"] != "470.6万" ||
+		songs[1].(map[string]interface{})["total_format"] != "1.5万" ||
+		songs[2].(map[string]interface{})["total_format"] != "2014" {
+		t.Fatalf("artist/songs_data 作品播放量格式化异常: %#v", songs)
+	}
+
+	// 2. 歌手与用户歌单后台获取中（is_processing=true）保持清晰 processing 态，不输出 has_data=true
+	procArtist := mustUnmarshalJSON(t, `{"code": 0, "status": "processing", "is_processing": true, "artist_id": "6452"}`)
+	AdaptGTTAnalyticsResponse("/mini_analysis/u/artist/songs_data", procArtist)
+	if procArtist["is_processing"] != true || procArtist["has_data"] != false {
+		t.Fatalf("artist/songs_data processing 态适配失败: %#v", procArtist)
+	}
+
+	procUser := mustUnmarshalJSON(t, `{"code": 0, "status": "processing", "is_processing": true, "user_id": "9988"}`)
+	AdaptGTTAnalyticsResponse("/mini_analysis/u/user/playlists_data", procUser)
+	if procUser["is_processing"] != true || procUser["has_data"] != false {
+		t.Fatalf("user/playlists_data processing 态适配失败: %#v", procUser)
+	}
+
+	// 3. 用户歌单增量格式化
+	userPl := mustUnmarshalJSON(t, `{
+		"user_id": "9988",
+		"user_name": "达人",
+		"playlists": [{"playlist_id": "p1", "name": "热歌", "total_play_incr": 4705687}]
+	}`)
+	AdaptGTTAnalyticsResponse("/mini_analysis/u/user/playlists_data", userPl)
+	pl0 := userPl["playlists"].([]interface{})[0].(map[string]interface{})
+	if pl0["metricFormatted"] != "470.6万" || userPl["has_data"] != true {
+		t.Fatalf("user/playlists_data 歌单增量格式化失败: %#v", pl0)
+	}
+
+	// 4. 收藏日报汇总与歌手盾指标格式化
+	dr := mustUnmarshalJSON(t, `{"summary": {"total_yesterday_play": 4705687, "song_total_play": 250000, "playlist_total_increment": 120000}}`)
+	AdaptGTTAnalyticsResponse("/mini_analysis/u/daily_report/data", dr)
+	if dr["total_yesterday_play_formatted"] != "470.6万" || dr["song_total_play_formatted"] != "25.0万" {
+		t.Fatalf("daily_report/data 汇总格式化失败: %#v", dr)
+	}
+	sh := mustUnmarshalJSON(t, `{"today_total_play": 4705687, "last_hour_play": 18500, "songs": [{"song_id": "1", "daily_play": 4705687, "hourly_play": 12345}]}`)
+	AdaptGTTAnalyticsResponse("/mini_analysis/u/artist_shield/summary_report", sh)
+	AdaptGTTAnalyticsResponse("/mini_analysis/u/artist_shield/artist_report", sh)
+	if sh["today_total_play_formatted"] != "470.6万" || sh["last_hour_play_formatted"] != "1.9万" {
+		t.Fatalf("artist_shield 概览格式化失败: %#v", sh)
+	}
+	shSong0 := sh["items"].([]interface{})[0].(map[string]interface{})
+	if shSong0["today_play_formatted"] != "470.6万" || shSong0["last_hour_play_formatted"] != "1.2万" {
+		t.Fatalf("artist_shield_artist 曲目表格式化失败: %#v", shSong0)
 	}
 }

@@ -895,4 +895,23 @@ func TestGTTFavoriteAndMultiArtistNavigationTemplates(t *testing.T) {
 	if !strings.Contains(asa, `"page_id":"search_result"`) || !strings.Contains(asa, `"page_id":"artist_search"`) {
 		t.Errorf("artist_shield_artist 缺少歌曲行点击跳 search_result 或歌手聚合页入口跳 artist_search")
 	}
+
+	// 5. artist_search 与 user_search 均具备 TargetBlocks、块级 loading/error 占位与 is_processing 后台采集中状态卡
+	for _, tc := range []struct {
+		pageID  string
+		shellID string
+	}{
+		{"artist_search", "as_content_shell"},
+		{"user_search", "us_content_shell"},
+	} {
+		p := pageByID[tc.pageID]
+		if !strings.Contains(p.DataSources, tc.shellID) {
+			t.Errorf("页面 %s DataSources 未绑定 target_blocks=%s", tc.pageID, tc.shellID)
+		}
+		for _, want := range []string{`"loading":`, `"error":`, `is_processing`, `立即刷新结果`, `后台采集中`} {
+			if !strings.Contains(p.Blocks, want) {
+				t.Errorf("页面 %s 缺少异步后台采集中交互要素: %s", tc.pageID, want)
+			}
+		}
+	}
 }

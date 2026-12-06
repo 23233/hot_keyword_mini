@@ -1623,3 +1623,101 @@ func TestAdminMCPGTTOperationsAndGuardrailsUnit(t *testing.T) {
 		t.Fatalf("安全漏洞：MCP 审计日志泄露明文 Cookie 或 Authorization: %s", rawAudit)
 	}
 }
+
+// TestExecuteGTTAsyncAggregatedFetchUnit 验证歌手/达人聚合查询的 40901 锁冲突秒返 processing、慢查询切后台不中断与快返直出。
+func TestExecuteGTTAsyncAggregatedFetchUnit(t *testing.T) {
+	origFastWait := gttAsyncAggFastWait
+	origBgTimeout := gttAsyncAggBgTimeout
+	gttAsyncAggFastWait = 80 * time.Millisecond
+	gttAsyncAggBgTimeout = 2 * time.Second
+	t.Cleanup(func() {
+		gttAsyncAggFastWait = origFastWait
+		gttAsyncAggBgTimeout = origBgTimeout
+	})
+
+	bgCompleted := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/internal/v1/artists/100/songs-metrics":
+			// 分支 1：命中分布式锁 40901
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"code":40901,"message":"正在后台获取数据，请稍后重试"}`))
+		case "/internal/v1/artists/200/songs-metrics":
+			// 分支 2：耗时超过快返窗口，但后台独立 Context 不被中断并成功写缓存
+			time.Sleep(180 * time.Millisecond)
+			select {
+			case bgCompleted <- struct{}{}:
+			default:
+			}
+			_, _ = w.Write([]byte(`{"code":0,"data":{"artist_id":"200","artist_name":"慢热歌手","from_cache":true}}`))
+		default:
+			// 分支 3：快返命中缓存直接返回
+			_, _ = w.Write([]byte(`{"code":0,"data":{"artist_id":"300","artist_name":"缓存歌手","from_cache":true}}`))
+		}
+	}))
+	defer srv.Close()
+
+	client := &GTTInternalClient{
+		BaseURL:          srv.URL,
+		Token:            "test-token",
+		AllowPrivateHost: true,
+		Transport:        srv.Client().Transport,
+	}
+
+	// 1. 40901 LOCK_BUSY 应返回 200 + is_processing=true（而非 502）
+	res1, code1, err1 := executeGTTAsyncAggregatedFetch(context.Background(), client, gttAsyncAggFetchSpec{
+		InternalPath: "/internal/v1/artists/100/songs-metrics",
+		IDField:      "artist_id",
+		TargetID:     "100",
+		StartDate:    "2026-11-29",
+		EndDate:      "2026-12-05",
+		EntityLabel:  "歌手",
+	})
+	if err1 != nil || code1 != http.StatusOK {
+		t.Fatalf("40901 应平滑返回 200 processing，实际 code=%d err=%v", code1, err1)
+	}
+	m1 := res1.(map[string]interface{})
+	if m1["is_processing"] != true || m1["status"] != "processing" {
+		t.Fatalf("40901 返回体缺少 processing 标记: %#v", m1)
+	}
+
+	// 2. 慢查询超过快返窗口：先返回 200 processing，且后台继续跑完不被取消
+	res2, code2, err2 := executeGTTAsyncAggregatedFetch(context.Background(), client, gttAsyncAggFetchSpec{
+		InternalPath: "/internal/v1/artists/200/songs-metrics",
+		IDField:      "artist_id",
+		TargetID:     "200",
+		StartDate:    "2026-11-29",
+		EndDate:      "2026-12-05",
+		EntityLabel:  "歌手",
+	})
+	if err2 != nil || code2 != http.StatusOK {
+		t.Fatalf("慢查询切后台应返回 200 processing，实际 code=%d err=%v", code2, err2)
+	}
+	m2 := res2.(map[string]interface{})
+	if m2["is_processing"] != true {
+		t.Fatalf("慢查询返回体缺少 is_processing=true: %#v", m2)
+	}
+	select {
+	case <-bgCompleted:
+	case <-time.After(1 * time.Second):
+		t.Fatalf("后台延续采集 goroutine 不应被快返超时中断")
+	}
+
+	// 3. 缓存命中快返：直接返回完整数据
+	res3, code3, err3 := executeGTTAsyncAggregatedFetch(context.Background(), client, gttAsyncAggFetchSpec{
+		InternalPath: "/internal/v1/artists/300/songs-metrics",
+		IDField:      "artist_id",
+		TargetID:     "300",
+		StartDate:    "2026-11-29",
+		EndDate:      "2026-12-05",
+		EntityLabel:  "歌手",
+	})
+	if err3 != nil || code3 != http.StatusOK {
+		t.Fatalf("缓存命中快返失败: code=%d err=%v", code3, err3)
+	}
+	m3 := res3.(map[string]interface{})
+	if m3["artist_name"] != "缓存歌手" {
+		t.Fatalf("缓存命中快返数据异常: %#v", m3)
+	}
+}

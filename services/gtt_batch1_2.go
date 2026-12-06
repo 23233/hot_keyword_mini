@@ -19,7 +19,150 @@ import (
 	"gorm.io/gorm"
 )
 
-var gttKFMissingImgWarned sync.Map
+var (
+	gttKFMissingImgWarned sync.Map
+	// gttAsyncAggFastWait 聚合分析接口在同步响应窗口内的最长等待时间；超出则切为后台继续抓取并返回 processing 状态。
+	gttAsyncAggFastWait = 12 * time.Second
+	// gttAsyncAggBgTimeout 后台延续抓取的最长超时时间，确保冷门或大曲库歌手能完整落入下游缓存。
+	gttAsyncAggBgTimeout = 120 * time.Second
+)
+
+// gttAsyncAggFetchSpec 描述一次可能耗时较长的聚合分析（歌手/用户歌单）请求参数与通知元数据。
+type gttAsyncAggFetchSpec struct {
+	AppID           string
+	UserID          int64
+	OpenID          string
+	ActorID         string
+	LimitScene      string
+	InternalPath    string
+	IDField         string
+	TargetID        string
+	StartDate       string
+	EndDate         string
+	EntityLabel     string
+	NotifyTaskName  string
+	NotifyPage      string
+	NotifyKeyPrefix string
+}
+
+// isGTTLockBusyError 判断下游错误是否为“正在后台获取数据”锁占用冲突（HTTP 409 / 40901 CONFLICT）。
+func isGTTLockBusyError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var dErr *DomainError
+	if errors.As(err, &dErr) && strings.EqualFold(strings.TrimSpace(dErr.Code), "CONFLICT") {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "正在后台获取") || strings.Contains(msg, "LOCK_BUSY")
+}
+
+// buildGTTProcessingResponse 构造前端可识别的「后台抓取进行中」标准 HTTP 200 业务响应体。
+func buildGTTProcessingResponse(spec gttAsyncAggFetchSpec, detailMsg string) map[string]interface{} {
+	cleanMsg := strings.TrimSpace(detailMsg)
+	if cleanMsg == "" {
+		cleanMsg = fmt.Sprintf("系统正在后台实时采集该%s数据，通常需要 15～60 秒，完成后将自动缓存；您可稍后点击「立即刷新结果」，或留意微信任务完成提醒。", spec.EntityLabel)
+	}
+	resp := map[string]interface{}{
+		"code":               0,
+		"status":             "processing",
+		"is_processing":      true,
+		"has_data":           false,
+		"start_date":         spec.StartDate,
+		"end_date":           spec.EndDate,
+		"processing_title":   fmt.Sprintf("%s数据正在后台获取中", spec.EntityLabel),
+		"processing_message": cleanMsg,
+	}
+	if spec.IDField != "" && spec.TargetID != "" {
+		resp[spec.IDField] = spec.TargetID
+	}
+	return resp
+}
+
+// executeGTTAsyncAggregatedFetch 统一执行歌手/用户歌单聚合拉取：
+// 1) 在独立后台 Context 中请求 gtt_bk，避免客户端断连中断采集；
+// 2) 若在快返窗口内完成则同步返回结果；
+// 3) 若命中下游分布式锁（正在后台获取）则立即退还本次日限额并返回 processing 状态；
+// 4) 若超过快返窗口仍在抓取则先返回 processing 状态，后台继续写缓存并在完成后发送微信通知（若最终失败自动退额）。
+func executeGTTAsyncAggregatedFetch(ctx context.Context, client *GTTInternalClient, spec gttAsyncAggFetchSpec) (interface{}, int, error) {
+	type fetchOutcome struct {
+		resp *GTTInternalResponse
+		err  error
+	}
+	resultCh := make(chan fetchOutcome, 1)
+
+	sendNotify := func(data interface{}) {
+		if isGTTResponseFromCache(data) {
+			return
+		}
+		go func() {
+			bgCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			cst := time.FixedZone("CST", 8*3600)
+			todayCST := time.Now().In(cst).Format("2006-01-02")
+			_ = NewGTTSubscribeMsgService().SendTaskCompleteNotification(
+				bgCtx, spec.AppID, spec.UserID, spec.OpenID,
+				spec.NotifyTaskName, "分析数据已生成", spec.NotifyPage,
+				fmt.Sprintf("%s:%d:%s:%s:%s:%s", spec.NotifyKeyPrefix, spec.UserID, spec.TargetID, spec.StartDate, spec.EndDate, todayCST),
+			)
+		}()
+	}
+
+	go func() {
+		bgCtx, cancel := context.WithTimeout(context.Background(), gttAsyncAggBgTimeout)
+		defer cancel()
+		resp, err := client.DoJSON(bgCtx, http.MethodGet, spec.InternalPath, nil, &GTTInternalClientOptions{
+			ActorID: spec.ActorID,
+			Timeout: gttAsyncAggBgTimeout,
+			Query: map[string]string{
+				"start_date": spec.StartDate,
+				"end_date":   spec.EndDate,
+			},
+		})
+		resultCh <- fetchOutcome{resp: resp, err: err}
+	}()
+
+	fastTimer := time.NewTimer(gttAsyncAggFastWait)
+	defer fastTimer.Stop()
+
+	select {
+	case out := <-resultCh:
+		if out.err != nil {
+			RefundGTTDailyAnalysisLimit(ctx, spec.AppID, spec.UserID, spec.LimitScene)
+			if isGTTLockBusyError(out.err) {
+				return buildGTTProcessingResponse(spec, ""), http.StatusOK, nil
+			}
+			return nil, http.StatusBadGateway, out.err
+		}
+		sendNotify(out.resp.Data)
+		return out.resp.Data, out.resp.StatusCode, nil
+
+	case <-fastTimer.C:
+		// 超过快返窗口但后台抓取仍在进行中：继续在后台等待完成并触发通知（失败则自动退还日限额），前端立刻收到清晰的 processing 状态卡
+		go func() {
+			out := <-resultCh
+			if out.err != nil {
+				RefundGTTDailyAnalysisLimit(context.Background(), spec.AppID, spec.UserID, spec.LimitScene)
+				return
+			}
+			sendNotify(out.resp.Data)
+		}()
+		return buildGTTProcessingResponse(spec, ""), http.StatusOK, nil
+
+	case <-ctx.Done():
+		// 客户端提前断开：后台任务继续完成以预热缓存，失败则自动退还日限额
+		go func() {
+			out := <-resultCh
+			if out.err != nil {
+				RefundGTTDailyAnalysisLimit(context.Background(), spec.AppID, spec.UserID, spec.LimitScene)
+				return
+			}
+			sendNotify(out.resp.Data)
+		}()
+		return buildGTTProcessingResponse(spec, ""), http.StatusOK, nil
+	}
+}
 
 // handleGTTBatch1 执行 Batch 1（静态运营配置 + 公开只读大盘/榜单/短链解析）切流逻辑。
 func handleGTTBatch1(ctx context.Context, client *GTTInternalClient, auth UpstreamAuthContext, path string, params map[string]interface{}) (interface{}, int, error) {
@@ -534,33 +677,22 @@ func handleGTTBatch2(ctx context.Context, client *GTTInternalClient, auth Upstre
 			return nil, http.StatusBadRequest, err
 		}
 		startDate, endDate := defaultGTTSevenDayRange(reqParamString(params, "start_date"), reqParamString(params, "end_date"))
-		resp, err := client.DoJSON(ctx, http.MethodGet, "/internal/v1/artists/"+artistID+"/songs-metrics", nil, &GTTInternalClientOptions{
-			ActorID: actorID,
-			Timeout: gttInternalLongTimeout,
-			Query: map[string]string{
-				"start_date": startDate,
-				"end_date":   endDate,
-			},
+		return executeGTTAsyncAggregatedFetch(ctx, client, gttAsyncAggFetchSpec{
+			AppID:           auth.AppID,
+			UserID:          auth.UserID,
+			OpenID:          auth.OpenID,
+			ActorID:         actorID,
+			LimitScene:      "access_artist",
+			InternalPath:    "/internal/v1/artists/" + artistID + "/songs-metrics",
+			IDField:         "artist_id",
+			TargetID:        artistID,
+			StartDate:       startDate,
+			EndDate:         endDate,
+			EntityLabel:     "歌手",
+			NotifyTaskName:  "歌手数据分析",
+			NotifyPage:      fmt.Sprintf("pages/dynamic/index?page_id=artist_search&artist_id=%s&start_date=%s&end_date=%s", artistID, startDate, endDate),
+			NotifyKeyPrefix: "artist_data",
 		})
-		if err != nil {
-			RefundGTTDailyAnalysisLimit(ctx, auth.AppID, auth.UserID, "access_artist")
-			return nil, http.StatusBadGateway, err
-		}
-		// 仅在非缓存命中时异步发送「任务完成提醒」微信订阅消息（对齐原版缓存命中不消耗用户订阅授权契约）
-		if !isGTTResponseFromCache(resp.Data) {
-			go func(appID string, uid int64, oid, aid, sd, ed string) {
-				bgCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-				defer cancel()
-				cst := time.FixedZone("CST", 8*3600)
-				todayCST := time.Now().In(cst).Format("2006-01-02")
-				page := fmt.Sprintf("pages/dynamic/index?page_id=artist_search&artist_id=%s&start_date=%s&end_date=%s", aid, sd, ed)
-				_ = NewGTTSubscribeMsgService().SendTaskCompleteNotification(
-					bgCtx, appID, uid, oid, "歌手数据分析", "分析数据已生成", page,
-					fmt.Sprintf("artist_data:%d:%s:%s:%s:%s", uid, aid, sd, ed, todayCST),
-				)
-			}(auth.AppID, auth.UserID, auth.OpenID, artistID, startDate, endDate)
-		}
-		return resp.Data, resp.StatusCode, nil
 
 	case "/mini_analysis/u/user/playlists_data", "/mini_analysis/user/playlists_data":
 		if _, err := RequireGTTAccess(auth.AppID, auth.UserID, models.GTTAccessUserPlaylistDataAnalysis, "用户歌单数据分析"); err != nil {
@@ -574,32 +706,22 @@ func handleGTTBatch2(ctx context.Context, client *GTTInternalClient, auth Upstre
 			return nil, http.StatusBadRequest, err
 		}
 		startDate, endDate := defaultGTTSevenDayRange(reqParamString(params, "start_date"), reqParamString(params, "end_date"))
-		resp, err := client.DoJSON(ctx, http.MethodGet, "/internal/v1/netease-users/"+neteaseUID+"/playlists-metrics", nil, &GTTInternalClientOptions{
-			ActorID: actorID,
-			Timeout: gttInternalLongTimeout,
-			Query: map[string]string{
-				"start_date": startDate,
-				"end_date":   endDate,
-			},
+		return executeGTTAsyncAggregatedFetch(ctx, client, gttAsyncAggFetchSpec{
+			AppID:           auth.AppID,
+			UserID:          auth.UserID,
+			OpenID:          auth.OpenID,
+			ActorID:         actorID,
+			LimitScene:      "access_user_playlist",
+			InternalPath:    "/internal/v1/netease-users/" + neteaseUID + "/playlists-metrics",
+			IDField:         "user_id",
+			TargetID:        neteaseUID,
+			StartDate:       startDate,
+			EndDate:         endDate,
+			EntityLabel:     "用户歌单",
+			NotifyTaskName:  "用户歌单分析",
+			NotifyPage:      fmt.Sprintf("pages/dynamic/index?page_id=user_search&user_id=%s&start_date=%s&end_date=%s", neteaseUID, startDate, endDate),
+			NotifyKeyPrefix: "user_playlist_data",
 		})
-		if err != nil {
-			RefundGTTDailyAnalysisLimit(ctx, auth.AppID, auth.UserID, "access_user_playlist")
-			return nil, http.StatusBadGateway, err
-		}
-		if !isGTTResponseFromCache(resp.Data) {
-			go func(appID string, uid int64, oid, nuid, sd, ed string) {
-				bgCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-				defer cancel()
-				cst := time.FixedZone("CST", 8*3600)
-				todayCST := time.Now().In(cst).Format("2006-01-02")
-				page := fmt.Sprintf("pages/dynamic/index?page_id=user_search&user_id=%s&start_date=%s&end_date=%s", nuid, sd, ed)
-				_ = NewGTTSubscribeMsgService().SendTaskCompleteNotification(
-					bgCtx, appID, uid, oid, "用户歌单分析", "分析数据已生成", page,
-					fmt.Sprintf("user_playlist_data:%d:%s:%s:%s:%s", uid, nuid, sd, ed, todayCST),
-				)
-			}(auth.AppID, auth.UserID, auth.OpenID, neteaseUID, startDate, endDate)
-		}
-		return resp.Data, resp.StatusCode, nil
 
 	case "/mini_analysis/u/user/monitor_all_playlists":
 		if _, err := RequireGTTAccess(auth.AppID, auth.UserID, models.GTTAccessUserPlaylistDataAnalysis, "用户歌单数据分析"); err != nil {

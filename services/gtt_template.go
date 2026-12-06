@@ -388,15 +388,123 @@ func gttSectionTitle(id, title string) models.BlockItem {
 
 // gttSearchPill 构建圆角白底搜索胶囊 + 右侧主色按钮。
 func gttSearchPill(idPrefix, stateKey, placeholder, submitText, btnBG string, action *models.BlockAction) models.BlockItem {
+	return gttSearchPillWithValue(idPrefix, stateKey, "", placeholder, submitText, btnBG, action)
+}
+
+// gttSearchPillWithValue 构建支持默认预填值表达式的圆角白底搜索胶囊 + 右侧主色按钮。
+func gttSearchPillWithValue(idPrefix, stateKey, valueExpr, placeholder, submitText, btnBG string, action *models.BlockAction) models.BlockItem {
+	inputBuilder := S2Input(idPrefix+"_search_input", stateKey, placeholder, "flex-1 h-[56rpx] text-[26rpx] text-[#101114]")
+	if valueExpr != "" {
+		inputBuilder = inputBuilder.WithProps(map[string]interface{}{"value": valueExpr})
+	}
 	return S2View(
 		idPrefix+"_search_wrap",
 		"flex flex-row items-center gap-[12rpx] bg-white rounded-full pl-[24rpx] pr-[10rpx] py-[10rpx] shadow-sm border-[1rpx] border-[#eceef2] mb-[16rpx]",
 		S2Icon(idPrefix+"_search_ico", "search", "w-[28rpx] h-[28rpx] text-[#8e8e93] shrink-0").Build(),
-		S2Input(idPrefix+"_search_input", stateKey, placeholder, "flex-1 h-[56rpx] text-[26rpx] text-[#101114]").Build(),
+		inputBuilder.Build(),
 		S2Button(idPrefix+"_search_btn", submitText, "px-[28rpx] h-[56rpx] rounded-full "+btnBG+" text-white text-[24rpx] font-semibold flex items-center justify-center shrink-0").
 			WithActiveTW("opacity-80").
 			WithAction(action).
 			Build(),
+	).Build()
+}
+
+// gttWrapFetchingAction 将异步查询动作包装为带页面加载态切换的动作链（发起前 fetchingKey=true，无论成功或失败自动置回 false）。
+func gttWrapFetchingAction(fetchingKey string, queryAction *models.BlockAction) *models.BlockAction {
+	if queryAction == nil {
+		return nil
+	}
+	wrapped := *queryAction
+	clearAction := models.BlockAction{
+		Type:    "set_state",
+		Payload: map[string]interface{}{"key": fetchingKey, "value": false},
+	}
+	wrapped.OnSuccess = append([]models.BlockAction{clearAction}, wrapped.OnSuccess...)
+	wrapped.OnError = append([]models.BlockAction{clearAction}, wrapped.OnError...)
+	return &models.BlockAction{
+		Type:    "set_state",
+		Payload: map[string]interface{}{"key": fetchingKey, "value": true},
+		OnSuccess: []models.BlockAction{
+			wrapped,
+		},
+	}
+}
+
+// gttAsyncLoadingCard 构建苹果风格「实时采集中 / 加载中」白底状态卡片。
+func gttAsyncLoadingCard(idPrefix, title, subtitle string) models.BlockItem {
+	return S2View(
+		idPrefix+"_loading_card",
+		"flex flex-col items-center justify-center bg-white rounded-[22rpx] px-[36rpx] py-[56rpx] shadow-sm border-[1rpx] border-[#eceef2] mb-[16rpx] gap-[14rpx]",
+		S2View(
+			idPrefix+"_loading_badge",
+			"w-[88rpx] h-[88rpx] rounded-full bg-[#edf4ff] flex items-center justify-center",
+			S2Icon(idPrefix+"_loading_ico", "chart", "w-[42rpx] h-[42rpx] text-[#165dff]").Build(),
+		).Build(),
+		S2Text(idPrefix+"_loading_t", title, "text-[30rpx] font-bold text-[#101114] text-center").Build(),
+		S2Text(idPrefix+"_loading_desc", subtitle, "text-[24rpx] text-[#727882] text-center leading-[1.55]").Build(),
+		S2View(
+			idPrefix+"_loading_pill",
+			"px-[22rpx] py-[8rpx] rounded-full bg-[#f5f6fa] mt-[4rpx]",
+			S2Text(idPrefix+"_loading_pill_t", "正在连接数据引擎并汇总全量指标…", "text-[21rpx] text-[#8e8e93]").Build(),
+		).Build(),
+	).Build()
+}
+
+// gttAsyncProcessingCard 构建「后台正在获取数据中」专属交互状态卡片（支持一键刷新结果与微信通知提示）。
+func gttAsyncProcessingCard(idPrefix, dataKey, defaultTitle, defaultDesc string, refreshAction *models.BlockAction) models.BlockItem {
+	return S2View(
+		idPrefix+"_proc_card",
+		"flex flex-col items-center bg-white rounded-[22rpx] px-[32rpx] py-[44rpx] shadow-sm border-[1rpx] border-[#dbe8ff] mb-[16rpx] gap-[16rpx]",
+		S2View(
+			idPrefix+"_proc_tag_row",
+			"flex flex-row items-center gap-[8rpx] px-[20rpx] py-[8rpx] rounded-full bg-[#edf4ff]",
+			S2Text(idPrefix+"_proc_dot", "●", "text-[18rpx] text-[#165dff]").Build(),
+			S2Text(idPrefix+"_proc_tag", "后台采集中", "text-[22rpx] font-semibold text-[#165dff]").Build(),
+		).Build(),
+		S2Text(idPrefix+"_proc_t", "{{$data."+dataKey+".processing_title | default:'"+defaultTitle+"'}}", "text-[32rpx] font-bold text-[#101114] text-center").Build(),
+		S2Text(idPrefix+"_proc_desc", "{{$data."+dataKey+".processing_message | default:'"+defaultDesc+"'}}", "text-[24rpx] text-[#555555] text-center leading-[1.6]").Build(),
+		S2View(
+			idPrefix+"_proc_tip_box",
+			"w-full bg-[#f7f9fc] rounded-[14rpx] px-[20rpx] py-[16rpx] flex flex-col gap-[6rpx]",
+			S2Text(idPrefix+"_proc_tip1", "⏳ 首次采集通常耗时 15～60 秒，完成后将自动缓存", "text-[22rpx] text-[#666666]").Build(),
+			S2Text(idPrefix+"_proc_tip2", "📩 采集完成后会自动发送微信「任务完成提醒」，也可直接点击下方刷新", "text-[22rpx] text-[#666666]").Build(),
+		).Build(),
+		S2Button(idPrefix+"_proc_refresh_btn", "立即刷新结果", "w-full h-[80rpx] rounded-full bg-[#165dff] text-white text-[27rpx] font-semibold flex items-center justify-center mt-[6rpx]").
+			WithActiveTW("opacity-85").
+			WithAction(refreshAction).Build(),
+	).Build()
+}
+
+// gttAsyncEmptyCard 构建未查询/暂无数据引导卡片（避免未拿到数据时裸露一屏 0 指标与空图表）。
+func gttAsyncEmptyCard(idPrefix, title, subtitle string, retryAction *models.BlockAction) models.BlockItem {
+	children := []models.BlockItem{
+		S2Icon(idPrefix+"_empty_ico", "search", "w-[48rpx] h-[48rpx] text-[#8e8e93]").Build(),
+		S2Text(idPrefix+"_empty_t", title, "text-[28rpx] font-bold text-[#101114] text-center").Build(),
+		S2Text(idPrefix+"_empty_desc", subtitle, "text-[23rpx] text-[#8e8e93] text-center leading-[1.55]").Build(),
+	}
+	if retryAction != nil {
+		children = append(children, S2Button(idPrefix+"_empty_retry_btn", "重新查询", "px-[44rpx] h-[68rpx] rounded-full bg-[#edf4ff] text-[#165dff] text-[24rpx] font-semibold flex items-center justify-center mt-[6rpx]").
+			WithActiveTW("opacity-80").
+			WithAction(retryAction).Build())
+	}
+	return S2View(
+		idPrefix+"_empty_card",
+		"flex flex-col items-center justify-center bg-white rounded-[22rpx] px-[32rpx] py-[48rpx] shadow-sm border-[1rpx] border-[#eceef2] mb-[16rpx] gap-[12rpx]",
+		children...,
+	).Build()
+}
+
+// gttAsyncErrorCard 构建块级网络/服务端异常态重试卡片。
+func gttAsyncErrorCard(idPrefix, title, subtitle string, retryAction *models.BlockAction) models.BlockItem {
+	return S2View(
+		idPrefix+"_err_card",
+		"flex flex-col items-center justify-center bg-white rounded-[22rpx] px-[32rpx] py-[48rpx] shadow-sm border-[1rpx] border-[#fde2e2] mb-[16rpx] gap-[14rpx]",
+		S2Icon(idPrefix+"_err_ico", "shield", "w-[48rpx] h-[48rpx] text-[#ff9f0a]").Build(),
+		S2Text(idPrefix+"_err_t", title, "text-[28rpx] font-bold text-[#101114] text-center").Build(),
+		S2Text(idPrefix+"_err_desc", subtitle, "text-[23rpx] text-[#727882] text-center leading-[1.55]").Build(),
+		S2Button(idPrefix+"_err_retry_btn", "重新加载", "px-[48rpx] h-[72rpx] rounded-full bg-[#165dff] text-white text-[25rpx] font-semibold flex items-center justify-center mt-[6rpx]").
+			WithActiveTW("opacity-85").
+			WithAction(retryAction).Build(),
 	).Build()
 }
 
@@ -2936,12 +3044,12 @@ func buildGTTPageSpecs() []gttPageSpec {
 			},
 		},
 
-		// 21. artist_search（歌手数据分析 · 严格前置 has_artist_permission 门控防 403 + 1:1 有/无权限双态）
+		// 21. artist_search（歌手数据分析 · 严格前置 has_artist_permission 门控防 403 + 加载中/后台采集中/就绪/空态四态闭环）
 		{
 			PageID: "artist_search",
 			Title:  "歌手数据分析",
 			DataSources: []models.PageDataSource{
-				{Key: "artists", Upstream: "gtt_analytics", Path: "/mini_analysis/u/artist/songs_data", Method: "GET", Trigger: "on_load", Optional: true, When: &models.ConditionRule{Path: "$data.me.has_artist_permission", Eq: true}, Query: map[string]interface{}{
+				{Key: "artists", Upstream: "gtt_analytics", Path: "/mini_analysis/u/artist/songs_data", Method: "GET", Trigger: "on_load", Optional: true, TargetBlocks: []string{"as_content_shell"}, When: &models.ConditionRule{Path: "$data.me.has_artist_permission", Eq: true}, Query: map[string]interface{}{
 					"artist_id":  "{{$query.artist_id | default:$query.q | default:$query.query}}",
 					"start_date": "{{$query.start_date | default:'" + defaultStartDate + "'}}",
 					"end_date":   "{{$query.end_date | default:'" + defaultEndDate + "'}}",
@@ -2968,9 +3076,9 @@ func buildGTTPageSpecs() []gttPageSpec {
 				S2View(
 					"as_unlocked",
 					"flex flex-col w-full",
-					gttSearchPill(
-						"as", "artist_kw", "输入歌手 ID 或主页链接", "分析", "bg-[#165dff]",
-						gttPiggyback(gttQueryAction("/mini_analysis/u/artist/songs_data", "GET", map[string]interface{}{
+					gttSearchPillWithValue(
+						"as", "artist_kw", "{{$state.artist_kw | default:$query.artist_id | default:$query.q}}", "输入歌手 ID 或主页链接", "分析", "bg-[#165dff]",
+						gttPiggyback(gttWrapFetchingAction("as_fetching", gttQueryAction("/mini_analysis/u/artist/songs_data", "GET", map[string]interface{}{
 							"artist_id":  "{{$state.artist_kw | default:$query.artist_id | default:$query.q}}",
 							"start_date": "{{$state.artist_start_date | default:'" + defaultStartDate + "'}}",
 							"end_date":   "{{$state.artist_end_date | default:'" + defaultEndDate + "'}}",
@@ -2979,7 +3087,7 @@ func buildGTTPageSpecs() []gttPageSpec {
 								"type":      "artist",
 								"target_id": "{{$data.artists.artist_id | default:$state.artist_kw | default:$query.artist_id | default:$query.q}}",
 							}, "fav_check", true),
-						)),
+						))),
 					),
 					S2View(
 						"as_date_row",
@@ -2987,112 +3095,192 @@ func buildGTTPageSpecs() []gttPageSpec {
 						S2Picker("as_start_picker", "date", "artist_start_date", "flex flex-row items-center justify-between bg-white rounded-[16rpx] px-[20rpx] py-[14rpx] border-[1rpx] border-[#eceef2]",
 							S2Text("as_start_lbl", "起：{{$state.artist_start_date | default:'"+defaultStartDate+"'}}", "text-[23rpx] text-[#333333]").Build(),
 							S2Icon("as_start_ico", "caret-down", "w-[14rpx] h-[14rpx] text-[#8e8e93]").Build(),
-						).WithAction(gttQueryAction("/mini_analysis/u/artist/songs_data", "GET", map[string]interface{}{
+						).WithAction(gttWrapFetchingAction("as_fetching", gttQueryAction("/mini_analysis/u/artist/songs_data", "GET", map[string]interface{}{
 							"artist_id":  "{{$state.artist_kw | default:$query.artist_id | default:$query.q}}",
 							"start_date": "{{$state.artist_start_date | default:'" + defaultStartDate + "'}}",
 							"end_date":   "{{$state.artist_end_date | default:'" + defaultEndDate + "'}}",
-						}, "artists", true)).Build(),
+						}, "artists", true))).Build(),
 						S2Picker("as_end_picker", "date", "artist_end_date", "flex flex-row items-center justify-between bg-white rounded-[16rpx] px-[20rpx] py-[14rpx] border-[1rpx] border-[#eceef2]",
 							S2Text("as_end_lbl", "止：{{$state.artist_end_date | default:'"+defaultEndDate+"'}}", "text-[23rpx] text-[#333333]").Build(),
 							S2Icon("as_end_ico", "caret-down", "w-[14rpx] h-[14rpx] text-[#8e8e93]").Build(),
-						).WithAction(gttQueryAction("/mini_analysis/u/artist/songs_data", "GET", map[string]interface{}{
+						).WithAction(gttWrapFetchingAction("as_fetching", gttQueryAction("/mini_analysis/u/artist/songs_data", "GET", map[string]interface{}{
 							"artist_id":  "{{$state.artist_kw | default:$query.artist_id | default:$query.q}}",
 							"start_date": "{{$state.artist_start_date | default:'" + defaultStartDate + "'}}",
 							"end_date":   "{{$state.artist_end_date | default:'" + defaultEndDate + "'}}",
-						}, "artists", true)).Build(),
+						}, "artists", true))).Build(),
 					).Build(),
-					// 歌手头部总览卡（含头像与双向收藏爱心切换）
+					// 数据内容壳（挂块级 Loading / Error 占位，并按 fetching / processing / ready / empty 互斥渲染）
 					S2View(
-						"as_hdr_card",
-						"relative flex flex-col bg-white rounded-[20rpx] p-[24rpx] shadow-sm mb-[16rpx] gap-[14rpx]",
+						"as_content_shell",
+						"flex flex-col w-full",
+						// 态 1：页内主动刷新/切换日期加载态
 						S2View(
-							"as_hdr_top",
-							"flex flex-row items-center justify-between gap-[14rpx]",
+							"as_fetching_wrap",
+							"flex flex-col w-full",
+							gttAsyncLoadingCard("as_inline", "正在获取歌手数据…", "正在采集该歌手全量作品与播放趋势，热门歌手首次查询约需 15～60 秒，请稍候。"),
+						).WithVisibleWhen(map[string]interface{}{"path": "$state.as_fetching", "eq": true}).Build(),
+						// 态 2：后台正在采集中（命中分布式锁或超出快返窗口）
+						S2View(
+							"as_processing_wrap",
+							"flex flex-col w-full",
+							gttAsyncProcessingCard(
+								"as", "artists",
+								"歌手数据正在后台获取中",
+								"系统正在后台实时采集该歌手全部作品与播放数据，通常需要 15～60 秒，完成后将自动缓存；您可稍后点击「立即刷新结果」查看。",
+								gttWrapFetchingAction("as_fetching", gttQueryAction("/mini_analysis/u/artist/songs_data", "GET", map[string]interface{}{
+									"artist_id":  "{{$state.artist_kw | default:$data.artists.artist_id | default:$query.artist_id | default:$query.q}}",
+									"start_date": "{{$state.artist_start_date | default:'" + defaultStartDate + "'}}",
+									"end_date":   "{{$state.artist_end_date | default:'" + defaultEndDate + "'}}",
+								}, "artists", true,
+									*gttQueryAction("/mini_analysis/u/favorite/is", "GET", map[string]interface{}{
+										"type":      "artist",
+										"target_id": "{{$data.artists.artist_id | default:$state.artist_kw | default:$query.artist_id | default:$query.q}}",
+									}, "fav_check", true),
+								)),
+							),
+						).WithVisibleWhen(map[string]interface{}{
+							"and": []interface{}{
+								map[string]interface{}{"path": "$state.as_fetching", "neq": true},
+								map[string]interface{}{"path": "$data.artists.is_processing", "eq": true},
+							},
+						}).Build(),
+						// 态 3：无数据 / 等待输入引导卡（绝不裸露全 0 指标与空图表）
+						S2View(
+							"as_empty_wrap",
+							"flex flex-col w-full",
+							gttAsyncEmptyCard(
+								"as",
+								"暂无歌手聚合数据",
+								"请在上方输入歌手 ID 或主页链接点击「分析」，若刚刚点击歌手跳转且暂未返回，可点击下方按钮重新拉取。",
+								gttWrapFetchingAction("as_fetching", gttQueryAction("/mini_analysis/u/artist/songs_data", "GET", map[string]interface{}{
+									"artist_id":  "{{$state.artist_kw | default:$query.artist_id | default:$query.q}}",
+									"start_date": "{{$state.artist_start_date | default:'" + defaultStartDate + "'}}",
+									"end_date":   "{{$state.artist_end_date | default:'" + defaultEndDate + "'}}",
+								}, "artists", true)),
+							),
+						).WithVisibleWhen(map[string]interface{}{
+							"and": []interface{}{
+								map[string]interface{}{"path": "$state.as_fetching", "neq": true},
+								map[string]interface{}{"path": "$data.artists.is_processing", "neq": true},
+								map[string]interface{}{"path": "$data.artists.has_data", "neq": true},
+							},
+						}).Build(),
+						// 态 4：数据就绪完整展示区
+						S2View(
+							"as_ready_wrap",
+							"flex flex-col w-full",
+							// 歌手头部总览卡（含头像与双向收藏爱心切换）
 							S2View(
-								"as_hdr_left",
-								"flex flex-row items-center gap-[14rpx] flex-1 overflow-hidden",
-								S2Image("as_avatar", "{{$data.artists.artist_avatar}}", "w-[76rpx] h-[76rpx] rounded-full bg-[#eef1f6] shrink-0 overflow-hidden").
-									WithVisibleWhen(map[string]interface{}{"path": "$data.artists.artist_avatar", "neq": ""}).Build(),
-								S2Text("as_name", "{{$data.artists.artist_name | default:'歌手数据概览'}}", "text-[34rpx] font-bold text-[#101114] truncate flex-1").Build(),
+								"as_hdr_card",
+								"relative flex flex-col bg-white rounded-[20rpx] p-[24rpx] shadow-sm mb-[16rpx] gap-[14rpx]",
+								S2View(
+									"as_hdr_top",
+									"flex flex-row items-center justify-between gap-[14rpx]",
+									S2View(
+										"as_hdr_left",
+										"flex flex-row items-center gap-[14rpx] flex-1 overflow-hidden",
+										S2Image("as_avatar", "{{$data.artists.artist_avatar}}", "w-[76rpx] h-[76rpx] rounded-full bg-[#eef1f6] shrink-0 overflow-hidden").
+											WithVisibleWhen(map[string]interface{}{
+												"and": []interface{}{
+													map[string]interface{}{"path": "$data.artists.artist_avatar", "exists": true},
+													map[string]interface{}{"path": "$data.artists.artist_avatar", "neq": ""},
+												},
+											}).Build(),
+										S2Text("as_name", "{{$data.artists.artist_name | default:'歌手数据概览'}}", "text-[34rpx] font-bold text-[#101114] truncate flex-1").Build(),
+									).Build(),
+									S2View(
+										"as_fav_add_btn",
+										"w-[60rpx] h-[60rpx] flex items-center justify-center shrink-0",
+										S2Text("as_fav_add_ico", "♡", "text-[42rpx] text-[#8e8e93]").Build(),
+									).WithVisibleWhen(map[string]interface{}{
+										"and": []interface{}{
+											map[string]interface{}{"path": "$data.artists.artist_id", "neq": ""},
+											map[string]interface{}{"path": "$data.fav_check.is_favorite", "neq": true},
+										},
+									}).WithActiveTW("opacity-70").WithAction(gttPostAction("/mini_analysis/u/favorite/add", map[string]interface{}{
+										"type":      "artist",
+										"target_id": "{{$data.artists.artist_id | default:$query.artist_id | default:$query.q}}",
+									}, "", false,
+										*gttQueryAction("/mini_analysis/u/favorite/is", "GET", map[string]interface{}{
+											"type":      "artist",
+											"target_id": "{{$data.artists.artist_id | default:$query.artist_id | default:$query.q}}",
+										}, "fav_check", true),
+										models.BlockAction{Type: "toast", Payload: map[string]interface{}{"text": "收藏歌手成功"}},
+									)).Build(),
+									S2View(
+										"as_fav_rm_btn",
+										"w-[60rpx] h-[60rpx] flex items-center justify-center shrink-0",
+										S2Text("as_fav_rm_ico", "♥", "text-[42rpx] text-[#ff3b30]").Build(),
+									).WithVisibleWhen(map[string]interface{}{
+										"and": []interface{}{
+											map[string]interface{}{"path": "$data.artists.artist_id", "neq": ""},
+											map[string]interface{}{"path": "$data.fav_check.is_favorite", "eq": true},
+										},
+									}).WithActiveTW("opacity-70").WithAction(gttPostAction("/mini_analysis/u/favorite/remove", map[string]interface{}{
+										"type":      "artist",
+										"target_id": "{{$data.artists.artist_id | default:$query.artist_id | default:$query.q}}",
+									}, "", false,
+										*gttQueryAction("/mini_analysis/u/favorite/is", "GET", map[string]interface{}{
+											"type":      "artist",
+											"target_id": "{{$data.artists.artist_id | default:$query.artist_id | default:$query.q}}",
+										}, "fav_check", true),
+										models.BlockAction{Type: "toast", Payload: map[string]interface{}{"text": "取消收藏成功"}},
+									)).Build(),
+								).Build(),
+								S2View(
+									"as_kpi_grid",
+									"grid grid-cols-2 gap-[12rpx]",
+									S2View("as_k1", "bg-[#f8f9fb] rounded-[14rpx] p-[18rpx] flex flex-col items-center gap-[4rpx]", S2Text("as_k1v", "{{$data.artists.total_play_formatted | default:'0'}}", "text-[32rpx] font-bold text-[#07c160]").Build(), S2Text("as_k1k", "区间总播放量", "text-[21rpx] text-[#8e8e93]").Build()).Build(),
+									S2View("as_k2", "bg-[#f8f9fb] rounded-[14rpx] p-[18rpx] flex flex-col items-center gap-[4rpx]", S2Text("as_k2v", "{{$data.artists.total_eff_formatted | default:'0'}}", "text-[32rpx] font-bold text-[#1677ff]").Build(), S2Text("as_k2k", "总有效播放量", "text-[21rpx] text-[#8e8e93]").Build()).Build(),
+									S2View("as_k3", "bg-[#f8f9fb] rounded-[14rpx] p-[18rpx] flex flex-col items-center gap-[4rpx]", S2Text("as_k3v", "{{$data.artists.efficiency_rate | default:'0%'}}", "text-[32rpx] font-bold text-[#ff7a00]").Build(), S2Text("as_k3k", "有效播放率", "text-[21rpx] text-[#8e8e93]").Build()).Build(),
+									S2View("as_k4", "bg-[#f8f9fb] rounded-[14rpx] p-[18rpx] flex flex-col items-center gap-[4rpx]", S2Text("as_k4v", "{{$data.artists.song_count | default:'0'}}", "text-[32rpx] font-bold text-[#7b2ff7]").Build(), S2Text("as_k4k", "收录作品数", "text-[21rpx] text-[#8e8e93]").Build()).Build(),
+								).Build(),
 							).Build(),
 							S2View(
-								"as_fav_add_btn",
-								"w-[60rpx] h-[60rpx] flex items-center justify-center shrink-0",
-								S2Text("as_fav_add_ico", "♡", "text-[42rpx] text-[#8e8e93]").Build(),
-							).WithVisibleWhen(map[string]interface{}{
-								"and": []interface{}{
-									map[string]interface{}{"path": "$data.artists.artist_id", "neq": ""},
-									map[string]interface{}{"path": "$data.fav_check.is_favorite", "neq": true},
-								},
-							}).WithActiveTW("opacity-70").WithAction(gttPostAction("/mini_analysis/u/favorite/add", map[string]interface{}{
-								"type":      "artist",
-								"target_id": "{{$data.artists.artist_id | default:$query.artist_id | default:$query.q}}",
-							}, "", false,
-								*gttQueryAction("/mini_analysis/u/favorite/is", "GET", map[string]interface{}{
-									"type":      "artist",
-									"target_id": "{{$data.artists.artist_id | default:$query.artist_id | default:$query.q}}",
-								}, "fav_check", true),
-								models.BlockAction{Type: "toast", Payload: map[string]interface{}{"text": "收藏歌手成功"}},
-							)).Build(),
+								"as_chart_card",
+								"bg-white rounded-[20rpx] p-[24rpx] shadow-sm mb-[16rpx]",
+								S2Text("as_chart_t", "播放量趋势", "text-[28rpx] font-bold text-[#101114] mb-[12rpx]").Build(),
+								S2Chart("as_chart", "line", "w-full").WithProps(map[string]interface{}{"height": 190, "area": true, "y_axis_name": "播放量", "x_axis": "{{$data.artists.dates}}", "series": "{{$data.artists.trend_series}}"}).Build(),
+							).Build(),
 							S2View(
-								"as_fav_rm_btn",
-								"w-[60rpx] h-[60rpx] flex items-center justify-center shrink-0",
-								S2Text("as_fav_rm_ico", "♥", "text-[42rpx] text-[#ff3b30]").Build(),
-							).WithVisibleWhen(map[string]interface{}{
-								"and": []interface{}{
-									map[string]interface{}{"path": "$data.artists.artist_id", "neq": ""},
-									map[string]interface{}{"path": "$data.fav_check.is_favorite", "eq": true},
-								},
-							}).WithActiveTW("opacity-70").WithAction(gttPostAction("/mini_analysis/u/favorite/remove", map[string]interface{}{
-								"type":      "artist",
-								"target_id": "{{$data.artists.artist_id | default:$query.artist_id | default:$query.q}}",
-							}, "", false,
-								*gttQueryAction("/mini_analysis/u/favorite/is", "GET", map[string]interface{}{
-									"type":      "artist",
-									"target_id": "{{$data.artists.artist_id | default:$query.artist_id | default:$query.q}}",
-								}, "fav_check", true),
-								models.BlockAction{Type: "toast", Payload: map[string]interface{}{"text": "取消收藏成功"}},
-							)).Build(),
-						).Build(),
-						S2View(
-							"as_kpi_grid",
-							"grid grid-cols-2 gap-[12rpx]",
-							S2View("as_k1", "bg-[#f8f9fb] rounded-[14rpx] p-[18rpx] flex flex-col items-center gap-[4rpx]", S2Text("as_k1v", "{{$data.artists.total_play_formatted | default:'0'}}", "text-[32rpx] font-bold text-[#07c160]").Build(), S2Text("as_k1k", "区间总播放量", "text-[21rpx] text-[#8e8e93]").Build()).Build(),
-							S2View("as_k2", "bg-[#f8f9fb] rounded-[14rpx] p-[18rpx] flex flex-col items-center gap-[4rpx]", S2Text("as_k2v", "{{$data.artists.total_eff_formatted | default:'0'}}", "text-[32rpx] font-bold text-[#1677ff]").Build(), S2Text("as_k2k", "总有效播放量", "text-[21rpx] text-[#8e8e93]").Build()).Build(),
-							S2View("as_k3", "bg-[#f8f9fb] rounded-[14rpx] p-[18rpx] flex flex-col items-center gap-[4rpx]", S2Text("as_k3v", "{{$data.artists.efficiency_rate | default:'0%'}}", "text-[32rpx] font-bold text-[#ff7a00]").Build(), S2Text("as_k3k", "有效播放率", "text-[21rpx] text-[#8e8e93]").Build()).Build(),
-							S2View("as_k4", "bg-[#f8f9fb] rounded-[14rpx] p-[18rpx] flex flex-col items-center gap-[4rpx]", S2Text("as_k4v", "{{$data.artists.song_count | default:'0'}}", "text-[32rpx] font-bold text-[#7b2ff7]").Build(), S2Text("as_k4k", "收录作品数", "text-[21rpx] text-[#8e8e93]").Build()).Build(),
-						).Build(),
+								"as_eff_card",
+								"bg-white rounded-[20rpx] p-[24rpx] shadow-sm mb-[16rpx]",
+								S2Text("as_eff_t", "有效播放率趋势 (%)", "text-[28rpx] font-bold text-[#101114] mb-[12rpx]").Build(),
+								S2Chart("as_eff_chart", "line", "w-full").WithProps(map[string]interface{}{"height": 180, "x_axis": "{{$data.artists.dates}}", "series": "{{$data.artists.eff_rate_series}}"}).Build(),
+							).Build(),
+							S2View(
+								"as_ch_card",
+								"bg-white rounded-[20rpx] p-[24rpx] shadow-sm mb-[16rpx]",
+								S2Text("as_ch_t", "渠道分布", "text-[28rpx] font-bold text-[#101114] mb-[12rpx]").Build(),
+								S2Chart("as_ch_chart", "bar", "w-full").WithProps(map[string]interface{}{"height": 190, "y_axis_name": "播放量", "x_axis": "{{$data.artists.channel_x_axis}}", "series": "{{$data.artists.channel_series}}"}).Build(),
+							).Build(),
+							gttAnalysisSongList("as_list", "区间播放", "{{$data.artists.songs}}", "暂无歌手作品数据", gttNavAction("search_result", map[string]interface{}{"song_id": "$item.song_id"})),
+						).WithVisibleWhen(map[string]interface{}{
+							"and": []interface{}{
+								map[string]interface{}{"path": "$state.as_fetching", "neq": true},
+								map[string]interface{}{"path": "$data.artists.has_data", "eq": true},
+							},
+						}).Build(),
+					).WithLoading(
+						gttAsyncLoadingCard("as_init", "正在获取歌手数据…", "正在实时采集该歌手全量作品与播放数据，热门歌手首次查询约需 15～60 秒，请稍候。"),
+					).WithError(
+						gttAsyncErrorCard("as", "获取歌手数据暂未完成", "后台采集耗时较长或网络波动，请稍后点击下方按钮重新加载。", gttWrapFetchingAction("as_fetching", gttQueryAction("/mini_analysis/u/artist/songs_data", "GET", map[string]interface{}{
+							"artist_id":  "{{$state.artist_kw | default:$query.artist_id | default:$query.q}}",
+							"start_date": "{{$state.artist_start_date | default:'" + defaultStartDate + "'}}",
+							"end_date":   "{{$state.artist_end_date | default:'" + defaultEndDate + "'}}",
+						}, "artists", true))),
 					).Build(),
-					S2View(
-						"as_chart_card",
-						"bg-white rounded-[20rpx] p-[24rpx] shadow-sm mb-[16rpx]",
-						S2Text("as_chart_t", "播放量趋势", "text-[28rpx] font-bold text-[#101114] mb-[12rpx]").Build(),
-						S2Chart("as_chart", "line", "w-full").WithProps(map[string]interface{}{"height": 190, "area": true, "y_axis_name": "播放量", "x_axis": "{{$data.artists.dates}}", "series": "{{$data.artists.trend_series}}"}).Build(),
-					).Build(),
-					S2View(
-						"as_eff_card",
-						"bg-white rounded-[20rpx] p-[24rpx] shadow-sm mb-[16rpx]",
-						S2Text("as_eff_t", "有效播放率趋势 (%)", "text-[28rpx] font-bold text-[#101114] mb-[12rpx]").Build(),
-						S2Chart("as_eff_chart", "line", "w-full").WithProps(map[string]interface{}{"height": 180, "x_axis": "{{$data.artists.dates}}", "series": "{{$data.artists.eff_rate_series}}"}).Build(),
-					).Build(),
-					S2View(
-						"as_ch_card",
-						"bg-white rounded-[20rpx] p-[24rpx] shadow-sm mb-[16rpx]",
-						S2Text("as_ch_t", "渠道分布", "text-[28rpx] font-bold text-[#101114] mb-[12rpx]").Build(),
-						S2Chart("as_ch_chart", "bar", "w-full").WithProps(map[string]interface{}{"height": 190, "y_axis_name": "播放量", "x_axis": "{{$data.artists.channel_x_axis}}", "series": "{{$data.artists.channel_series}}"}).Build(),
-					).Build(),
-					gttAnalysisSongList("as_list", "区间播放", "{{$data.artists.songs}}", "暂无歌手作品数据", gttNavAction("search_result", map[string]interface{}{"song_id": "$item.song_id"})),
 				).WithVisibleWhen(map[string]interface{}{"path": "$data.me.has_artist_permission", "eq": true}).Build(),
 				gttVIPServiceModal("as", "申请开通歌手数据分析"),
 			},
 		},
 
-		// 22. user_search（达人/用户歌单聚合 · 严格前置 has_user_playlist_permission 门控防 403 + 1:1 有/无权限双态）
+		// 22. user_search（达人/用户歌单聚合 · 严格前置 has_user_playlist_permission 门控防 403 + 加载中/后台采集中/就绪/空态四态闭环）
 		{
 			PageID: "user_search",
 			Title:  "用户歌单分析",
 			DataSources: []models.PageDataSource{
-				{Key: "users", Upstream: "gtt_analytics", Path: "/mini_analysis/u/user/playlists_data", Method: "GET", Trigger: "on_load", Optional: true, When: &models.ConditionRule{Path: "$data.me.has_user_playlist_permission", Eq: true}, Query: map[string]interface{}{
+				{Key: "users", Upstream: "gtt_analytics", Path: "/mini_analysis/u/user/playlists_data", Method: "GET", Trigger: "on_load", Optional: true, TargetBlocks: []string{"us_content_shell"}, When: &models.ConditionRule{Path: "$data.me.has_user_playlist_permission", Eq: true}, Query: map[string]interface{}{
 					"user_id":    "{{$query.user_id | default:$query.q | default:$query.query}}",
 					"start_date": "{{$query.start_date | default:'" + defaultStartDate + "'}}",
 					"end_date":   "{{$query.end_date | default:'" + defaultEndDate + "'}}",
@@ -3119,9 +3307,9 @@ func buildGTTPageSpecs() []gttPageSpec {
 				S2View(
 					"us_unlocked",
 					"flex flex-col w-full",
-					gttSearchPill(
-						"us", "user_kw", "输入达人用户 ID 或主页链接", "分析", "bg-[#165dff]",
-						gttPiggyback(gttQueryAction("/mini_analysis/u/user/playlists_data", "GET", map[string]interface{}{
+					gttSearchPillWithValue(
+						"us", "user_kw", "{{$state.user_kw | default:$query.user_id | default:$query.q}}", "输入达人用户 ID 或主页链接", "分析", "bg-[#165dff]",
+						gttPiggyback(gttWrapFetchingAction("us_fetching", gttQueryAction("/mini_analysis/u/user/playlists_data", "GET", map[string]interface{}{
 							"user_id":    "{{$state.user_kw | default:$query.user_id | default:$query.q}}",
 							"start_date": "{{$state.user_start_date | default:'" + defaultStartDate + "'}}",
 							"end_date":   "{{$state.user_end_date | default:'" + defaultEndDate + "'}}",
@@ -3130,7 +3318,7 @@ func buildGTTPageSpecs() []gttPageSpec {
 								"type":      "user_playlist",
 								"target_id": "{{$data.users.user_id | default:$state.user_kw | default:$query.user_id | default:$query.q}}",
 							}, "fav_check", true),
-						)),
+						))),
 					),
 					S2View(
 						"us_date_row",
@@ -3138,92 +3326,168 @@ func buildGTTPageSpecs() []gttPageSpec {
 						S2Picker("us_start_picker", "date", "user_start_date", "flex flex-row items-center justify-between bg-white rounded-[16rpx] px-[20rpx] py-[14rpx] border-[1rpx] border-[#eceef2]",
 							S2Text("us_start_lbl", "起：{{$state.user_start_date | default:'"+defaultStartDate+"'}}", "text-[23rpx] text-[#333333]").Build(),
 							S2Icon("us_start_ico", "caret-down", "w-[14rpx] h-[14rpx] text-[#8e8e93]").Build(),
-						).WithAction(gttQueryAction("/mini_analysis/u/user/playlists_data", "GET", map[string]interface{}{
+						).WithAction(gttWrapFetchingAction("us_fetching", gttQueryAction("/mini_analysis/u/user/playlists_data", "GET", map[string]interface{}{
 							"user_id":    "{{$state.user_kw | default:$query.user_id | default:$query.q}}",
 							"start_date": "{{$state.user_start_date | default:'" + defaultStartDate + "'}}",
 							"end_date":   "{{$state.user_end_date | default:'" + defaultEndDate + "'}}",
-						}, "users", true)).Build(),
+						}, "users", true))).Build(),
 						S2Picker("us_end_picker", "date", "user_end_date", "flex flex-row items-center justify-between bg-white rounded-[16rpx] px-[20rpx] py-[14rpx] border-[1rpx] border-[#eceef2]",
 							S2Text("us_end_lbl", "止：{{$state.user_end_date | default:'"+defaultEndDate+"'}}", "text-[23rpx] text-[#333333]").Build(),
 							S2Icon("us_end_ico", "caret-down", "w-[14rpx] h-[14rpx] text-[#8e8e93]").Build(),
-						).WithAction(gttQueryAction("/mini_analysis/u/user/playlists_data", "GET", map[string]interface{}{
+						).WithAction(gttWrapFetchingAction("us_fetching", gttQueryAction("/mini_analysis/u/user/playlists_data", "GET", map[string]interface{}{
 							"user_id":    "{{$state.user_kw | default:$query.user_id | default:$query.q}}",
 							"start_date": "{{$state.user_start_date | default:'" + defaultStartDate + "'}}",
 							"end_date":   "{{$state.user_end_date | default:'" + defaultEndDate + "'}}",
-						}, "users", true)).Build(),
+						}, "users", true))).Build(),
 					).Build(),
+					// 数据内容壳（挂块级 Loading / Error 占位，并按 fetching / processing / ready / empty 互斥渲染）
 					S2View(
-						"us_hdr_card",
-						"flex flex-col bg-white rounded-[20rpx] p-[24rpx] shadow-sm mb-[16rpx] gap-[14rpx]",
-						S2View("us_hdr_top", "flex flex-row items-center justify-between gap-[12rpx]",
-							S2View("us_hdr_left", "flex flex-row items-center gap-[12rpx] flex-1 overflow-hidden",
-								S2Image("us_avatar", "{{$data.users.user_avatar}}", "w-[68rpx] h-[68rpx] rounded-full bg-[#eef1f6] shrink-0 overflow-hidden").
-									WithVisibleWhen(map[string]interface{}{"path": "$data.users.user_avatar", "neq": ""}).Build(),
-								S2View("us_hdr_meta", "flex flex-col flex-1 overflow-hidden",
-									S2Text("us_name", "{{$data.users.nickname | default:'用户歌单矩阵'}}", "text-[32rpx] font-bold text-[#101114] truncate").Build(),
-									S2Text("us_cnt", "共 {{$data.users.playlist_count | default:'0'}} 个歌单", "text-[22rpx] text-[#8e8e93]").Build(),
+						"us_content_shell",
+						"flex flex-col w-full",
+						S2View(
+							"us_fetching_wrap",
+							"flex flex-col w-full",
+							gttAsyncLoadingCard("us_inline", "正在获取用户歌单数据…", "正在采集该达人名下全部歌单与增量趋势，首次查询约需 15～60 秒，请稍候。"),
+						).WithVisibleWhen(map[string]interface{}{"path": "$state.us_fetching", "eq": true}).Build(),
+						S2View(
+							"us_processing_wrap",
+							"flex flex-col w-full",
+							gttAsyncProcessingCard(
+								"us", "users",
+								"用户歌单数据正在后台获取中",
+								"系统正在后台实时采集该用户全部歌单及播放增量数据，通常需要 15～60 秒，完成后将自动缓存；您可稍后点击「立即刷新结果」查看。",
+								gttWrapFetchingAction("us_fetching", gttQueryAction("/mini_analysis/u/user/playlists_data", "GET", map[string]interface{}{
+									"user_id":    "{{$state.user_kw | default:$data.users.user_id | default:$query.user_id | default:$query.q}}",
+									"start_date": "{{$state.user_start_date | default:'" + defaultStartDate + "'}}",
+									"end_date":   "{{$state.user_end_date | default:'" + defaultEndDate + "'}}",
+								}, "users", true,
+									*gttQueryAction("/mini_analysis/u/favorite/is", "GET", map[string]interface{}{
+										"type":      "user_playlist",
+										"target_id": "{{$data.users.user_id | default:$state.user_kw | default:$query.user_id | default:$query.q}}",
+									}, "fav_check", true),
+								)),
+							),
+						).WithVisibleWhen(map[string]interface{}{
+							"and": []interface{}{
+								map[string]interface{}{"path": "$state.us_fetching", "neq": true},
+								map[string]interface{}{"path": "$data.users.is_processing", "eq": true},
+							},
+						}).Build(),
+						S2View(
+							"us_empty_wrap",
+							"flex flex-col w-full",
+							gttAsyncEmptyCard(
+								"us",
+								"暂无用户歌单数据",
+								"请在上方输入达人用户 ID 或主页链接点击「分析」，若刚刚点击达人跳转且暂未返回，可点击下方按钮重新拉取。",
+								gttWrapFetchingAction("us_fetching", gttQueryAction("/mini_analysis/u/user/playlists_data", "GET", map[string]interface{}{
+									"user_id":    "{{$state.user_kw | default:$query.user_id | default:$query.q}}",
+									"start_date": "{{$state.user_start_date | default:'" + defaultStartDate + "'}}",
+									"end_date":   "{{$state.user_end_date | default:'" + defaultEndDate + "'}}",
+								}, "users", true)),
+							),
+						).WithVisibleWhen(map[string]interface{}{
+							"and": []interface{}{
+								map[string]interface{}{"path": "$state.us_fetching", "neq": true},
+								map[string]interface{}{"path": "$data.users.is_processing", "neq": true},
+								map[string]interface{}{"path": "$data.users.has_data", "neq": true},
+							},
+						}).Build(),
+						S2View(
+							"us_ready_wrap",
+							"flex flex-col w-full",
+							S2View(
+								"us_hdr_card",
+								"flex flex-col bg-white rounded-[20rpx] p-[24rpx] shadow-sm mb-[16rpx] gap-[14rpx]",
+								S2View("us_hdr_top", "flex flex-row items-center justify-between gap-[12rpx]",
+									S2View("us_hdr_left", "flex flex-row items-center gap-[12rpx] flex-1 overflow-hidden",
+										S2Image("us_avatar", "{{$data.users.user_avatar}}", "w-[68rpx] h-[68rpx] rounded-full bg-[#eef1f6] shrink-0 overflow-hidden").
+											WithVisibleWhen(map[string]interface{}{
+												"and": []interface{}{
+													map[string]interface{}{"path": "$data.users.user_avatar", "exists": true},
+													map[string]interface{}{"path": "$data.users.user_avatar", "neq": ""},
+												},
+											}).Build(),
+										S2View("us_hdr_meta", "flex flex-col flex-1 overflow-hidden",
+											S2Text("us_name", "{{$data.users.nickname | default:'用户歌单矩阵'}}", "text-[32rpx] font-bold text-[#101114] truncate").Build(),
+											S2Text("us_cnt", "共 {{$data.users.playlist_count | default:'0'}} 个歌单", "text-[22rpx] text-[#8e8e93]").Build(),
+										).Build(),
+									).Build(),
+									S2View(
+										"us_fav_add_btn",
+										"w-[60rpx] h-[60rpx] flex items-center justify-center shrink-0",
+										S2Text("us_fav_add_ico", "♡", "text-[42rpx] text-[#8e8e93]").Build(),
+									).WithVisibleWhen(map[string]interface{}{
+										"and": []interface{}{
+											map[string]interface{}{"path": "$data.users.user_id", "neq": ""},
+											map[string]interface{}{"path": "$data.fav_check.is_favorite", "neq": true},
+										},
+									}).WithActiveTW("opacity-70").WithAction(gttPostAction("/mini_analysis/u/favorite/add", map[string]interface{}{
+										"type":      "user_playlist",
+										"target_id": "{{$data.users.user_id | default:$query.user_id | default:$query.q}}",
+									}, "", false,
+										*gttQueryAction("/mini_analysis/u/favorite/is", "GET", map[string]interface{}{
+											"type":      "user_playlist",
+											"target_id": "{{$data.users.user_id | default:$query.user_id | default:$query.q}}",
+										}, "fav_check", true),
+										models.BlockAction{Type: "toast", Payload: map[string]interface{}{"text": "收藏达人成功"}},
+									)).Build(),
+									S2View(
+										"us_fav_rm_btn",
+										"w-[60rpx] h-[60rpx] flex items-center justify-center shrink-0",
+										S2Text("us_fav_rm_ico", "♥", "text-[42rpx] text-[#ff3b30]").Build(),
+									).WithVisibleWhen(map[string]interface{}{
+										"and": []interface{}{
+											map[string]interface{}{"path": "$data.users.user_id", "neq": ""},
+											map[string]interface{}{"path": "$data.fav_check.is_favorite", "eq": true},
+										},
+									}).WithActiveTW("opacity-70").WithAction(gttPostAction("/mini_analysis/u/favorite/remove", map[string]interface{}{
+										"type":      "user_playlist",
+										"target_id": "{{$data.users.user_id | default:$query.user_id | default:$query.q}}",
+									}, "", false,
+										*gttQueryAction("/mini_analysis/u/favorite/is", "GET", map[string]interface{}{
+											"type":      "user_playlist",
+											"target_id": "{{$data.users.user_id | default:$query.user_id | default:$query.q}}",
+										}, "fav_check", true),
+										models.BlockAction{Type: "toast", Payload: map[string]interface{}{"text": "取消收藏成功"}},
+									)).Build(),
 								).Build(),
+								S2View(
+									"us_sum_grid",
+									"grid grid-cols-2 gap-[12rpx]",
+									S2View("us_k1", "bg-[#f8f9fb] rounded-[14rpx] p-[18rpx] flex flex-col items-center gap-[4rpx]", S2Text("us_k1v", "{{$data.users.total_play_formatted | default:'0'}}", "text-[30rpx] font-bold text-[#101114]").Build(), S2Text("us_k1k", "总播放量", "text-[21rpx] text-[#8e8e93]").Build()).Build(),
+									S2View("us_k2", "bg-[#f2fbf6] rounded-[14rpx] p-[18rpx] flex flex-col items-center gap-[4rpx]", S2Text("us_k2v", "+{{$data.users.total_play_incr_formatted | default:'0'}}", "text-[30rpx] font-bold text-[#07c160]").Build(), S2Text("us_k2k", "播放增量", "text-[21rpx] text-[#8e8e93]").Build()).Build(),
+									S2View("us_k3", "bg-[#f8f9fb] rounded-[14rpx] p-[18rpx] flex flex-col items-center gap-[4rpx]", S2Text("us_k3v", "{{$data.users.total_subscribed_formatted | default:'0'}}", "text-[30rpx] font-bold text-[#1677ff]").Build(), S2Text("us_k3k", "总收藏数", "text-[21rpx] text-[#8e8e93]").Build()).Build(),
+									S2View("us_k4", "bg-[#f2fbf6] rounded-[14rpx] p-[18rpx] flex flex-col items-center gap-[4rpx]", S2Text("us_k4v", "+{{$data.users.total_subscribed_incr_formatted | default:'0'}}", "text-[30rpx] font-bold text-[#07c160]").Build(), S2Text("us_k4k", "收藏增量", "text-[21rpx] text-[#8e8e93]").Build()).Build(),
+								).Build(),
+								S2Button("us_monitor_btn", "一键监听全部歌单", "w-full h-[74rpx] rounded-full bg-[#165dff] text-white text-[25rpx] font-semibold flex items-center justify-center").
+									WithActiveTW("opacity-80").
+									WithAction(gttPiggyback(gttPostAction("/mini_analysis/u/user/monitor_all_playlists", map[string]interface{}{
+										"user_id": "{{$data.users.user_id | default:$state.user_kw | default:$query.user_id}}",
+									}, "", false, models.BlockAction{Type: "toast", Payload: map[string]interface{}{"text": "已开启监控该用户全部歌单"}}))).Build(),
 							).Build(),
 							S2View(
-								"us_fav_add_btn",
-								"w-[60rpx] h-[60rpx] flex items-center justify-center shrink-0",
-								S2Text("us_fav_add_ico", "♡", "text-[42rpx] text-[#8e8e93]").Build(),
-							).WithVisibleWhen(map[string]interface{}{
-								"and": []interface{}{
-									map[string]interface{}{"path": "$data.users.user_id", "neq": ""},
-									map[string]interface{}{"path": "$data.fav_check.is_favorite", "neq": true},
-								},
-							}).WithActiveTW("opacity-70").WithAction(gttPostAction("/mini_analysis/u/favorite/add", map[string]interface{}{
-								"type":      "user_playlist",
-								"target_id": "{{$data.users.user_id | default:$query.user_id | default:$query.q}}",
-							}, "", false,
-								*gttQueryAction("/mini_analysis/u/favorite/is", "GET", map[string]interface{}{
-									"type":      "user_playlist",
-									"target_id": "{{$data.users.user_id | default:$query.user_id | default:$query.q}}",
-								}, "fav_check", true),
-								models.BlockAction{Type: "toast", Payload: map[string]interface{}{"text": "收藏达人成功"}},
-							)).Build(),
-							S2View(
-								"us_fav_rm_btn",
-								"w-[60rpx] h-[60rpx] flex items-center justify-center shrink-0",
-								S2Text("us_fav_rm_ico", "♥", "text-[42rpx] text-[#ff3b30]").Build(),
-							).WithVisibleWhen(map[string]interface{}{
-								"and": []interface{}{
-									map[string]interface{}{"path": "$data.users.user_id", "neq": ""},
-									map[string]interface{}{"path": "$data.fav_check.is_favorite", "eq": true},
-								},
-							}).WithActiveTW("opacity-70").WithAction(gttPostAction("/mini_analysis/u/favorite/remove", map[string]interface{}{
-								"type":      "user_playlist",
-								"target_id": "{{$data.users.user_id | default:$query.user_id | default:$query.q}}",
-							}, "", false,
-								*gttQueryAction("/mini_analysis/u/favorite/is", "GET", map[string]interface{}{
-									"type":      "user_playlist",
-									"target_id": "{{$data.users.user_id | default:$query.user_id | default:$query.q}}",
-								}, "fav_check", true),
-								models.BlockAction{Type: "toast", Payload: map[string]interface{}{"text": "取消收藏成功"}},
-							)).Build(),
-						).Build(),
-						S2View(
-							"us_sum_grid",
-							"grid grid-cols-2 gap-[12rpx]",
-							S2View("us_k1", "bg-[#f8f9fb] rounded-[14rpx] p-[18rpx] flex flex-col items-center gap-[4rpx]", S2Text("us_k1v", "{{$data.users.total_play_formatted | default:'0'}}", "text-[30rpx] font-bold text-[#101114]").Build(), S2Text("us_k1k", "总播放量", "text-[21rpx] text-[#8e8e93]").Build()).Build(),
-							S2View("us_k2", "bg-[#f2fbf6] rounded-[14rpx] p-[18rpx] flex flex-col items-center gap-[4rpx]", S2Text("us_k2v", "+{{$data.users.total_play_incr_formatted | default:'0'}}", "text-[30rpx] font-bold text-[#07c160]").Build(), S2Text("us_k2k", "播放增量", "text-[21rpx] text-[#8e8e93]").Build()).Build(),
-							S2View("us_k3", "bg-[#f8f9fb] rounded-[14rpx] p-[18rpx] flex flex-col items-center gap-[4rpx]", S2Text("us_k3v", "{{$data.users.total_subscribed_formatted | default:'0'}}", "text-[30rpx] font-bold text-[#1677ff]").Build(), S2Text("us_k3k", "总收藏数", "text-[21rpx] text-[#8e8e93]").Build()).Build(),
-							S2View("us_k4", "bg-[#f2fbf6] rounded-[14rpx] p-[18rpx] flex flex-col items-center gap-[4rpx]", S2Text("us_k4v", "+{{$data.users.total_subscribed_incr_formatted | default:'0'}}", "text-[30rpx] font-bold text-[#07c160]").Build(), S2Text("us_k4k", "收藏增量", "text-[21rpx] text-[#8e8e93]").Build()).Build(),
-						).Build(),
-						S2Button("us_monitor_btn", "一键监听全部歌单", "w-full h-[74rpx] rounded-full bg-[#165dff] text-white text-[25rpx] font-semibold flex items-center justify-center").
-							WithActiveTW("opacity-80").
-							WithAction(gttPiggyback(gttPostAction("/mini_analysis/u/user/monitor_all_playlists", map[string]interface{}{
-								"user_id": "{{$data.users.user_id | default:$state.user_kw | default:$query.user_id}}",
-							}, "", false, models.BlockAction{Type: "toast", Payload: map[string]interface{}{"text": "已开启监控该用户全部歌单"}}))).Build(),
+								"us_chart_card",
+								"bg-white rounded-[20rpx] p-[24rpx] shadow-sm mb-[16rpx]",
+								S2Text("us_chart_t", "歌单核心数据汇总", "text-[28rpx] font-bold text-[#101114] mb-[12rpx]").Build(),
+								S2Chart("us_chart", "bar", "w-full").WithProps(map[string]interface{}{"height": 190, "y_scale": "log", "x_axis": "{{$data.users.summary_x_axis}}", "series": "{{$data.users.summary_series}}"}).Build(),
+							).Build(),
+							gttAnalysisPlaylistList("us_list", "区间增量", "{{$data.users.playlists}}", "暂无达人歌单数据"),
+						).WithVisibleWhen(map[string]interface{}{
+							"and": []interface{}{
+								map[string]interface{}{"path": "$state.us_fetching", "neq": true},
+								map[string]interface{}{"path": "$data.users.has_data", "eq": true},
+							},
+						}).Build(),
+					).WithLoading(
+						gttAsyncLoadingCard("us_init", "正在获取用户歌单数据…", "正在实时采集该达人名下全部歌单与播放增量，首次查询约需 15～60 秒，请稍候。"),
+					).WithError(
+						gttAsyncErrorCard("us", "获取用户歌单数据暂未完成", "后台采集耗时较长或网络波动，请稍后点击下方按钮重新加载。", gttWrapFetchingAction("us_fetching", gttQueryAction("/mini_analysis/u/user/playlists_data", "GET", map[string]interface{}{
+							"user_id":    "{{$state.user_kw | default:$query.user_id | default:$query.q}}",
+							"start_date": "{{$state.user_start_date | default:'" + defaultStartDate + "'}}",
+							"end_date":   "{{$state.user_end_date | default:'" + defaultEndDate + "'}}",
+						}, "users", true))),
 					).Build(),
-					S2View(
-						"us_chart_card",
-						"bg-white rounded-[20rpx] p-[24rpx] shadow-sm mb-[16rpx]",
-						S2Text("us_chart_t", "歌单核心数据汇总", "text-[28rpx] font-bold text-[#101114] mb-[12rpx]").Build(),
-						S2Chart("us_chart", "bar", "w-full").WithProps(map[string]interface{}{"height": 190, "y_scale": "log", "x_axis": "{{$data.users.summary_x_axis}}", "series": "{{$data.users.summary_series}}"}).Build(),
-					).Build(),
-					gttAnalysisPlaylistList("us_list", "区间增量", "{{$data.users.playlists}}", "暂无达人歌单数据"),
 				).WithVisibleWhen(map[string]interface{}{"path": "$data.me.has_user_playlist_permission", "eq": true}).Build(),
 				gttVIPServiceModal("us", "申请开通用户歌单分析"),
 			},
@@ -3609,7 +3873,7 @@ func buildGTTPageSpecs() []gttPageSpec {
 								S2Text("dr_ov_1k", "总收藏数", "text-[23rpx] text-white opacity-90").Build(),
 							).Build(),
 							S2View("dr_ov_2", "rounded-[18rpx] bg-[linear-gradient(135deg,#667eea,#764ba2)] py-[28rpx] px-[16rpx] flex flex-col items-center gap-[8rpx]",
-								S2Text("dr_ov_2v", "{{$data.report.total_yesterday_play | default:$data.report.yesterday_play | default:'0'}}", "text-[48rpx] font-bold text-white leading-[1.1]").Build(),
+								S2Text("dr_ov_2v", "{{$data.report.total_yesterday_play_formatted | default:$data.report.total_yesterday_play | default:$data.report.yesterday_play | default:'0'}}", "text-[48rpx] font-bold text-white leading-[1.1]").Build(),
 								S2Text("dr_ov_2k", "昨日总增量", "text-[23rpx] text-white opacity-90").Build(),
 							).Build(),
 						).Build(),
@@ -3619,19 +3883,19 @@ func buildGTTPageSpecs() []gttPageSpec {
 							"grid grid-cols-2 gap-[14rpx]",
 							S2View("dr_cat_song", "flex flex-row items-center justify-between bg-[#f8f9fb] rounded-[12rpx] px-[18rpx] py-[16rpx] border-l-[6rpx] border-l-[#667eea]",
 								S2Text("dr_cat_song_k", "🎵 歌曲", "text-[24rpx] text-[#333333]").Build(),
-								S2Text("dr_cat_song_v", "+{{$data.report.song_total_play | default:'0'}}", "text-[26rpx] font-bold text-[#07c160]").Build(),
+								S2Text("dr_cat_song_v", "+{{$data.report.song_total_play_formatted | default:$data.report.song_total_play | default:'0'}}", "text-[26rpx] font-bold text-[#07c160]").Build(),
 							).Build(),
 							S2View("dr_cat_pl", "flex flex-row items-center justify-between bg-[#f8f9fb] rounded-[12rpx] px-[18rpx] py-[16rpx] border-l-[6rpx] border-l-[#667eea]",
 								S2Text("dr_cat_pl_k", "💿 歌单", "text-[24rpx] text-[#333333]").Build(),
-								S2Text("dr_cat_pl_v", "+{{$data.report.playlist_total_increment | default:$data.report.total_increment | default:'0'}}", "text-[26rpx] font-bold text-[#07c160]").Build(),
+								S2Text("dr_cat_pl_v", "+{{$data.report.playlist_total_increment_formatted | default:$data.report.playlist_total_increment | default:$data.report.total_increment | default:'0'}}", "text-[26rpx] font-bold text-[#07c160]").Build(),
 							).Build(),
 							S2View("dr_cat_art", "flex flex-row items-center justify-between bg-[#f8f9fb] rounded-[12rpx] px-[18rpx] py-[16rpx] border-l-[6rpx] border-l-[#667eea]",
 								S2Text("dr_cat_art_k", "🎤 歌手", "text-[24rpx] text-[#333333]").Build(),
-								S2Text("dr_cat_art_v", "+{{$data.report.artist_total_play | default:'0'}}", "text-[26rpx] font-bold text-[#07c160]").Build(),
+								S2Text("dr_cat_art_v", "+{{$data.report.artist_total_play_formatted | default:$data.report.artist_total_play | default:'0'}}", "text-[26rpx] font-bold text-[#07c160]").Build(),
 							).WithVisibleWhen(map[string]interface{}{"path": "$data.report.artist_count", "gt": 0}).Build(),
 							S2View("dr_cat_upl", "flex flex-row items-center justify-between bg-[#f8f9fb] rounded-[12rpx] px-[18rpx] py-[16rpx] border-l-[6rpx] border-l-[#667eea]",
 								S2Text("dr_cat_upl_k", "👤 用户歌单", "text-[24rpx] text-[#333333]").Build(),
-								S2Text("dr_cat_upl_v", "+{{$data.report.user_playlist_total_increment | default:'0'}}", "text-[26rpx] font-bold text-[#07c160]").Build(),
+								S2Text("dr_cat_upl_v", "+{{$data.report.user_playlist_total_increment_formatted | default:$data.report.user_playlist_total_increment | default:'0'}}", "text-[26rpx] font-bold text-[#07c160]").Build(),
 							).WithVisibleWhen(map[string]interface{}{"path": "$data.report.user_playlist_count", "gt": 0}).Build(),
 						).Build(),
 					).Build(),
@@ -4280,7 +4544,7 @@ func buildGTTPageSpecs() []gttPageSpec {
 						S2View(
 							"ash_hero_box",
 							"w-full rounded-[18rpx] bg-[linear-gradient(135deg,#5a67d8,#764ba2)] py-[34rpx] flex flex-col items-center justify-center mb-[16rpx]",
-							S2Text("ash_hero_v", "{{$data.shield.today_total_play | default:'0'}}", "text-[52rpx] font-bold text-white leading-[1.1]").Build(),
+							S2Text("ash_hero_v", "{{$data.shield.today_total_play_formatted | default:$data.shield.today_total_play | default:'0'}}", "text-[52rpx] font-bold text-white leading-[1.1]").Build(),
 							S2Text("ash_hero_k", "今日总开播", "text-[24rpx] text-white opacity-90 mt-[8rpx]").Build(),
 						).Build(),
 						S2View(
@@ -4288,7 +4552,7 @@ func buildGTTPageSpecs() []gttPageSpec {
 							"grid grid-cols-2 gap-[14rpx]",
 							S2View("ash_g1", "bg-[#f5f6fa] rounded-[14rpx] py-[22rpx] flex flex-col items-center gap-[6rpx]", S2Text("ash_g1v", "{{$data.shield.artist_count | default:'0'}}", "text-[34rpx] font-bold text-[#4a55a2]").Build(), S2Text("ash_g1k", "保护歌手", "text-[22rpx] text-[#8e8e93]").Build()).Build(),
 							S2View("ash_g2", "bg-[#f5f6fa] rounded-[14rpx] py-[22rpx] flex flex-col items-center gap-[6rpx]", S2Text("ash_g2v", "{{$data.shield.total_songs | default:'0'}}", "text-[34rpx] font-bold text-[#4a55a2]").Build(), S2Text("ash_g2k", "总歌曲数", "text-[22rpx] text-[#8e8e93]").Build()).Build(),
-							S2View("ash_g3", "bg-[#f5f6fa] rounded-[14rpx] py-[22rpx] flex flex-col items-center gap-[6rpx]", S2Text("ash_g3v", "{{$data.shield.last_hour_play | default:'0'}}", "text-[34rpx] font-bold text-[#4a55a2]").Build(), S2Text("ash_g3k", "上个小时", "text-[22rpx] text-[#8e8e93]").Build()).Build(),
+							S2View("ash_g3", "bg-[#f5f6fa] rounded-[14rpx] py-[22rpx] flex flex-col items-center gap-[6rpx]", S2Text("ash_g3v", "{{$data.shield.last_hour_play_formatted | default:$data.shield.last_hour_play | default:'0'}}", "text-[34rpx] font-bold text-[#4a55a2]").Build(), S2Text("ash_g3k", "上个小时", "text-[22rpx] text-[#8e8e93]").Build()).Build(),
 							S2View("ash_g4", "bg-[#f5f6fa] rounded-[14rpx] py-[22rpx] flex flex-col items-center gap-[6rpx]", S2Text("ash_g4v", "{{$data.shield.abnormal_songs_count | default:'0'}}", "text-[34rpx] font-bold text-[#ff3b30]").Build(), S2Text("ash_g4k", "异常歌曲", "text-[22rpx] text-[#8e8e93]").Build()).Build(),
 						).Build(),
 					).Build(),
@@ -4368,8 +4632,8 @@ func buildGTTPageSpecs() []gttPageSpec {
 						"flex flex-col w-full",
 						gttDataTableCardWithAction("asa_tbl", "{{$data.shield_artists.items}}", [][2]string{
 							{"song_name", "歌曲"},
-							{"today_play", "今日总"},
-							{"last_hour_play", "上个小时"},
+							{"today_play_formatted", "今日总"},
+							{"last_hour_play_formatted", "上个小时"},
 							{"abnormal_score", "异常评分"},
 							{"status_text", "状态"},
 						}, gttNavAction("search_result", map[string]interface{}{"song_id": "$item.song_id"})),
@@ -4384,8 +4648,8 @@ func buildGTTPageSpecs() []gttPageSpec {
 						"flex flex-col w-full",
 						gttDataTableCardWithAction("asa_tbl_normal", "{{$data.shield_artists.items | filter_eq:status=normal}}", [][2]string{
 							{"song_name", "歌曲"},
-							{"today_play", "今日总"},
-							{"last_hour_play", "上个小时"},
+							{"today_play_formatted", "今日总"},
+							{"last_hour_play_formatted", "上个小时"},
 							{"abnormal_score", "异常评分"},
 							{"status_text", "状态"},
 						}, gttNavAction("search_result", map[string]interface{}{"song_id": "$item.song_id"})),
@@ -4395,8 +4659,8 @@ func buildGTTPageSpecs() []gttPageSpec {
 						"flex flex-col w-full",
 						gttDataTableCardWithAction("asa_tbl_abnormal", "{{$data.shield_artists.items | filter_eq:status=abnormal}}", [][2]string{
 							{"song_name", "歌曲"},
-							{"today_play", "今日总"},
-							{"last_hour_play", "上个小时"},
+							{"today_play_formatted", "今日总"},
+							{"last_hour_play_formatted", "上个小时"},
 							{"abnormal_score", "异常评分"},
 							{"status_text", "状态"},
 						}, gttNavAction("search_result", map[string]interface{}{"song_id": "$item.song_id"})),

@@ -188,6 +188,20 @@ func (b *S2Builder) WithEmptyNode(node models.BlockItem) *S2Builder {
 	return b
 }
 
+// WithLoading 为块级节点设置加载态占位组件（配合 PageDataSource.TargetBlocks 生效）。
+func (b *S2Builder) WithLoading(node models.BlockItem) *S2Builder {
+	nodeCopy := node
+	b.block.Loading = &nodeCopy
+	return b
+}
+
+// WithError 为块级节点设置异常态降级组件（配合 PageDataSource.TargetBlocks 生效）。
+func (b *S2Builder) WithError(node models.BlockItem) *S2Builder {
+	nodeCopy := node
+	b.block.Error = &nodeCopy
+	return b
+}
+
 // WithChildren 追加子节点列表。
 func (b *S2Builder) WithChildren(children ...models.BlockItem) *S2Builder {
 	if len(children) > 0 {
