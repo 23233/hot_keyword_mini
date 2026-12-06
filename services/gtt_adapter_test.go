@@ -597,3 +597,125 @@ func TestGTTAdapterFinalContractClosure(t *testing.T) {
 		t.Fatalf("artist_shield 适配失败: %#v", shieldResp)
 	}
 }
+
+// TestGTTMultiArtistAndFavoriteNavigationAdaptation 验证数字型歌手 ID、多歌手芯片数组、收藏与歌单跳转 ID 的完整适配。
+func TestGTTMultiArtistAndFavoriteNavigationAdaptation(t *testing.T) {
+	// 1. analyze_song：多歌手数字型 models.Ar.ID 正确转为字符串并输出 artist_items
+	songResp := mustUnmarshalJSON(t, `{
+		"song_id": "18888",
+		"song_name": "合作单曲",
+		"artist_names": [
+			{"id": 6452, "name": "周杰伦"},
+			{"id": 3684, "name": "林俊杰"}
+		],
+		"data": {"dt": "2026-12-04", "total": 123456}
+	}`)
+	AdaptGTTAnalyticsResponse("/mini_analysis/u/analyze_song", songResp)
+	if songResp["primary_artist_id"] != "6452" {
+		t.Fatalf("analyze_song 数字型 primary_artist_id 提取失败，实际: %#v", songResp["primary_artist_id"])
+	}
+	items, ok := songResp["artist_items"].([]interface{})
+	if !ok || len(items) != 2 {
+		t.Fatalf("analyze_song artist_items 期望 2 位歌手，实际: %#v", songResp["artist_items"])
+	}
+	art1 := items[1].(map[string]interface{})
+	if art1["id"] != "3684" || art1["name"] != "林俊杰" || art1["has_id"] != true {
+		t.Fatalf("analyze_song 第 2 位歌手规整异常: %#v", art1)
+	}
+
+	// 2. song_detail：多歌手数字 ID 同步输出 artist_items 与 primary_artist_id
+	detailResp := mustUnmarshalJSON(t, `{
+		"song_id": "18888",
+		"song_name": "合作单曲",
+		"artist_names": [
+			{"id": 6452, "name": "周杰伦"},
+			{"id": 3684, "name": "林俊杰"}
+		],
+		"data": [{"dt": "2026-12-04", "total": 10000, "total_eff": 8000}]
+	}`)
+	AdaptGTTAnalyticsResponse("/mini_analysis/u/song_detail", detailResp)
+	if detailResp["primary_artist_id"] != "6452" {
+		t.Fatalf("song_detail 数字型 primary_artist_id 提取失败: %#v", detailResp["primary_artist_id"])
+	}
+	detailArts, ok := detailResp["artist_items"].([]interface{})
+	if !ok || len(detailArts) != 2 {
+		t.Fatalf("song_detail artist_items 期望 2 位歌手，实际: %#v", detailResp["artist_items"])
+	}
+
+	// 3. favorite/list：歌手与用户歌单均保证具备 artist_id / user_id（兜底 target_id）
+	favArtistResp := mustUnmarshalJSON(t, `{
+		"code": 0,
+		"items": [{"target_id": "6452", "type": "artist", "artist_name": "周杰伦", "yesterday_increment": 52000}]
+	}`)
+	AdaptGTTAnalyticsResponse("/mini_analysis/u/favorite/list", favArtistResp)
+	favArt0 := favArtistResp["artists"].([]interface{})[0].(map[string]interface{})
+	if favArt0["artist_id"] != "6452" || favArt0["incrementFormatted"] != "52000" {
+		t.Fatalf("favorite/list 歌手收藏适配失败: %#v", favArt0)
+	}
+
+	favUserResp := mustUnmarshalJSON(t, `{
+		"code": 0,
+		"items": [{"target_id": "998877", "type": "user_playlist", "user_name": "热门达人", "yesterday_playlist_increment": 8800}]
+	}`)
+	AdaptGTTAnalyticsResponse("/mini_analysis/u/favorite/list", favUserResp)
+	favUser0 := favUserResp["user_playlists"].([]interface{})[0].(map[string]interface{})
+	if favUser0["user_id"] != "998877" || favUser0["nickname"] != "热门达人" {
+		t.Fatalf("favorite/list 用户歌单收藏适配失败: %#v", favUser0)
+	}
+
+	// 4. playlist/detail_analyze 与 playlist/analyze_advanced 数字型 create_user_id 兼容
+	plDetail := mustUnmarshalJSON(t, `{
+		"code": 0,
+		"data": {
+			"real_info": {"name": "热歌榜", "create_user_id": 12345678, "create_user_name": "达人甲", "track_items": [{"id": 999001, "name": "测试曲"}]}
+		}
+	}`)
+	AdaptGTTAnalyticsResponse("/mini_analysis/u/playlist/detail_analyze", plDetail)
+	if plDetail["create_user_id"] != "12345678" {
+		t.Fatalf("playlist/detail_analyze 数字 create_user_id 提取失败: %#v", plDetail["create_user_id"])
+	}
+	tracks := plDetail["tracks"].([]interface{})
+	if tracks[0].(map[string]interface{})["song_id"] != "999001" {
+		t.Fatalf("playlist/detail_analyze 数字 song_id 提取失败: %#v", tracks[0])
+	}
+
+	advRaw := []interface{}{
+		map[string]interface{}{
+			"date":             "2026-12-04",
+			"play_list_name":   "高级歌单",
+			"create_user_id":   float64(87654321),
+			"create_user_name": "达人乙",
+			"play_count":       float64(10000),
+			"track_items":      []interface{}{map[string]interface{}{"id": float64(556677), "name": "热门曲"}},
+		},
+	}
+	advRes := AdaptGTTAnalyticsResponse("/mini_analysis/u/playlist/analyze_advanced", advRaw).(map[string]interface{})
+	if advRes["create_user_id"] != "87654321" {
+		t.Fatalf("playlist/analyze_advanced 数字 create_user_id 提取失败: %#v", advRes["create_user_id"])
+	}
+	day0 := advRes["daily_track_changes"].([]interface{})[0].(map[string]interface{})
+	day0Tracks := day0["tracks"].([]interface{})
+	if len(day0Tracks) != 1 || day0Tracks[0].(map[string]interface{})["song_id"] != "556677" {
+		t.Fatalf("playlist/analyze_advanced 数字 track.id 丢失: %#v", day0Tracks)
+	}
+
+	// 5. song_trace_report/detail 提取 song_id 与多歌手 artist_items
+	traceDetail := mustUnmarshalJSON(t, `{
+		"code": 0,
+		"data": {
+			"report_id": "rep_1",
+			"song_info": {
+				"song_id": 778899,
+				"song_name": "爆款单曲",
+				"ars": [{"id": 111, "name": "歌手A"}, {"id": 222, "name": "歌手B"}]
+			}
+		}
+	}`)
+	AdaptGTTAnalyticsResponse("/mini_analysis/u/song_trace_report/detail", traceDetail)
+	if traceDetail["song_id"] != "778899" || traceDetail["primary_artist_id"] != "111" {
+		t.Fatalf("song_trace_report/detail song_id/primary_artist_id 适配失败: %#v", traceDetail)
+	}
+	if arts, okA := traceDetail["artist_items"].([]interface{}); !okA || len(arts) != 2 {
+		t.Fatalf("song_trace_report/detail artist_items 期望 2 位歌手，实际: %#v", traceDetail["artist_items"])
+	}
+}

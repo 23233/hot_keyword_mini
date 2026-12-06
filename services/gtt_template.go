@@ -567,6 +567,11 @@ func gttMenuCard(idPrefix, title string, items []gttMenuItem) models.BlockItem {
 
 // gttDataTableCard 构建纯 SDUI 2.0 白底数据表格卡片（表头 + for 行循环）。
 func gttDataTableCard(idPrefix, rowsExpr string, cols [][2]string) models.BlockItem {
+	return gttDataTableCardWithAction(idPrefix, rowsExpr, cols, nil)
+}
+
+// gttDataTableCardWithAction 构建支持整行点击交互的纯 SDUI 2.0 白底数据表格卡片。
+func gttDataTableCardWithAction(idPrefix, rowsExpr string, cols [][2]string, rowAction *models.BlockAction) models.BlockItem {
 	headerCells := make([]models.BlockItem, 0, len(cols))
 	rowCells := make([]models.BlockItem, 0, len(cols))
 	for idx, col := range cols {
@@ -585,11 +590,15 @@ func gttDataTableCard(idPrefix, rowsExpr string, cols [][2]string) models.BlockI
 			"flex-1 text-[24rpx] text-[#101114] "+alignTW+" truncate",
 		).Build())
 	}
-	rowTpl := S2View(
+	rowBuilder := S2View(
 		idPrefix+"_tr",
 		"flex flex-row items-center gap-[12rpx] py-[18rpx] px-[20rpx] border-t-[1rpx] border-[#f2f3f5]",
 		rowCells...,
-	).Build()
+	)
+	if rowAction != nil {
+		rowBuilder = rowBuilder.WithActiveTW("bg-[#f5f5f7]").WithAction(rowAction)
+	}
+	rowTpl := rowBuilder.Build()
 
 	return S2View(
 		idPrefix+"_table",
@@ -601,6 +610,54 @@ func gttDataTableCard(idPrefix, rowsExpr string, cols [][2]string) models.BlockI
 					S2Text(idPrefix+"_table_empty_txt", "暂无明细数据", "text-[24rpx] text-[#8e8e93]").Build(),
 				).Build(),
 			).Build(),
+	).Build()
+}
+
+// gttArtistChipsBlock 构建支持单歌手与多歌手逐一点击聚合分析的可复用苹果风芯片组（含权限门控与纯文本兜底）。
+func gttArtistChipsBlock(idPrefix, itemsPath, fallbackNameExpr, alignTW string) models.BlockItem {
+	// 单芯片三态：有权限且有 ID -> 直达 artist_search；无权限但有 ID -> 弹客服开通；无 ID -> 静态展示
+	chipTpl := S2View(
+		idPrefix+"_art_chip_wrap",
+		"flex flex-row items-center",
+		S2View(
+			idPrefix+"_art_chip_ok",
+			"flex flex-row items-center gap-[4rpx] px-[18rpx] py-[6rpx] rounded-full bg-[#edf4ff] border-[1rpx] border-[#d6e6ff]",
+			S2Text(idPrefix+"_art_chip_ok_t", "{{$item.name}}", "text-[24rpx] font-medium text-[#1677ff] leading-[1.3]").Build(),
+			S2Text(idPrefix+"_art_chip_ok_arr", "›", "text-[24rpx] text-[#1677ff] leading-[1]").Build(),
+		).WithVisibleWhen(map[string]interface{}{
+			"and": []interface{}{
+				map[string]interface{}{"path": "$data.me.has_artist_permission", "eq": true},
+				map[string]interface{}{"path": "$item.has_id", "eq": true},
+			},
+		}).WithActiveTW("opacity-75").WithAction(gttPiggyback(gttNavAction("artist_search", map[string]interface{}{
+			"artist_id": "$item.id",
+			"q":         "$item.id",
+		}))).Build(),
+		S2View(
+			idPrefix+"_art_chip_lock",
+			"flex flex-row items-center gap-[4rpx] px-[18rpx] py-[6rpx] rounded-full bg-[#edf4ff] border-[1rpx] border-[#d6e6ff]",
+			S2Text(idPrefix+"_art_chip_lock_t", "{{$item.name}}", "text-[24rpx] font-medium text-[#1677ff] leading-[1.3]").Build(),
+			S2Text(idPrefix+"_art_chip_lock_arr", "›", "text-[24rpx] text-[#1677ff] leading-[1]").Build(),
+		).WithVisibleWhen(map[string]interface{}{
+			"and": []interface{}{
+				map[string]interface{}{"path": "$data.me.has_artist_permission", "neq": true},
+				map[string]interface{}{"path": "$item.has_id", "eq": true},
+			},
+		}).WithActiveTW("opacity-75").WithAction(gttOpenVIPModalAction()).Build(),
+		S2View(
+			idPrefix+"_art_chip_plain",
+			"flex flex-row items-center px-[16rpx] py-[6rpx] rounded-full bg-[#f5f6f8]",
+			S2Text(idPrefix+"_art_chip_plain_t", "{{$item.name}}", "text-[24rpx] text-[#666666] leading-[1.3]").Build(),
+		).WithVisibleWhen(map[string]interface{}{"path": "$item.has_id", "neq": true}).Build(),
+	).Build()
+
+	return S2View(
+		idPrefix+"_art_chips_root",
+		"flex flex-col w-full "+alignTW,
+		S2For(idPrefix+"_art_for", "{{"+itemsPath+"}}", "flex flex-row flex-wrap items-center gap-[10rpx] "+alignTW, chipTpl).
+			WithVisibleWhen(map[string]interface{}{"path": itemsPath, "length_gt": 0}).Build(),
+		S2Text(idPrefix+"_art_fallback", fallbackNameExpr, "text-[25rpx] text-[#8e8e93]").
+			WithVisibleWhen(map[string]interface{}{"path": itemsPath, "length_eq": 0}).Build(),
 	).Build()
 }
 
@@ -1506,7 +1563,10 @@ func buildGTTPageSpecs() []gttPageSpec {
 								"query": map[string]interface{}{
 									"q":           "{{$state.analysis_query}}",
 									"query":       "{{$state.analysis_query}}",
+									"song_id":     "{{$state.analysis_query}}",
 									"playlist_id": "{{$state.analysis_query}}",
+									"artist_id":   "{{$state.analysis_query}}",
+									"user_id":     "{{$state.analysis_query}}",
 									"type":        "{{$state.analysis_search_type | default:'song'}}",
 								},
 							},
@@ -2434,12 +2494,7 @@ func buildGTTPageSpecs() []gttPageSpec {
 							models.BlockAction{Type: "toast", Payload: map[string]interface{}{"text": "取消收藏成功"}},
 						)).Build(),
 					S2Text("sr_song_name", "{{$data.results.song_name | default:'加载中...'}}", "text-[38rpx] font-bold text-[#101114] text-center px-[48rpx]").Build(),
-					S2Text("sr_artist_name_ok", "{{$data.results.artist_name | default:'未知歌手'}}", "text-[26rpx] text-[#1677ff] underline text-center mt-[10rpx]").
-						WithVisibleWhen(map[string]interface{}{"path": "$data.me.has_artist_permission", "eq": true}).
-						WithAction(gttPiggyback(gttNavAction("artist_search", map[string]interface{}{"artist_id": "{{$data.results.primary_artist_id}}", "q": "{{$data.results.primary_artist_id}}"}))).Build(),
-					S2Text("sr_artist_name_lock", "{{$data.results.artist_name | default:'未知歌手'}}", "text-[26rpx] text-[#1677ff] underline text-center mt-[10rpx]").
-						WithVisibleWhen(map[string]interface{}{"path": "$data.me.has_artist_permission", "neq": true}).
-						WithAction(gttOpenVIPModalAction()).Build(),
+					gttArtistChipsBlock("sr", "$data.results.artist_items", "{{$data.results.artist_name | default:'未知歌手'}}", "justify-center mt-[12rpx]"),
 					S2Text("sr_play_lbl", "{{$data.results.day_label | default:'昨日'}}预估播放量", "text-[23rpx] text-[#8e8e93] text-center mt-[24rpx]").Build(),
 					S2Text("sr_play_val", "{{$data.results.total_exact | default:$data.results.yesterday_play | default:'0'}}", "text-[52rpx] font-bold text-[#07c160] text-center mt-[8rpx]").Build(),
 				).Build(),
@@ -2532,17 +2587,12 @@ func buildGTTPageSpecs() []gttPageSpec {
 				{Key: "me", Upstream: "gtt_analytics", Path: "/mini/u/info", Method: "GET", Trigger: "on_load", Optional: true},
 			},
 			Blocks: []models.BlockItem{
-				// 1. 顶部白底歌曲信息卡（1:1 对齐原版：左对齐大粗体歌名 + 蓝字带下划线歌手名）
+				// 1. 顶部白底歌曲信息卡（左对齐大粗体歌名 + 可逐一点击的多歌手芯片）
 				S2View(
 					"sc_song_card",
 					"flex flex-col bg-white rounded-[20rpx] px-[28rpx] py-[24rpx] shadow-sm mb-[16rpx]",
 					S2Text("sc_song_name", "{{$data.chart_data.song_name | default:'加载中...'}}", "text-[34rpx] font-bold text-[#101114]").Build(),
-					S2Text("sc_artist_name_ok", "{{$data.chart_data.artist_name | default:''}}", "text-[25rpx] text-[#1677ff] underline mt-[8rpx]").
-						WithVisibleWhen(map[string]interface{}{"path": "$data.me.has_artist_permission", "eq": true}).
-						WithAction(gttPiggyback(gttNavAction("artist_search", map[string]interface{}{"artist_id": "{{$data.chart_data.primary_artist_id}}", "q": "{{$data.chart_data.primary_artist_id}}"}))).Build(),
-					S2Text("sc_artist_name_lock", "{{$data.chart_data.artist_name | default:''}}", "text-[25rpx] text-[#1677ff] underline mt-[8rpx]").
-						WithVisibleWhen(map[string]interface{}{"path": "$data.me.has_artist_permission", "neq": true}).
-						WithAction(gttOpenVIPModalAction()).Build(),
+					gttArtistChipsBlock("sc", "$data.chart_data.artist_items", "{{$data.chart_data.artist_name | default:''}}", "justify-start mt-[10rpx]"),
 				).WithVisibleWhen(map[string]interface{}{"path": "$data.me.is_vip", "eq": true}).Build(),
 				// 2. 日期范围选择白卡（开始时间 [YYYY-MM-DD] 至 结束时间 [YYYY-MM-DD]）
 				S2View(
@@ -2877,7 +2927,7 @@ func buildGTTPageSpecs() []gttPageSpec {
 								"pa_tr_meta",
 								"flex flex-col flex-1 overflow-hidden gap-[4rpx]",
 								S2Text("pa_tr_name", "{{$item.song_name}}", "text-[27rpx] font-medium text-[#101114] truncate").Build(),
-								S2Text("pa_tr_artist", "{{$item.artists}}", "text-[22rpx] text-[#1677ff] underline truncate").Build(),
+								S2Text("pa_tr_artist", "{{$item.artists}}", "text-[22rpx] text-[#8e8e93] truncate").Build(),
 							).Build(),
 						).WithActiveTW("bg-[#f5f5f7]").WithAction(gttNavAction("search_result", map[string]interface{}{"song_id": "$item.song_id"})).Build(),
 					).WithProps(map[string]interface{}{"empty_text": "暂无曲目明细"}).Build(),
@@ -2895,6 +2945,10 @@ func buildGTTPageSpecs() []gttPageSpec {
 					"artist_id":  "{{$query.artist_id | default:$query.q | default:$query.query}}",
 					"start_date": "{{$query.start_date | default:'" + defaultStartDate + "'}}",
 					"end_date":   "{{$query.end_date | default:'" + defaultEndDate + "'}}",
+				}},
+				{Key: "fav_check", Upstream: "gtt_analytics", Path: "/mini_analysis/u/favorite/is", Method: "GET", Trigger: "on_load", Optional: true, When: &models.ConditionRule{Path: "$data.me.has_artist_permission", Eq: true}, Query: map[string]interface{}{
+					"type":      "artist",
+					"target_id": "{{$query.artist_id | default:$query.q | default:$query.query}}",
 				}},
 				{Key: "me", Upstream: "gtt_analytics", Path: "/mini/u/info", Method: "GET", Trigger: "on_load", Optional: true},
 			},
@@ -2920,7 +2974,12 @@ func buildGTTPageSpecs() []gttPageSpec {
 							"artist_id":  "{{$state.artist_kw | default:$query.artist_id | default:$query.q}}",
 							"start_date": "{{$state.artist_start_date | default:'" + defaultStartDate + "'}}",
 							"end_date":   "{{$state.artist_end_date | default:'" + defaultEndDate + "'}}",
-						}, "artists", true)),
+						}, "artists", true,
+							*gttQueryAction("/mini_analysis/u/favorite/is", "GET", map[string]interface{}{
+								"type":      "artist",
+								"target_id": "{{$data.artists.artist_id | default:$state.artist_kw | default:$query.artist_id | default:$query.q}}",
+							}, "fav_check", true),
+						)),
 					),
 					S2View(
 						"as_date_row",
@@ -2942,11 +3001,59 @@ func buildGTTPageSpecs() []gttPageSpec {
 							"end_date":   "{{$state.artist_end_date | default:'" + defaultEndDate + "'}}",
 						}, "artists", true)).Build(),
 					).Build(),
-					// 歌手头部总览卡
+					// 歌手头部总览卡（含头像与双向收藏爱心切换）
 					S2View(
 						"as_hdr_card",
-						"flex flex-col bg-white rounded-[20rpx] p-[24rpx] shadow-sm mb-[16rpx] gap-[14rpx]",
-						S2Text("as_name", "{{$data.artists.artist_name | default:'歌手数据概览'}}", "text-[34rpx] font-bold text-[#101114]").Build(),
+						"relative flex flex-col bg-white rounded-[20rpx] p-[24rpx] shadow-sm mb-[16rpx] gap-[14rpx]",
+						S2View(
+							"as_hdr_top",
+							"flex flex-row items-center justify-between gap-[14rpx]",
+							S2View(
+								"as_hdr_left",
+								"flex flex-row items-center gap-[14rpx] flex-1 overflow-hidden",
+								S2Image("as_avatar", "{{$data.artists.artist_avatar}}", "w-[76rpx] h-[76rpx] rounded-full bg-[#eef1f6] shrink-0 overflow-hidden").
+									WithVisibleWhen(map[string]interface{}{"path": "$data.artists.artist_avatar", "neq": ""}).Build(),
+								S2Text("as_name", "{{$data.artists.artist_name | default:'歌手数据概览'}}", "text-[34rpx] font-bold text-[#101114] truncate flex-1").Build(),
+							).Build(),
+							S2View(
+								"as_fav_add_btn",
+								"w-[60rpx] h-[60rpx] flex items-center justify-center shrink-0",
+								S2Text("as_fav_add_ico", "♡", "text-[42rpx] text-[#8e8e93]").Build(),
+							).WithVisibleWhen(map[string]interface{}{
+								"and": []interface{}{
+									map[string]interface{}{"path": "$data.artists.artist_id", "neq": ""},
+									map[string]interface{}{"path": "$data.fav_check.is_favorite", "neq": true},
+								},
+							}).WithActiveTW("opacity-70").WithAction(gttPostAction("/mini_analysis/u/favorite/add", map[string]interface{}{
+								"type":      "artist",
+								"target_id": "{{$data.artists.artist_id | default:$query.artist_id | default:$query.q}}",
+							}, "", false,
+								*gttQueryAction("/mini_analysis/u/favorite/is", "GET", map[string]interface{}{
+									"type":      "artist",
+									"target_id": "{{$data.artists.artist_id | default:$query.artist_id | default:$query.q}}",
+								}, "fav_check", true),
+								models.BlockAction{Type: "toast", Payload: map[string]interface{}{"text": "收藏歌手成功"}},
+							)).Build(),
+							S2View(
+								"as_fav_rm_btn",
+								"w-[60rpx] h-[60rpx] flex items-center justify-center shrink-0",
+								S2Text("as_fav_rm_ico", "♥", "text-[42rpx] text-[#ff3b30]").Build(),
+							).WithVisibleWhen(map[string]interface{}{
+								"and": []interface{}{
+									map[string]interface{}{"path": "$data.artists.artist_id", "neq": ""},
+									map[string]interface{}{"path": "$data.fav_check.is_favorite", "eq": true},
+								},
+							}).WithActiveTW("opacity-70").WithAction(gttPostAction("/mini_analysis/u/favorite/remove", map[string]interface{}{
+								"type":      "artist",
+								"target_id": "{{$data.artists.artist_id | default:$query.artist_id | default:$query.q}}",
+							}, "", false,
+								*gttQueryAction("/mini_analysis/u/favorite/is", "GET", map[string]interface{}{
+									"type":      "artist",
+									"target_id": "{{$data.artists.artist_id | default:$query.artist_id | default:$query.q}}",
+								}, "fav_check", true),
+								models.BlockAction{Type: "toast", Payload: map[string]interface{}{"text": "取消收藏成功"}},
+							)).Build(),
+						).Build(),
 						S2View(
 							"as_kpi_grid",
 							"grid grid-cols-2 gap-[12rpx]",
@@ -2990,6 +3097,10 @@ func buildGTTPageSpecs() []gttPageSpec {
 					"start_date": "{{$query.start_date | default:'" + defaultStartDate + "'}}",
 					"end_date":   "{{$query.end_date | default:'" + defaultEndDate + "'}}",
 				}},
+				{Key: "fav_check", Upstream: "gtt_analytics", Path: "/mini_analysis/u/favorite/is", Method: "GET", Trigger: "on_load", Optional: true, When: &models.ConditionRule{Path: "$data.me.has_user_playlist_permission", Eq: true}, Query: map[string]interface{}{
+					"type":      "user_playlist",
+					"target_id": "{{$query.user_id | default:$query.q | default:$query.query}}",
+				}},
 				{Key: "me", Upstream: "gtt_analytics", Path: "/mini/u/info", Method: "GET", Trigger: "on_load", Optional: true},
 			},
 			Blocks: []models.BlockItem{
@@ -3014,7 +3125,12 @@ func buildGTTPageSpecs() []gttPageSpec {
 							"user_id":    "{{$state.user_kw | default:$query.user_id | default:$query.q}}",
 							"start_date": "{{$state.user_start_date | default:'" + defaultStartDate + "'}}",
 							"end_date":   "{{$state.user_end_date | default:'" + defaultEndDate + "'}}",
-						}, "users", true)),
+						}, "users", true,
+							*gttQueryAction("/mini_analysis/u/favorite/is", "GET", map[string]interface{}{
+								"type":      "user_playlist",
+								"target_id": "{{$data.users.user_id | default:$state.user_kw | default:$query.user_id | default:$query.q}}",
+							}, "fav_check", true),
+						)),
 					),
 					S2View(
 						"us_date_row",
@@ -3039,9 +3155,53 @@ func buildGTTPageSpecs() []gttPageSpec {
 					S2View(
 						"us_hdr_card",
 						"flex flex-col bg-white rounded-[20rpx] p-[24rpx] shadow-sm mb-[16rpx] gap-[14rpx]",
-						S2View("us_hdr_top", "flex flex-row items-center justify-between",
-							S2Text("us_name", "{{$data.users.nickname | default:'用户歌单矩阵'}}", "text-[34rpx] font-bold text-[#101114]").Build(),
-							S2Text("us_cnt", "共 {{$data.users.playlist_count | default:'0'}} 个歌单", "text-[23rpx] text-[#8e8e93]").Build(),
+						S2View("us_hdr_top", "flex flex-row items-center justify-between gap-[12rpx]",
+							S2View("us_hdr_left", "flex flex-row items-center gap-[12rpx] flex-1 overflow-hidden",
+								S2Image("us_avatar", "{{$data.users.user_avatar}}", "w-[68rpx] h-[68rpx] rounded-full bg-[#eef1f6] shrink-0 overflow-hidden").
+									WithVisibleWhen(map[string]interface{}{"path": "$data.users.user_avatar", "neq": ""}).Build(),
+								S2View("us_hdr_meta", "flex flex-col flex-1 overflow-hidden",
+									S2Text("us_name", "{{$data.users.nickname | default:'用户歌单矩阵'}}", "text-[32rpx] font-bold text-[#101114] truncate").Build(),
+									S2Text("us_cnt", "共 {{$data.users.playlist_count | default:'0'}} 个歌单", "text-[22rpx] text-[#8e8e93]").Build(),
+								).Build(),
+							).Build(),
+							S2View(
+								"us_fav_add_btn",
+								"w-[60rpx] h-[60rpx] flex items-center justify-center shrink-0",
+								S2Text("us_fav_add_ico", "♡", "text-[42rpx] text-[#8e8e93]").Build(),
+							).WithVisibleWhen(map[string]interface{}{
+								"and": []interface{}{
+									map[string]interface{}{"path": "$data.users.user_id", "neq": ""},
+									map[string]interface{}{"path": "$data.fav_check.is_favorite", "neq": true},
+								},
+							}).WithActiveTW("opacity-70").WithAction(gttPostAction("/mini_analysis/u/favorite/add", map[string]interface{}{
+								"type":      "user_playlist",
+								"target_id": "{{$data.users.user_id | default:$query.user_id | default:$query.q}}",
+							}, "", false,
+								*gttQueryAction("/mini_analysis/u/favorite/is", "GET", map[string]interface{}{
+									"type":      "user_playlist",
+									"target_id": "{{$data.users.user_id | default:$query.user_id | default:$query.q}}",
+								}, "fav_check", true),
+								models.BlockAction{Type: "toast", Payload: map[string]interface{}{"text": "收藏达人成功"}},
+							)).Build(),
+							S2View(
+								"us_fav_rm_btn",
+								"w-[60rpx] h-[60rpx] flex items-center justify-center shrink-0",
+								S2Text("us_fav_rm_ico", "♥", "text-[42rpx] text-[#ff3b30]").Build(),
+							).WithVisibleWhen(map[string]interface{}{
+								"and": []interface{}{
+									map[string]interface{}{"path": "$data.users.user_id", "neq": ""},
+									map[string]interface{}{"path": "$data.fav_check.is_favorite", "eq": true},
+								},
+							}).WithActiveTW("opacity-70").WithAction(gttPostAction("/mini_analysis/u/favorite/remove", map[string]interface{}{
+								"type":      "user_playlist",
+								"target_id": "{{$data.users.user_id | default:$query.user_id | default:$query.q}}",
+							}, "", false,
+								*gttQueryAction("/mini_analysis/u/favorite/is", "GET", map[string]interface{}{
+									"type":      "user_playlist",
+									"target_id": "{{$data.users.user_id | default:$query.user_id | default:$query.q}}",
+								}, "fav_check", true),
+								models.BlockAction{Type: "toast", Payload: map[string]interface{}{"text": "取消收藏成功"}},
+							)).Build(),
 						).Build(),
 						S2View(
 							"us_sum_grid",
@@ -3273,16 +3433,34 @@ func buildGTTPageSpecs() []gttPageSpec {
 					).WithVisibleWhen(map[string]interface{}{"path": "$data.me.has_artist_permission", "neq": true}).Build(),
 					S2View(
 						"mf_artist_unlocked",
-						"flex flex-col w-full",
-						gttSectionTitle("mf_artist_hdr", "收藏歌手监控"),
-						gttDataTableCard("mf_artist_list", "{{$data.favorites.artists | default:$data.favorites.items}}", [][2]string{
-							{"artist_name", "歌手"},
-							{"song_count", "作品数"},
-							{"yesterday_play", "昨日播放"},
-						}),
+						"flex flex-col bg-white rounded-[18rpx] overflow-hidden border-[1rpx] border-[#eceef2] shadow-sm mb-[16rpx]",
+						S2For("mf_artist_for", "{{$data.favorites.artists | default:$data.favorites.items}}", "flex flex-col w-full",
+							S2View(
+								"mf_artist_row",
+								"flex flex-row items-center justify-between gap-[18rpx] py-[20rpx] px-[24rpx] border-b-[1rpx] border-[#f2f3f5]",
+								S2Image("mf_artist_ava", "{{$item.cover_img_url | default:$item.artist_avatar | default:$item.avatar}}", "w-[92rpx] h-[92rpx] rounded-full bg-[#eef1f6] text-[#8e8e93] text-[30rpx] shrink-0 overflow-hidden").
+									WithProps(map[string]interface{}{"fallback_text": "♪"}).Build(),
+								S2View(
+									"mf_artist_meta",
+									"flex flex-col flex-1 overflow-hidden gap-[6rpx]",
+									S2Text("mf_artist_name", "{{$item.artist_name | default:$item.name | default:$item.artist_id}}", "text-[28rpx] font-semibold text-[#101114] truncate").Build(),
+									S2Text("mf_artist_inc", "昨日播放: {{$item.incrementFormatted | default:$item.increment_format | default:$item.yesterday_play | default:'0'}}", "text-[24rpx] font-semibold text-[#34a853]").Build(),
+									S2Text("mf_artist_time", "收藏时间: {{$item.favorite_time_format}}", "text-[21rpx] text-[#999999]").
+										WithVisibleWhen(map[string]interface{}{"path": "$item.favorite_time_format", "neq": ""}).Build(),
+								).Build(),
+								S2Text("mf_artist_arr", "›", "text-[34rpx] text-[#c7c7cc] shrink-0").Build(),
+							).WithActiveTW("opacity-80").WithAction(gttPiggyback(gttNavAction("artist_search", map[string]interface{}{
+								"artist_id": "$item.artist_id",
+								"q":         "$item.artist_id",
+							}))).Build(),
+						).WithEmptyNode(
+							S2View("mf_artist_empty", "py-[48rpx] flex items-center justify-center",
+								S2Text("mf_artist_empty_txt", "还没有收藏任何歌手哦～", "text-[24rpx] text-[#8e8e93]").Build(),
+							).Build(),
+						).Build(),
 					).WithVisibleWhen(map[string]interface{}{"path": "$data.me.has_artist_permission", "eq": true}).Build(),
 				).WithVisibleWhen(map[string]interface{}{"path": "$state.fav_type", "eq": "artist"}).Build(),
-				// 6. 收藏用户歌单列表（含无权限锁提示）
+				// 6. 收藏用户歌单列表（含无权限锁提示；点击直达达人用户歌单聚合页 user_search）
 				S2View(
 					"mf_tab_user_playlists",
 					"flex flex-col w-full",
@@ -3296,9 +3474,31 @@ func buildGTTPageSpecs() []gttPageSpec {
 					).WithVisibleWhen(map[string]interface{}{"path": "$data.me.has_user_playlist_permission", "neq": true}).Build(),
 					S2View(
 						"mf_user_pl_unlocked",
-						"flex flex-col w-full",
-						gttSectionTitle("mf_user_pl_hdr", "收藏用户歌单"),
-						gttAnalysisPlaylistList("mf_user_pl_list", "昨日增量", "{{$data.favorites.user_playlists | default:$data.favorites.items}}", "还没有收藏任何用户歌单哦～"),
+						"flex flex-col bg-white rounded-[18rpx] overflow-hidden border-[1rpx] border-[#eceef2] shadow-sm mb-[16rpx]",
+						S2For("mf_user_pl_for", "{{$data.favorites.user_playlists | default:$data.favorites.items}}", "flex flex-col w-full",
+							S2View(
+								"mf_user_pl_row",
+								"flex flex-row items-center justify-between gap-[18rpx] py-[20rpx] px-[24rpx] border-b-[1rpx] border-[#f2f3f5]",
+								S2Image("mf_user_pl_ava", "{{$item.cover_img_url | default:$item.user_avatar | default:$item.avatar}}", "w-[92rpx] h-[92rpx] rounded-full bg-[#eef1f6] text-[#8e8e93] text-[30rpx] shrink-0 overflow-hidden").
+									WithProps(map[string]interface{}{"fallback_text": "♪"}).Build(),
+								S2View(
+									"mf_user_pl_meta",
+									"flex flex-col flex-1 overflow-hidden gap-[6rpx]",
+									S2Text("mf_user_pl_name", "{{$item.nickname | default:$item.user_name | default:$item.name | default:$item.user_id}}", "text-[28rpx] font-semibold text-[#101114] truncate").Build(),
+									S2Text("mf_user_pl_inc", "昨日歌单增量: {{$item.incrementFormatted | default:$item.increment_format | default:$item.increment | default:'0'}}", "text-[24rpx] font-semibold text-[#34a853]").Build(),
+									S2Text("mf_user_pl_time", "收藏时间: {{$item.favorite_time_format}}", "text-[21rpx] text-[#999999]").
+										WithVisibleWhen(map[string]interface{}{"path": "$item.favorite_time_format", "neq": ""}).Build(),
+								).Build(),
+								S2Text("mf_user_pl_arr", "›", "text-[34rpx] text-[#c7c7cc] shrink-0").Build(),
+							).WithActiveTW("opacity-80").WithAction(gttPiggyback(gttNavAction("user_search", map[string]interface{}{
+								"user_id": "$item.user_id",
+								"q":       "$item.user_id",
+							}))).Build(),
+						).WithEmptyNode(
+							S2View("mf_user_pl_empty", "py-[48rpx] flex items-center justify-center",
+								S2Text("mf_user_pl_empty_txt", "还没有收藏任何用户歌单哦～", "text-[24rpx] text-[#8e8e93]").Build(),
+							).Build(),
+						).Build(),
 					).WithVisibleWhen(map[string]interface{}{"path": "$data.me.has_user_playlist_permission", "eq": true}).Build(),
 				).WithVisibleWhen(map[string]interface{}{"path": "$state.fav_type", "eq": "user_playlist"}).Build(),
 				gttVIPServiceModal("mf", "申请开通高级收藏监控权限"),
@@ -3486,7 +3686,7 @@ func buildGTTPageSpecs() []gttPageSpec {
 							S2View("dr_art_card", "flex flex-row items-center justify-between bg-white rounded-[18rpx] px-[24rpx] py-[20rpx] shadow-sm",
 								S2Text("dr_art_n", "{{$item.artist_name | default:$item.name}}", "text-[28rpx] font-semibold text-[#101114] flex-1 truncate").Build(),
 								S2Text("dr_art_v", "{{$item.yesterday_play_text | default:'+0'}}", "text-[28rpx] font-bold text-[#07c160] shrink-0 ml-[16rpx]").Build(),
-							).WithActiveTW("opacity-85").WithAction(gttNavAction("artist_search", map[string]interface{}{"artist_id": "$item.artist_id"})).Build(),
+							).WithActiveTW("opacity-85").WithAction(gttNavAction("artist_search", map[string]interface{}{"artist_id": "$item.artist_id", "q": "$item.artist_id"})).Build(),
 						).Build(),
 					).WithVisibleWhen(map[string]interface{}{"path": "$data.report.artists", "length_gt": 0}).Build(),
 					// 7. 用户歌单收藏分组（仅非空显示）
@@ -3501,7 +3701,7 @@ func buildGTTPageSpecs() []gttPageSpec {
 							S2View("dr_upl_card", "flex flex-row items-center justify-between bg-white rounded-[18rpx] px-[24rpx] py-[20rpx] shadow-sm",
 								S2Text("dr_upl_n", "{{$item.nickname | default:$item.name}}", "text-[28rpx] font-semibold text-[#101114] flex-1 truncate").Build(),
 								S2Text("dr_upl_v", "{{$item.increment_text | default:'+0'}}", "text-[28rpx] font-bold text-[#07c160] shrink-0 ml-[16rpx]").Build(),
-							).WithActiveTW("opacity-85").WithAction(gttNavAction("user_search", map[string]interface{}{"user_id": "$item.user_id"})).Build(),
+							).WithActiveTW("opacity-85").WithAction(gttNavAction("user_search", map[string]interface{}{"user_id": "$item.user_id", "q": "$item.user_id"})).Build(),
 						).Build(),
 					).WithVisibleWhen(map[string]interface{}{"path": "$data.report.user_playlists", "length_gt": 0}).Build(),
 				).Build(),
@@ -3560,7 +3760,24 @@ func buildGTTPageSpecs() []gttPageSpec {
 							S2View("paa_creator_row", "flex flex-row items-center gap-[10rpx]",
 								S2Image("paa_creator_ava", "{{$data.adv.creator_avatar}}", "w-[36rpx] h-[36rpx] rounded-full bg-[#eef1f6] shrink-0").
 									WithVisibleWhen(map[string]interface{}{"path": "$data.adv.creator_avatar", "neq": ""}).Build(),
-								S2Text("paa_creator_name", "{{$data.adv.creator_name}}", "text-[24rpx] text-[#666666] truncate").Build(),
+								S2Text("paa_creator_ok", "{{$data.adv.creator_name}} ›", "text-[24rpx] text-[#1677ff] truncate").
+									WithVisibleWhen(map[string]interface{}{
+										"and": []interface{}{
+											map[string]interface{}{"path": "$data.adv.create_user_id", "neq": ""},
+											map[string]interface{}{"path": "$data.me.has_user_playlist_permission", "eq": true},
+										},
+									}).
+									WithAction(gttPiggyback(gttNavAction("user_search", map[string]interface{}{"user_id": "{{$data.adv.create_user_id}}", "q": "{{$data.adv.create_user_id}}"}))).Build(),
+								S2Text("paa_creator_lock", "{{$data.adv.creator_name}} ›", "text-[24rpx] text-[#1677ff] truncate").
+									WithVisibleWhen(map[string]interface{}{
+										"and": []interface{}{
+											map[string]interface{}{"path": "$data.adv.create_user_id", "neq": ""},
+											map[string]interface{}{"path": "$data.me.has_user_playlist_permission", "neq": true},
+										},
+									}).
+									WithAction(gttOpenVIPModalAction()).Build(),
+								S2Text("paa_creator_name", "{{$data.adv.creator_name}}", "text-[24rpx] text-[#666666] truncate").
+									WithVisibleWhen(map[string]interface{}{"path": "$data.adv.create_user_id", "eq": ""}).Build(),
 							).WithVisibleWhen(map[string]interface{}{"path": "$data.adv.creator_name", "neq": ""}).Build(),
 						).Build(),
 					).WithVisibleWhen(map[string]interface{}{"path": "$data.adv.playlist_name", "neq": ""}).Build(),
@@ -3806,15 +4023,21 @@ func buildGTTPageSpecs() []gttPageSpec {
 			Title:  "溯源报告详情",
 			DataSources: []models.PageDataSource{
 				{Key: "trace_detail", Upstream: "gtt_analytics", Path: "/mini_analysis/song_trace_report/detail", Method: "GET", Trigger: "on_load", Query: map[string]interface{}{"report_id": "{{$query.report_id}}"}},
+				{Key: "me", Upstream: "gtt_analytics", Path: "/mini/u/info", Method: "GET", Trigger: "on_load", Optional: true},
 			},
 			Blocks: []models.BlockItem{
-				// 1. 歌曲主卡
+				// 1. 歌曲主卡（歌名支持回跳歌曲详情，多歌手芯片支持逐一跳转歌手聚合分析）
 				S2View(
 					"strd_hdr_card",
 					"flex flex-col bg-white rounded-[20rpx] p-[28rpx] shadow-sm mb-[16rpx] gap-[8rpx]",
-					S2Text("strd_name", "{{$data.trace_detail.song_name | default:'单曲溯源报告'}}", "text-[34rpx] font-bold text-[#101114]").Build(),
-					S2Text("strd_art", "{{$data.trace_detail.artist_name}}", "text-[24rpx] text-[#1677ff]").
-						WithVisibleWhen(map[string]interface{}{"path": "$data.trace_detail.artist_name", "neq": ""}).Build(),
+					S2View("strd_title_row", "flex flex-row items-center justify-between gap-[12rpx]",
+						S2Text("strd_name", "{{$data.trace_detail.song_name | default:'单曲溯源报告'}}", "text-[34rpx] font-bold text-[#101114] flex-1 truncate").Build(),
+						S2Text("strd_song_go", "歌曲详情 ›", "text-[23rpx] font-medium text-[#1677ff] shrink-0").
+							WithVisibleWhen(map[string]interface{}{"path": "$data.trace_detail.song_id", "neq": ""}).
+							WithActiveTW("opacity-75").
+							WithAction(gttNavAction("search_result", map[string]interface{}{"song_id": "{{$data.trace_detail.song_id}}"})).Build(),
+					).Build(),
+					gttArtistChipsBlock("strd", "$data.trace_detail.artist_items", "{{$data.trace_detail.artist_name}}", "justify-start mt-[4rpx]"),
 					S2Text("strd_date", "报告日期：{{$data.trace_detail.date_text | default:'-'}}", "text-[23rpx] text-[#8e8e93]").Build(),
 				).Build(),
 				// 2. 溯源统计 3 格白卡
@@ -3862,6 +4085,7 @@ func buildGTTPageSpecs() []gttPageSpec {
 						"url":      "/api/v1/data/download?upstream=gtt_analytics&path=/mini_analysis/song_trace_report/download&report_id={{$query.report_id}}",
 						"filename": "song_trace_report.json",
 					}}).Build(),
+				gttVIPServiceModal("strd", "申请开通歌手数据分析"),
 			},
 		},
 
@@ -4120,6 +4344,18 @@ func buildGTTPageSpecs() []gttPageSpec {
 					"asa_unlocked",
 					"flex flex-col w-full",
 					gttAppleKickerHeader("asa", "护航报告", "{{$data.shield_artists.artist_name | default:'单歌手护航报告'}}", "实时异常监测与歌曲明细"),
+					S2Button("asa_go_artist_btn", "查看歌手聚合数据分析 ›", "w-full h-[72rpx] rounded-[16rpx] bg-[#edf4ff] text-[#1677ff] text-[25rpx] font-semibold flex items-center justify-center mb-[16rpx]").
+						WithVisibleWhen(map[string]interface{}{
+							"and": []interface{}{
+								map[string]interface{}{"path": "$data.me.has_artist_permission", "eq": true},
+								map[string]interface{}{"path": "$data.shield_artists.artist_id", "neq": ""},
+							},
+						}).
+						WithActiveTW("opacity-80").
+						WithAction(gttPiggyback(gttNavAction("artist_search", map[string]interface{}{
+							"artist_id": "{{$data.shield_artists.artist_id | default:$query.artist_id}}",
+							"q":         "{{$data.shield_artists.artist_id | default:$query.artist_id}}",
+						}))).Build(),
 					gttKPIGrid("asa", [][2]string{
 						{"今日总开播", "{{$data.shield_artists.today_total_play | default:$data.shield_artists.daily_play | format_wan}}"},
 						{"保护歌曲数", "{{$data.shield_artists.song_count | default:'0'}}"},
@@ -4130,13 +4366,13 @@ func buildGTTPageSpecs() []gttPageSpec {
 					S2View(
 						"asa_tbl_all_wrap",
 						"flex flex-col w-full",
-						gttDataTableCard("asa_tbl", "{{$data.shield_artists.items}}", [][2]string{
+						gttDataTableCardWithAction("asa_tbl", "{{$data.shield_artists.items}}", [][2]string{
 							{"song_name", "歌曲"},
 							{"today_play", "今日总"},
 							{"last_hour_play", "上个小时"},
 							{"abnormal_score", "异常评分"},
 							{"status_text", "状态"},
-						}),
+						}, gttNavAction("search_result", map[string]interface{}{"song_id": "$item.song_id"})),
 					).WithVisibleWhen(map[string]interface{}{
 						"and": []interface{}{
 							map[string]interface{}{"path": "$state.asa_status_filter", "neq": "normal"},
@@ -4146,24 +4382,24 @@ func buildGTTPageSpecs() []gttPageSpec {
 					S2View(
 						"asa_tbl_normal_wrap",
 						"flex flex-col w-full",
-						gttDataTableCard("asa_tbl_normal", "{{$data.shield_artists.items | filter_eq:status=normal}}", [][2]string{
+						gttDataTableCardWithAction("asa_tbl_normal", "{{$data.shield_artists.items | filter_eq:status=normal}}", [][2]string{
 							{"song_name", "歌曲"},
 							{"today_play", "今日总"},
 							{"last_hour_play", "上个小时"},
 							{"abnormal_score", "异常评分"},
 							{"status_text", "状态"},
-						}),
+						}, gttNavAction("search_result", map[string]interface{}{"song_id": "$item.song_id"})),
 					).WithVisibleWhen(map[string]interface{}{"path": "$state.asa_status_filter", "eq": "normal"}).Build(),
 					S2View(
 						"asa_tbl_abnormal_wrap",
 						"flex flex-col w-full",
-						gttDataTableCard("asa_tbl_abnormal", "{{$data.shield_artists.items | filter_eq:status=abnormal}}", [][2]string{
+						gttDataTableCardWithAction("asa_tbl_abnormal", "{{$data.shield_artists.items | filter_eq:status=abnormal}}", [][2]string{
 							{"song_name", "歌曲"},
 							{"today_play", "今日总"},
 							{"last_hour_play", "上个小时"},
 							{"abnormal_score", "异常评分"},
 							{"status_text", "状态"},
-						}),
+						}, gttNavAction("search_result", map[string]interface{}{"song_id": "$item.song_id"})),
 					).WithVisibleWhen(map[string]interface{}{"path": "$state.asa_status_filter", "eq": "abnormal"}).Build(),
 				).WithVisibleWhen(map[string]interface{}{"path": "$data.me.has_artist_shield", "eq": true}).Build(),
 				gttVIPServiceModal("asa", "申请开通歌手盾服务"),

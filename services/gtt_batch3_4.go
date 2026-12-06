@@ -94,7 +94,7 @@ func fetchGTTMetricsBatchCached(ctx context.Context, client *GTTInternalClient, 
 		if arr, okArr := rootObj[sectionKey].([]interface{}); okArr {
 			for _, raw := range arr {
 				if m, okM := raw.(map[string]interface{}); okM && m != nil {
-					tid := gttString(m, "target_id", "song_id", "playlist_id", "play_list_id", "artist_id", "user_id", "netease_user_id", "id")
+					tid := gttIDString(m, "target_id", "song_id", "playlist_id", "play_list_id", "artist_id", "user_id", "netease_user_id", "id")
 					if tid != "" {
 						parsed[tid] = m
 					}
@@ -428,6 +428,17 @@ func ListGTTFavoritesWithMetrics(ctx context.Context, client *GTTInternalClient,
 			"type":          f.FavType,
 			"favorite_time": f.CreatedAt.Format(time.RFC3339),
 		}
+		// 无论批量指标是否命中，都强制补齐对应实体主键字段，保障收藏列表与日报点击跳转零丢参
+		switch favType {
+		case models.GTTFavoriteTypeSong:
+			entry["song_id"] = f.TargetID
+		case models.GTTFavoriteTypePlaylist:
+			entry["playlist_id"] = f.TargetID
+		case models.GTTFavoriteTypeArtist:
+			entry["artist_id"] = f.TargetID
+		case models.GTTFavoriteTypeUserPlaylist:
+			entry["user_id"] = f.TargetID
+		}
 		if m, ok := metricsByID[f.TargetID]; ok {
 			for k, v := range m {
 				entry[k] = v
@@ -436,6 +447,7 @@ func ListGTTFavoritesWithMetrics(ctx context.Context, client *GTTInternalClient,
 			switch favType {
 			case models.GTTFavoriteTypeArtist:
 				if name := gttString(m, "artist_name", "name"); name != "" {
+					setIfAbsent(entry, "artist_name", name)
 					setIfAbsent(entry, "name", name)
 				}
 				if avatar := gttString(m, "artist_avatar", "cover_img_url", "avatar"); avatar != "" {
@@ -453,6 +465,7 @@ func ListGTTFavoritesWithMetrics(ctx context.Context, client *GTTInternalClient,
 				if name := gttString(m, "user_name", "nickname", "name"); name != "" {
 					setIfAbsent(entry, "name", name)
 					setIfAbsent(entry, "nickname", name)
+					setIfAbsent(entry, "user_name", name)
 				}
 				if avatar := gttString(m, "user_avatar", "cover_img_url", "avatar"); avatar != "" {
 					setIfAbsent(entry, "cover_img_url", avatar)

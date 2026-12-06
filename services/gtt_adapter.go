@@ -314,6 +314,117 @@ func gttString(m map[string]interface{}, keys ...string) string {
 	return ""
 }
 
+// gttIDString 从 map 中按候选键顺序提取首个有效实体 ID（同时兼容字符串与 JSON 解码后的数字类型）。
+func gttIDString(m map[string]interface{}, keys ...string) string {
+	if m == nil {
+		return ""
+	}
+	for _, k := range keys {
+		raw, exists := m[k]
+		if !exists || raw == nil {
+			continue
+		}
+		switch v := raw.(type) {
+		case string:
+			if trimmed := strings.TrimSpace(v); trimmed != "" && trimmed != "0" {
+				return trimmed
+			}
+		case int:
+			if v > 0 {
+				return strconv.Itoa(v)
+			}
+		case int64:
+			if v > 0 {
+				return strconv.FormatInt(v, 10)
+			}
+		case int32:
+			if v > 0 {
+				return strconv.FormatInt(int64(v), 10)
+			}
+		case float64:
+			if !math.IsNaN(v) && !math.IsInf(v, 0) && v > 0 {
+				return strconv.FormatInt(int64(math.Round(v)), 10)
+			}
+		case float32:
+			f := float64(v)
+			if !math.IsNaN(f) && !math.IsInf(f, 0) && f > 0 {
+				return strconv.FormatInt(int64(math.Round(f)), 10)
+			}
+		}
+	}
+	return ""
+}
+
+// extractGTTArtistItems 将上游歌手列表（支持 [{id, name}]、[]string 等形态）规范化为可供 SDUI 多歌手芯片渲染的统一数组。
+func extractGTTArtistItems(raw interface{}) []interface{} {
+	items := make([]interface{}, 0)
+	seen := make(map[string]struct{})
+	appendItem := func(id, name string) {
+		name = strings.TrimSpace(name)
+		id = strings.TrimSpace(id)
+		if name == "" && id == "" {
+			return
+		}
+		if name == "" {
+			name = id
+		}
+		dedupKey := id + "|" + name
+		if _, dup := seen[dedupKey]; dup {
+			return
+		}
+		seen[dedupKey] = struct{}{}
+		items = append(items, map[string]interface{}{
+			"id":        id,
+			"artist_id": id,
+			"name":      name,
+			"has_id":    id != "",
+		})
+	}
+
+	switch t := raw.(type) {
+	case []interface{}:
+		for _, elem := range t {
+			switch e := elem.(type) {
+			case map[string]interface{}:
+				if e == nil {
+					continue
+				}
+				appendItem(gttIDString(e, "id", "artist_id"), gttString(e, "name", "artist_name"))
+			case string:
+				for _, part := range strings.Split(e, "/") {
+					appendItem("", part)
+				}
+			}
+		}
+	case []map[string]interface{}:
+		for _, e := range t {
+			if e == nil {
+				continue
+			}
+			appendItem(gttIDString(e, "id", "artist_id"), gttString(e, "name", "artist_name"))
+		}
+	case []string:
+		for _, s := range t {
+			for _, part := range strings.Split(s, "/") {
+				appendItem("", part)
+			}
+		}
+	}
+	return items
+}
+
+// extractFirstGTTArtistID 从规整后的 artist_items 中提取首个具备有效 ID 的歌手标识。
+func extractFirstGTTArtistID(items []interface{}) string {
+	for _, raw := range items {
+		if obj, ok := raw.(map[string]interface{}); ok && obj != nil {
+			if aid := gttIDString(obj, "id", "artist_id"); aid != "" {
+				return aid
+			}
+		}
+	}
+	return ""
+}
+
 // gttFirstSlice 从 map 中按候选键顺序提取首个 []interface{} 切片。
 func gttFirstSlice(m map[string]interface{}, keys ...string) []interface{} {
 	for _, k := range keys {
@@ -1074,6 +1185,20 @@ func adaptGTTDailyReportData(root map[string]interface{}) {
 					continue
 				}
 				setIfAbsent(obj, "category", sectionKey)
+				tid := gttIDString(obj, "target_id", "song_id", "playlist_id", "play_list_id", "artist_id", "user_id", "id")
+				if tid != "" {
+					setIfAbsent(obj, "target_id", tid)
+					switch sectionKey {
+					case "songs":
+						setIfAbsent(obj, "song_id", tid)
+					case "playlists":
+						setIfAbsent(obj, "playlist_id", tid)
+					case "artists":
+						setIfAbsent(obj, "artist_id", tid)
+					case "user_playlists":
+						setIfAbsent(obj, "user_id", tid)
+					}
+				}
 				if name := gttString(obj, "name", "song_name", "playlist_name", "play_list_name", "artist_name", "user_name", "nickname"); name != "" {
 					setIfAbsent(obj, "name", name)
 				}
@@ -1160,6 +1285,48 @@ func adaptGTTFavoriteList(root map[string]interface{}) {
 			continue
 		}
 		setIfAbsent(obj, "rank", idx+1)
+		// 0. 强制补齐各收藏类型的规范跳转 ID（兜底回落 target_id，防止点击跳转丢参）
+		favType := strings.ToLower(strings.TrimSpace(gttString(obj, "type", "fav_type")))
+		targetID := gttIDString(obj, "target_id", "song_id", "playlist_id", "play_list_id", "artist_id", "user_id", "id")
+		if targetID != "" {
+			setIfAbsent(obj, "target_id", targetID)
+			switch favType {
+			case "song":
+				setIfAbsent(obj, "song_id", targetID)
+			case "playlist":
+				setIfAbsent(obj, "playlist_id", targetID)
+			case "artist":
+				setIfAbsent(obj, "artist_id", targetID)
+			case "user_playlist":
+				setIfAbsent(obj, "user_id", targetID)
+			default:
+				if sid := gttIDString(obj, "song_id"); sid != "" {
+					obj["song_id"] = sid
+				}
+				if pid := gttIDString(obj, "playlist_id", "play_list_id"); pid != "" {
+					setIfAbsent(obj, "playlist_id", pid)
+				}
+				if aid := gttIDString(obj, "artist_id"); aid != "" {
+					obj["artist_id"] = aid
+				}
+				if uid := gttIDString(obj, "user_id"); uid != "" {
+					obj["user_id"] = uid
+				}
+			}
+		}
+		if favType == "artist" {
+			if aName := gttString(obj, "artist_name", "name"); aName != "" {
+				setIfAbsent(obj, "artist_name", aName)
+				setIfAbsent(obj, "name", aName)
+			}
+		}
+		if favType == "user_playlist" {
+			if uName := gttString(obj, "nickname", "user_name", "name"); uName != "" {
+				setIfAbsent(obj, "nickname", uName)
+				setIfAbsent(obj, "user_name", uName)
+				setIfAbsent(obj, "name", uName)
+			}
+		}
 		// 1. 歌曲歌手名（artist_names: [{id, name}] -> "A / B"）
 		if artistsText := joinStringSlice(obj["artist_names"]); artistsText != "" {
 			obj["artist_formats"] = artistsText
@@ -1488,21 +1655,25 @@ func adaptGTTAnalyzeSong(root map[string]interface{}) {
 		setIfAbsent(root, "artist_name", artistName)
 		setIfAbsent(d, "artist_name", artistName)
 	}
-	// 提取首个歌手 ID 供点击蓝色歌手名跳转歌手分析
-	extractFirstArtistID := func(raw interface{}) string {
-		if arr, ok := raw.([]interface{}); ok && len(arr) > 0 {
-			if obj, okO := arr[0].(map[string]interface{}); okO && obj != nil {
-				return gttString(obj, "id", "artist_id")
-			}
-		}
-		return ""
+	// 提取规整多歌手列表（支持单/多歌手逐一点击聚合，兼容数字型 models.Ar.ID）与首个歌手 ID
+	artistItems := extractGTTArtistItems(root["artist_names"])
+	if len(artistItems) == 0 {
+		artistItems = extractGTTArtistItems(d["artist_names"])
 	}
-	if aid := extractFirstArtistID(root["artist_names"]); aid != "" {
-		setIfAbsent(root, "primary_artist_id", aid)
-		setIfAbsent(d, "primary_artist_id", aid)
-	} else if aid := extractFirstArtistID(d["artist_names"]); aid != "" {
-		setIfAbsent(root, "primary_artist_id", aid)
-		setIfAbsent(d, "primary_artist_id", aid)
+	if len(artistItems) == 0 {
+		artistItems = extractGTTArtistItems(root["ars"])
+	}
+	if len(artistItems) == 0 {
+		artistItems = extractGTTArtistItems(d["ars"])
+	}
+	if len(artistItems) == 0 && artistName != "" {
+		artistItems = extractGTTArtistItems([]string{artistName})
+	}
+	root["artist_items"] = artistItems
+	d["artist_items"] = artistItems
+	if aid := extractFirstGTTArtistID(artistItems); aid != "" {
+		root["primary_artist_id"] = aid
+		d["primary_artist_id"] = aid
 	}
 
 	// 1:1 对齐原版 checkDate：根据数据日期判断 今日/昨日/上次
@@ -1617,12 +1788,25 @@ func adaptGTTSongDetail(root map[string]interface{}) {
 		if len(values) > 0 {
 			setIfAbsent(root, "yesterday_play", values[len(values)-1])
 		}
-		if arrArt, okA := root["artist_names"].([]interface{}); okA && len(arrArt) > 0 {
-			if objA, okO := arrArt[0].(map[string]interface{}); okO && objA != nil {
-				if aid := gttString(objA, "id", "artist_id"); aid != "" {
-					setIfAbsent(root, "primary_artist_id", aid)
+		// 提取规整多歌手列表（兼容数字型 models.Ar.ID）与首个歌手 ID
+		artistItems := extractGTTArtistItems(root["artist_names"])
+		if len(artistItems) == 0 {
+			artistItems = extractGTTArtistItems(root["ars"])
+		}
+		if len(artistItems) == 0 && len(arr) > 0 {
+			if first, okF := arr[0].(map[string]interface{}); okF && first != nil {
+				artistItems = extractGTTArtistItems(first["artist_names"])
+				if len(artistItems) == 0 {
+					artistItems = extractGTTArtistItems(first["ars"])
 				}
 			}
+		}
+		if len(artistItems) == 0 && artistName != "" {
+			artistItems = extractGTTArtistItems([]string{artistName})
+		}
+		root["artist_items"] = artistItems
+		if aid := extractFirstGTTArtistID(artistItems); aid != "" {
+			root["primary_artist_id"] = aid
 		}
 
 		// 1:1 对齐原版 pages/searchChartPage/index.js:145-164 计算 5 项统计（读取真实 total_eff 字段，2 位小数到账率）及 6 大来源与歌曲趋势列表。
@@ -1745,6 +1929,21 @@ func adaptGTTSongDetail(root map[string]interface{}) {
 	if artistName != "" {
 		setIfAbsent(d, "artist_name", artistName)
 	}
+	artistItems := extractGTTArtistItems(root["artist_names"])
+	if len(artistItems) == 0 {
+		artistItems = extractGTTArtistItems(d["artist_names"])
+	}
+	if len(artistItems) == 0 && artistName != "" {
+		artistItems = extractGTTArtistItems([]string{artistName})
+	}
+	if len(artistItems) > 0 {
+		d["artist_items"] = artistItems
+		root["artist_items"] = artistItems
+		if aid := extractFirstGTTArtistID(artistItems); aid != "" {
+			d["primary_artist_id"] = aid
+			root["primary_artist_id"] = aid
+		}
+	}
 	if val, ok := gttFirstFloat(d, "play_count", "total", "yesterday_play"); ok {
 		setIfAbsent(d, "play_count_formatted", formatGTTMetric(val))
 	}
@@ -1840,7 +2039,7 @@ func adaptGTTPlaylistDetailAnalyze(root map[string]interface{}) {
 		for idx, rawTrack := range tracks {
 			if tr, ok := rawTrack.(map[string]interface{}); ok && tr != nil {
 				setIfAbsent(tr, "rank", idx+1)
-				if sid := tr["id"]; sid != nil {
+				if sid := gttIDString(tr, "song_id", "id"); sid != "" {
 					setIfAbsent(tr, "song_id", sid)
 				}
 				if sname := gttString(tr, "song_name", "name"); sname != "" {
@@ -1904,7 +2103,23 @@ func adaptGTTPlaylistDetailAnalyze(root map[string]interface{}) {
 		d["creator_avatar"] = creatorAva
 		root["creator_avatar"] = creatorAva
 	}
-	if creatorID := pickInfoStr("create_user_id", "creator_id", "user_id"); creatorID != "" {
+	pickInfoID := func(keys ...string) string {
+		if s := gttIDString(d, keys...); s != "" {
+			return s
+		}
+		if snapshot != nil {
+			if s := gttIDString(snapshot, keys...); s != "" {
+				return s
+			}
+		}
+		if realInfo != nil {
+			if s := gttIDString(realInfo, keys...); s != "" {
+				return s
+			}
+		}
+		return ""
+	}
+	if creatorID := pickInfoID("create_user_id", "creator_id", "user_id"); creatorID != "" {
 		d["create_user_id"] = creatorID
 		root["create_user_id"] = creatorID
 	}
@@ -2040,11 +2255,12 @@ func adaptGTTPlaylistAnalyzeAdvancedSlice(arr []interface{}) map[string]interfac
 	})
 
 	// 1. 提取最新快照作为歌单头部展示信息（1:1 对齐原版 latestInfo）
-	var playlistName, coverURL, creatorName, creatorAvatar, description string
+	var playlistName, coverURL, creatorID, creatorName, creatorAvatar, description string
 	if len(sorted) > 0 {
 		latest := sorted[len(sorted)-1]
 		playlistName = gttString(latest, "play_list_name", "playlist_name", "name")
 		coverURL = gttString(latest, "play_list_avatar", "cover_img_url", "avatar", "cover_url")
+		creatorID = gttIDString(latest, "create_user_id", "creator_id", "user_id")
 		creatorName = gttString(latest, "create_user_name", "creator_name")
 		creatorAvatar = gttString(latest, "create_user_avatar", "creator_avatar")
 		description = gttString(latest, "play_list_desc", "description", "desc")
@@ -2128,7 +2344,7 @@ func adaptGTTPlaylistAnalyzeAdvancedSlice(arr []interface{}) map[string]interfac
 			if !ok || tObj == nil {
 				continue
 			}
-			tid := gttString(tObj, "id", "song_id")
+			tid := gttIDString(tObj, "id", "song_id")
 			if tid == "" {
 				continue
 			}
@@ -2212,6 +2428,7 @@ func adaptGTTPlaylistAnalyzeAdvancedSlice(arr []interface{}) map[string]interfac
 		"has_data":            len(sorted) > 0,
 		"playlist_name":       playlistName,
 		"cover_img_url":       coverURL,
+		"create_user_id":      creatorID,
 		"creator_name":        creatorName,
 		"creator_avatar":      creatorAvatar,
 		"description":         description,
@@ -2287,6 +2504,9 @@ func adaptGTTArtistSongsData(root map[string]interface{}) {
 			if arsText := joinStringSlice(obj["ars"]); arsText != "" {
 				setIfAbsent(obj, "artist_name", arsText)
 				setIfAbsent(obj, "artists", arsText)
+			}
+			if sid := gttIDString(obj, "song_id", "id"); sid != "" {
+				setIfAbsent(obj, "song_id", sid)
 			}
 			if tp, ok := gttFirstFloat(obj, "total_play", "yesterday_play", "yesterday_play_count", "total", "play_count"); ok {
 				setIfAbsent(obj, "yesterday_play", tp)
@@ -2424,6 +2644,14 @@ func adaptGTTArtistSongsData(root map[string]interface{}) {
 		setIfAbsent(d, "artist_name", artistName)
 		setIfAbsent(root, "artist_name", artistName)
 	}
+	if aid := gttIDString(d, "artist_id", "id"); aid != "" {
+		setIfAbsent(d, "artist_id", aid)
+		setIfAbsent(root, "artist_id", aid)
+	}
+	if avatar := gttString(d, "artist_avatar", "avatar", "cover_img_url"); avatar != "" {
+		setIfAbsent(d, "artist_avatar", avatar)
+		setIfAbsent(root, "artist_avatar", avatar)
+	}
 }
 
 // adaptGTTUserPlaylistsData 适配 /mini_analysis/u/user/playlists_data：
@@ -2444,6 +2672,9 @@ func adaptGTTUserPlaylistsData(root map[string]interface{}) {
 			}
 			syncFieldPair(obj, "cover_img_url", "cover_url")
 			syncFieldPair(obj, "cover_img_url", "pic_url")
+			if pid := gttIDString(obj, "playlist_id", "play_list_id", "id"); pid != "" {
+				setIfAbsent(obj, "playlist_id", pid)
+			}
 			if inc, ok := gttFirstFloat(obj, "total_play_incr", "increment", "play_count_increment", "avg_daily_play_incr", "daily_increment"); ok {
 				setIfAbsent(obj, "increment", inc)
 				setIfAbsent(obj, "total_play_incr", inc)
@@ -2560,6 +2791,14 @@ func adaptGTTUserPlaylistsData(root map[string]interface{}) {
 		setIfAbsent(root, "user_name", userName)
 		setIfAbsent(d, "nickname", userName)
 		setIfAbsent(root, "nickname", userName)
+	}
+	if uid := gttIDString(d, "user_id", "id"); uid != "" {
+		setIfAbsent(d, "user_id", uid)
+		setIfAbsent(root, "user_id", uid)
+	}
+	if avatar := gttString(d, "user_avatar", "avatar", "cover_img_url"); avatar != "" {
+		setIfAbsent(d, "user_avatar", avatar)
+		setIfAbsent(root, "user_avatar", avatar)
 	}
 }
 
@@ -2680,7 +2919,15 @@ func adaptGTTSongTraceReportDetail(root map[string]interface{}) {
 
 	// 歌曲基础信息与 6 大来源
 	var confirmedPlay float64
+	if sid := gttIDString(d, "song_id", "target_id"); sid != "" {
+		setIfAbsent(d, "song_id", sid)
+		setIfAbsent(root, "song_id", sid)
+	}
 	if songInfo, ok := d["song_info"].(map[string]interface{}); ok && songInfo != nil {
+		if sid := gttIDString(songInfo, "song_id", "id"); sid != "" {
+			setIfAbsent(d, "song_id", sid)
+			setIfAbsent(root, "song_id", sid)
+		}
 		if songName := gttString(songInfo, "song_name", "name"); songName != "" {
 			setIfAbsent(d, "song_name", songName)
 			setIfAbsent(root, "song_name", songName)
@@ -2691,6 +2938,18 @@ func adaptGTTSongTraceReportDetail(root map[string]interface{}) {
 		} else if art := joinStringSlice(songInfo["artist_names"]); art != "" {
 			setIfAbsent(d, "artist_name", art)
 			setIfAbsent(root, "artist_name", art)
+		}
+		artistItems := extractGTTArtistItems(songInfo["ars"])
+		if len(artistItems) == 0 {
+			artistItems = extractGTTArtistItems(songInfo["artist_names"])
+		}
+		if len(artistItems) > 0 {
+			d["artist_items"] = artistItems
+			root["artist_items"] = artistItems
+			if aid := extractFirstGTTArtistID(artistItems); aid != "" {
+				d["primary_artist_id"] = aid
+				root["primary_artist_id"] = aid
+			}
 		}
 		if sData, okSD := songInfo["data"].(map[string]interface{}); okSD && sData != nil {
 			if tot, okT := gttFirstFloat(sData, "total"); okT {
@@ -2869,7 +3128,7 @@ func adaptGTTPlaylistExportDetail(root map[string]interface{}) {
 				}
 				tracks = append(tracks, map[string]interface{}{
 					"index":   tIdx + 1,
-					"song_id": gttString(tObj, "id", "song_id"),
+					"song_id": gttIDString(tObj, "id", "song_id"),
 					"name":    gttString(tObj, "name", "song_name"),
 					"artists": joinStringSlice(tObj["creates"]),
 				})
@@ -2920,16 +3179,23 @@ func adaptGTTArtistShieldArtistReport(root map[string]interface{}) {
 		setIfAbsent(d, "user_fans_incr", int64(v))
 		setIfAbsent(root, "user_fans_incr", int64(v))
 	}
-	for _, key := range []string{"song_count", "is_abnormal", "daily_play", "hourly_play", "abnormal_score", "artist_fans", "artist_fans_incr", "user_fans", "user_fans_incr", "today_total_play"} {
+	for _, key := range []string{"artist_id", "song_count", "is_abnormal", "daily_play", "hourly_play", "abnormal_score", "artist_fans", "artist_fans_incr", "user_fans", "user_fans_incr", "today_total_play"} {
 		if v, exists := d[key]; exists {
 			setIfAbsent(root, key, v)
 		}
+	}
+	if aid := gttIDString(d, "artist_id", "id"); aid != "" {
+		d["artist_id"] = aid
+		root["artist_id"] = aid
 	}
 	if items := gttFirstSlice(d, "songs", "artists", "list", "items"); items != nil {
 		for _, raw := range items {
 			obj, ok := raw.(map[string]interface{})
 			if !ok || obj == nil {
 				continue
+			}
+			if sid := gttIDString(obj, "song_id", "id"); sid != "" {
+				setIfAbsent(obj, "song_id", sid)
 			}
 			syncFieldPair(obj, "artist_name", "name")
 			syncFieldPair(obj, "daily_play", "yesterday_play")

@@ -840,3 +840,59 @@ func TestGTTR3FinalAlignment(t *testing.T) {
 		t.Errorf("playlist_export_detail 下载文件名未对齐 .json")
 	}
 }
+
+// TestGTTFavoriteAndMultiArtistNavigationTemplates 验证收藏歌手/用户歌单跳转、多歌手聚合芯片及全站同源跳转修复。
+func TestGTTFavoriteAndMultiArtistNavigationTemplates(t *testing.T) {
+	pages := BuildGTTAllPages("wx_gtt_nav_fix")
+	pageByID := make(map[string]*models.DynamicPage, len(pages))
+	for _, p := range pages {
+		pageByID[p.PageID] = p
+	}
+
+	// 1. my_favorites：歌手 Tab 跳转 artist_search，用户歌单 Tab 跳转 user_search（不再用无点击表格或误跳 playlist_analysis）
+	mfBlocks := pageByID["my_favorites"].Blocks
+	if !strings.Contains(mfBlocks, `"page_id":"artist_search"`) || !strings.Contains(mfBlocks, `"artist_id":"$item.artist_id"`) {
+		t.Errorf("my_favorites 歌手 Tab 必须支持点击跳转 artist_search 并携带 $item.artist_id")
+	}
+	if !strings.Contains(mfBlocks, `"page_id":"user_search"`) || !strings.Contains(mfBlocks, `"user_id":"$item.user_id"`) {
+		t.Errorf("my_favorites 用户歌单 Tab 必须支持点击跳转 user_search 并携带 $item.user_id")
+	}
+	if strings.Contains(mfBlocks, `"mf_artist_list_table"`) || strings.Contains(mfBlocks, `"mf_user_pl_list_pl_card"`) {
+		t.Errorf("my_favorites 不应再使用无点击的表格组件或误跳歌单页的列表组件")
+	}
+
+	// 2. search_result / search_chart / song_trace_report_detail：均支持多歌手 artist_items 循环芯片跳转 artist_search
+	for _, pid := range []string{"search_result", "search_chart", "song_trace_report_detail"} {
+		blk := pageByID[pid].Blocks
+		if !strings.Contains(blk, `artist_items`) || !strings.Contains(blk, `"page_id":"artist_search"`) || !strings.Contains(blk, `"artist_id":"$item.id"`) {
+			t.Errorf("页面 %s 必须支持基于 artist_items 的多歌手逐一点击跳转 artist_search", pid)
+		}
+	}
+
+	// 3. artist_search 与 user_search：补齐双向收藏爱心交互与 fav_check 数据源
+	for _, tc := range []struct {
+		pageID  string
+		favType string
+	}{
+		{"artist_search", "artist"},
+		{"user_search", "user_playlist"},
+	} {
+		p := pageByID[tc.pageID]
+		if !strings.Contains(p.DataSources, "/mini_analysis/u/favorite/is") {
+			t.Errorf("页面 %s 缺少 fav_check 数据源", tc.pageID)
+		}
+		if !strings.Contains(p.Blocks, "/mini_analysis/u/favorite/add") || !strings.Contains(p.Blocks, "/mini_analysis/u/favorite/remove") || !strings.Contains(p.Blocks, `"`+tc.favType+`"`) {
+			t.Errorf("页面 %s 缺少双向收藏/取消收藏交互（type=%s）", tc.pageID, tc.favType)
+		}
+	}
+
+	// 4. playlist_advanced_analysis 创建者跳转 user_search；artist_shield_artist 表格行跳 search_result 与入口跳 artist_search
+	paa := pageByID["playlist_advanced_analysis"].Blocks
+	if !strings.Contains(paa, `"page_id":"user_search"`) || !strings.Contains(paa, `create_user_id`) {
+		t.Errorf("playlist_advanced_analysis 缺少创建者点击跳转 user_search")
+	}
+	asa := pageByID["artist_shield_artist"].Blocks
+	if !strings.Contains(asa, `"page_id":"search_result"`) || !strings.Contains(asa, `"page_id":"artist_search"`) {
+		t.Errorf("artist_shield_artist 缺少歌曲行点击跳 search_result 或歌手聚合页入口跳 artist_search")
+	}
+}
