@@ -124,6 +124,21 @@ func fetchGTTMetricsBatchCached(ctx context.Context, client *GTTInternalClient, 
 	return parsed, nil
 }
 
+// buildGTTFavoriteListPayload 组装收藏列表切流响应。
+// 注意：严禁在响应里额外输出 data 字段。前端 request 动作在落库前会按
+// 「code 为数字且存在 data」判定为未解包的业务信封并二次解包，若此处把 items
+// 同时塞进 data，$data.favorites 会被替换成裸数组，导致 songs/playlists/artists
+// 全部丢失、切换收藏 Tab 后列表全空。
+func buildGTTFavoriteListPayload(items []interface{}) map[string]interface{} {
+	if items == nil {
+		items = []interface{}{}
+	}
+	return map[string]interface{}{
+		"code":  0,
+		"items": items,
+	}
+}
+
 // handleGTTBatch3 执行 Batch 3（收藏 CRUD + VIP 收藏日报）切流逻辑。
 func handleGTTBatch3(ctx context.Context, client *GTTInternalClient, auth UpstreamAuthContext, path string, params map[string]interface{}) (interface{}, int, error) {
 	if err := requireGTTLogin(auth); err != nil {
@@ -199,11 +214,7 @@ func handleGTTBatch3(ctx context.Context, client *GTTInternalClient, auth Upstre
 		if err != nil {
 			return nil, http.StatusBadGateway, err
 		}
-		return map[string]interface{}{
-			"code":  0,
-			"items": items,
-			"data":  items,
-		}, http.StatusOK, nil
+		return buildGTTFavoriteListPayload(items), http.StatusOK, nil
 
 	case "/mini_analysis/u/daily_report/status":
 		snap, _ := GetGTTUserEntitlementSnapshot(auth.AppID, auth.UserID)
