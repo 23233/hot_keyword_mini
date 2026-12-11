@@ -1,5 +1,5 @@
 // Primitives.tsx
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   View,
   Text,
@@ -19,7 +19,16 @@ import {
 } from '@tarojs/components'
 import Taro from '@tarojs/taro'
 import { BlockItem, BlockAction } from '../../types/sdui'
-import { capRepeatItems, resolveBindingValue } from '../../utils/action'
+import { capRepeatItems, resolveBindingValue, resolveRepeatMaxItems } from '../../utils/action'
+import {
+  computeVirtualWindow,
+  DEFAULT_LOAD_MORE_THRESHOLD,
+  DEFAULT_VIRTUAL_ITEM_HEIGHT_RPX,
+  DEFAULT_VIRTUAL_OVERSCAN,
+  parseLengthToPx,
+  resolveVirtualMaxItems,
+  shouldTriggerVirtualLoadMore
+} from '../../utils/virtualList'
 import { evaluateCondition } from '../../utils/condition'
 import { resolveRemoteUrl } from '../../config/env'
 import { resolveNodeStyle } from './twEngine'
@@ -300,15 +309,252 @@ export const ScrollPrimitive: React.FC<PrimitiveProps> = ({ block, onAction, con
   )
 }
 
-/** 5. for：声明式循环渲染，截断 200 项，空数组渲染 empty_node，支持 props.fragment 无包裹输出，注入 $item 与 $index */
-export const ForPrimitive: React.FC<PrimitiveProps> = ({ block, context, renderBlock }) => {
+/** 获取当前设备视口尺寸（px），异常时回退 375x667 */
+function getViewportMetrics(): { width: number; height: number } {
+  try {
+    const win = (Taro as any).getWindowInfo?.() || Taro.getSystemInfoSync?.()
+    const width = Number(win?.windowWidth || 375)
+    const height = Number(win?.windowHeight || 667)
+    return {
+      width: Number.isFinite(width) && width > 0 ? width : 375,
+      height: Number.isFinite(height) && height > 0 ? height : 667
+    }
+  } catch {
+    return { width: 375, height: 667 }
+  }
+}
+
+/** 虚拟滚动循环子组件：支持整页原生滚动与定高容器内滚动、自动触底加载与切榜自动回顶 */
+const VirtualForPrimitive: React.FC<{
+  block: BlockItem
+  list: any[]
+  template: BlockItem
+  style: React.CSSProperties
+  onAction?: PrimitiveProps['onAction']
+  context?: Record<string, any>
+  renderBlock: PrimitiveProps['renderBlock']
+}> = ({ block, list, template, style, onAction, context, renderBlock }) => {
+  const props = block.props || {}
+  const viewport = useMemo(() => getViewportMetrics(), [])
+  const hasExplicitHeight = props.height !== undefined && props.height !== null && String(props.height).trim() !== ''
+  const fallbackItemPx = Math.max(1, Math.round((DEFAULT_VIRTUAL_ITEM_HEIGHT_RPX * viewport.width) / 750))
+  const itemHeightPx = parseLengthToPx(props.item_height ?? DEFAULT_VIRTUAL_ITEM_HEIGHT_RPX, viewport.width, viewport.height, fallbackItemPx)
+  const viewportHeightPx = hasExplicitHeight
+    ? parseLengthToPx(props.height, viewport.width, viewport.height, Math.round(viewport.height * 0.7))
+    : viewport.height
+  const overscan = toFiniteNumber(props.overscan, DEFAULT_VIRTUAL_OVERSCAN, 0)
+  const loadMoreThreshold = toFiniteNumber(props.load_more_threshold, DEFAULT_LOAD_MORE_THRESHOLD, 1)
+  const hasMore = Boolean(props.has_more)
+  const loadMoreAction = (block.events?.load_more as any) || props.load_more_action
+  const hasLoadMoreAction = Boolean(loadMoreAction)
+
+  const listTopRef = useRef<number>(0)
+  const listTopMeasuredRef = useRef<boolean>(false)
+  const relScrollTopRef = useRef<number>(0)
+  const prevLenRef = useRef<number>(list.length)
+  const lastLoadMoreCountRef = useRef<number>(-1)
+  const [containerScrollTop, setContainerScrollTop] = useState<number | undefined>(undefined)
+  const [windowState, setWindowState] = useState(() =>
+    computeVirtualWindow({
+      totalCount: list.length,
+      scrollTop: 0,
+      viewportHeight: viewportHeightPx,
+      itemHeight: itemHeightPx,
+      overscan
+    })
+  )
+
+  // 仅当切片下标或占位高度实际变化时才触发 React 更新，避免逐像素滚动重绘
+  const syncWindow = useCallback((nextRelScrollTop: number, totalCount: number) => {
+    relScrollTopRef.current = Math.max(0, nextRelScrollTop)
+    const next = computeVirtualWindow({
+      totalCount,
+      scrollTop: relScrollTopRef.current,
+      viewportHeight: viewportHeightPx,
+      itemHeight: itemHeightPx,
+      overscan
+    })
+    setWindowState((prev) => {
+      if (
+        prev.startIndex === next.startIndex &&
+        prev.endIndex === next.endIndex &&
+        prev.topSpacerPx === next.topSpacerPx &&
+        prev.bottomSpacerPx === next.bottomSpacerPx
+      ) {
+        return prev
+      }
+      return next
+    })
+  }, [viewportHeightPx, itemHeightPx, overscan])
+
+  // 测量整页滚动模式下列表容器距离页面顶部的偏移量（px）
+  const measureListTop = useCallback(() => {
+    if (hasExplicitHeight || !block.id) return
+    try {
+      const query = Taro.createSelectorQuery?.()
+      if (!query) return
+      query.select(`#${block.id}`).boundingClientRect((rect: any) => {
+        if (!rect || typeof rect.top !== 'number') return
+        const currentPageScroll = typeof context?.getPageScrollTop === 'function' ? Number(context.getPageScrollTop() || 0) : 0
+        const absTop = Math.max(0, rect.top + currentPageScroll)
+        listTopRef.current = absTop
+        listTopMeasuredRef.current = true
+        syncWindow(Math.max(0, currentPageScroll - absTop), list.length)
+      }).exec()
+    } catch {
+      // 忽略非小程序或测量不可用环境异常
+    }
+  }, [hasExplicitHeight, block.id, context, list.length, syncWindow])
+
+  // 数据长度变化处理：切榜/切日期变短时自动回顶，并同步最新切片窗口
+  useEffect(() => {
+    const prevLen = prevLenRef.current
+    prevLenRef.current = list.length
+    if (list.length !== lastLoadMoreCountRef.current) {
+      lastLoadMoreCountRef.current = -1
+    }
+    if (list.length < prevLen) {
+      relScrollTopRef.current = 0
+      listTopMeasuredRef.current = false
+      if (hasExplicitHeight) {
+        setContainerScrollTop(0)
+        setTimeout(() => setContainerScrollTop(undefined), 0)
+      }
+      syncWindow(0, list.length)
+      if (!hasExplicitHeight) measureListTop()
+      return
+    }
+    syncWindow(relScrollTopRef.current, list.length)
+    if (!hasExplicitHeight && !listTopMeasuredRef.current && list.length > 0) {
+      measureListTop()
+    }
+  }, [list.length, hasExplicitHeight, syncWindow, measureListTop])
+
+  // 整页滚动模式：订阅页面滚动事件通道
+  useEffect(() => {
+    if (hasExplicitHeight) return
+    measureListTop()
+    if (typeof context?.subscribePageScroll !== 'function') return
+    return context.subscribePageScroll((pageScrollTop: number) => {
+      if (!listTopMeasuredRef.current) {
+        measureListTop()
+      }
+      const relTop = Math.max(0, pageScrollTop - listTopRef.current)
+      syncWindow(relTop, prevLenRef.current)
+    })
+  }, [hasExplicitHeight, context, measureListTop, syncWindow])
+
+  // 统一触底自动加载派发（同一数据长度防重复触发）
+  const triggerLoadMore = useCallback(() => {
+    if (!hasMore || !hasLoadMoreAction || list.length === 0) return
+    if (lastLoadMoreCountRef.current === list.length) return
+    lastLoadMoreCountRef.current = list.length
+    onAction?.(loadMoreAction, { __event: 'load_more' })
+  }, [hasMore, hasLoadMoreAction, list.length, loadMoreAction, onAction])
+
+  // 窗口逼近尾部阈值时自动触发下一页预加载
+  useEffect(() => {
+    if (!hasMore) {
+      lastLoadMoreCountRef.current = -1
+      return
+    }
+    if (shouldTriggerVirtualLoadMore({
+      totalCount: list.length,
+      endIndex: windowState.endIndex,
+      hasMore,
+      threshold: loadMoreThreshold
+    })) {
+      triggerLoadMore()
+    }
+  }, [list.length, windowState.endIndex, hasMore, loadMoreThreshold, triggerLoadMore])
+
+  const parentLoopPath = context?.__loop_path ? `${String(context.__loop_path)}_` : ''
+  const visibleSlice = list.slice(windowState.startIndex, windowState.endIndex)
+  const renderedSlice = visibleSlice.map((itemData, offset) => {
+    const idx = windowState.startIndex + offset
+    const stableKey = itemData && typeof itemData === 'object' ? (itemData.id ?? itemData.key ?? itemData.playlist_id ?? itemData.song_id) : undefined
+    const hasStableKey = stableKey !== undefined && stableKey !== null && String(stableKey) !== ''
+    const loopPath = `${parentLoopPath}${block.id || 'for'}_${idx}`
+    const reactKey = hasStableKey ? `${parentLoopPath}${block.id || 'for'}_${String(stableKey)}` : loopPath
+    const cloned: BlockItem = {
+      ...template,
+      id: loopPath
+    }
+    return (
+      <React.Fragment key={reactKey}>
+        {renderBlock(cloned, {
+          __loop_path: loopPath,
+          item: itemData,
+          $item: itemData,
+          index: idx,
+          $index: idx,
+          rank: idx + 1,
+          $rank: idx + 1
+        })}
+      </React.Fragment>
+    )
+  })
+
+  const showFooter = hasLoadMoreAction && props.show_footer !== false
+  const loadingText = String(props.loading_text || '正在加载更多...')
+  const endText = String(props.end_text || `已展示全部 ${list.length} 条`)
+  const footerNode = showFooter ? (
+    <View style={{ paddingTop: '12px', paddingBottom: '16px', textAlign: 'center' }}>
+      <Text style={{ fontSize: '12px', color: '#8e8e93' }}>
+        {hasMore ? loadingText : endText}
+      </Text>
+    </View>
+  ) : null
+
+  const innerContent = (
+    <View style={{ paddingTop: `${windowState.topSpacerPx}px`, paddingBottom: `${windowState.bottomSpacerPx}px` }}>
+      {renderedSlice}
+      {footerNode}
+    </View>
+  )
+
+  if (hasExplicitHeight) {
+    return (
+      <ScrollView
+        id={block.id}
+        className="sdui-p sdui-p-for sdui-p-for-virtual"
+        style={{ ...style, height: `${viewportHeightPx}px` }}
+        scrollY
+        scrollTop={containerScrollTop}
+        lowerThreshold={Math.max(80, itemHeightPx * 2)}
+        onScroll={(e: any) => {
+          const top = Number(e?.detail?.scrollTop || 0)
+          syncWindow(Number.isFinite(top) ? top : 0, list.length)
+        }}
+        onScrollToLower={triggerLoadMore}
+      >
+        {innerContent}
+      </ScrollView>
+    )
+  }
+
+  return (
+    <View id={block.id} className="sdui-p sdui-p-for sdui-p-for-virtual" style={style}>
+      {innerContent}
+    </View>
+  )
+}
+
+/** 5. for：声明式循环渲染，默认截断 200 项（支持 props.max_items 放宽至 1000，或 props.virtual=true 开启万级虚拟滚动与自动触底加载），空数组渲染 empty_node，支持 props.fragment 无包裹输出，注入 $item 与 $index */
+export const ForPrimitive: React.FC<PrimitiveProps> = ({ block, onAction, context, renderBlock }) => {
   const props = block.props || {}
   const style = computeNodeStyle(block, context, false)
   const rawItems = props.items
   const resolvedItems = Array.isArray(rawItems)
     ? rawItems
     : (typeof rawItems === 'string' ? resolveBindingValue(rawItems, context) : [])
-  const list = Array.isArray(resolvedItems) ? capRepeatItems(resolvedItems) : []
+  // for_virtual 类型天然即虚拟滚动语义，无需再依赖 props.virtual 开关
+  const isVirtual = props.virtual === true || block.type === 'for_virtual'
+  const list = Array.isArray(resolvedItems)
+    ? (isVirtual
+        ? resolvedItems.slice(0, resolveVirtualMaxItems(props.max_items))
+        : capRepeatItems(resolvedItems, resolveRepeatMaxItems(props.max_items)))
+    : []
   const template: BlockItem | undefined = block.template
   const emptyNode: BlockItem | undefined = block.empty_node
 
@@ -321,6 +567,20 @@ export const ForPrimitive: React.FC<PrimitiveProps> = ({ block, context, renderB
 
   if (!template || typeof template !== 'object' || !template.type) {
     return null
+  }
+
+  if (isVirtual) {
+    return (
+      <VirtualForPrimitive
+        block={block}
+        list={list}
+        template={template}
+        style={style}
+        onAction={onAction}
+        context={context}
+        renderBlock={renderBlock}
+      />
+    )
   }
 
   const parentLoopPath = context?.__loop_path ? `${String(context.__loop_path)}_` : ''

@@ -95,7 +95,7 @@ func TestGTTAllPagesValidationAndRelease(t *testing.T) {
 			t.Fatalf("页面 %s Blocks 反序列化失败: %v", page.PageID, err)
 		}
 		sdui2Allowed := map[string]bool{
-			"view": true, "text": true, "image": true, "scroll": true, "for": true,
+			"view": true, "text": true, "image": true, "scroll": true, "for": true, "for_virtual": true,
 			"input": true, "picker": true, "button": true, "icon": true, "modal": true,
 			"chart": true, "canvas_stage": true, "swiper": true, "video": true,
 			"switch": true, "slider": true, "textarea": true, "webview": true,
@@ -913,5 +913,90 @@ func TestGTTFavoriteAndMultiArtistNavigationTemplates(t *testing.T) {
 				t.Errorf("页面 %s 缺少异步后台采集中交互要素: %s", tc.pageID, want)
 			}
 		}
+	}
+}
+
+// TestGTTCustomRankVirtualFallback 验证定制榜主版使用 for_virtual 虚拟滚动，且旧壳能力协商可降级为分页 fallback。
+func TestGTTCustomRankVirtualFallback(t *testing.T) {
+	var target *models.DynamicPage
+	for _, page := range BuildGTTAllPages("wx_gtt_custom_rank_test") {
+		if page.PageID == "analysis_home" {
+			target = page
+			break
+		}
+	}
+	if target == nil {
+		t.Fatal("未找到 analysis_home 页面")
+	}
+	var blocks []models.BlockItem
+	if err := json.Unmarshal([]byte(target.Blocks), &blocks); err != nil {
+		t.Fatalf("analysis_home Blocks 反序列化失败: %v", err)
+	}
+
+	// 1. 主版必须下发 for_virtual，并携带触底自动加载与去重参数
+	var virtualBlock *models.BlockItem
+	_ = WalkBlocks(blocks, func(block *models.BlockItem) error {
+		if block.Type == "for_virtual" {
+			virtualBlock = block
+		}
+		return nil
+	})
+	if virtualBlock == nil {
+		t.Fatal("analysis_home 缺少 for_virtual 虚拟滚动积木")
+	}
+	for _, key := range []string{"items", "item_height", "has_more", "load_more_action", "max_items"} {
+		if _, ok := virtualBlock.Props[key]; !ok {
+			t.Errorf("for_virtual 缺少必要属性: %s", key)
+		}
+	}
+	loadMorePayload, _ := virtualBlock.Props["load_more_action"].(map[string]interface{})
+	if loadMorePayload == nil {
+		t.Fatal("for_virtual.load_more_action 结构非法")
+	}
+	if respCfg, _ := loadMorePayload["payload"].(map[string]interface{})["response"].(map[string]interface{}); respCfg == nil || respCfg["dedupe_key"] != "playlist_id" {
+		t.Errorf("load_more_action 必须按 playlist_id 去重追加，实际: %#v", respCfg)
+	}
+
+	// 2. 模拟旧壳能力集（不含 for_virtual）过滤，必须降级出分页器且不再出现 for_virtual
+	oldClientCaps := "view,text,image,scroll,for,input,textarea,switch,slider,swiper,video,picker,button,icon,modal,chart,webview,canvas_stage,page_scroll_to,set_state,request"
+	filtered := FilterBlocksByCapabilities(blocks, oldClientCaps)
+	foundPager := false
+	_ = WalkBlocks(filtered, func(block *models.BlockItem) error {
+		if block.Type == "for_virtual" {
+			t.Errorf("旧壳降级后仍出现 for_virtual 积木: %s", block.ID)
+		}
+		if block.ID == "ah_custom_rank_pager" {
+			foundPager = true
+		}
+		return nil
+	})
+	if !foundPager {
+		t.Fatal("旧壳能力协商未降级出 ah_custom_rank_pager 分页器")
+	}
+
+	// 3. 模拟新壳能力集（含 for_virtual），必须保留虚拟滚动且不下发分页器
+	newClientCaps := oldClientCaps + ",for_virtual"
+	filteredNew := FilterBlocksByCapabilities(blocks, newClientCaps)
+	hasVirtual := false
+	hasPager := false
+	var walkVisible func(list []models.BlockItem)
+	walkVisible = func(list []models.BlockItem) {
+		for i := range list {
+			block := &list[i]
+			if block.Type == "for_virtual" {
+				hasVirtual = true
+			}
+			if block.ID == "ah_custom_rank_pager" {
+				hasPager = true
+			}
+			walkVisible(block.Children)
+		}
+	}
+	walkVisible(filteredNew)
+	if !hasVirtual {
+		t.Fatal("新壳能力协商后应保留 for_virtual 虚拟滚动")
+	}
+	if hasPager {
+		t.Fatal("新壳能力协商后顶层不应再出现分页器（仅允许作为 for_virtual 的 fallback 兜底）")
 	}
 }

@@ -493,8 +493,12 @@ const (
 	maxBlocksPerPage = 500
 	// maxPageProtocolBytes 单页 Blocks JSON 字节上限 (1MB)。
 	maxPageProtocolBytes = 1024 * 1024
-	// maxRepeatItemsPerBlock 单块 repeat.items 上限，防止循环展开爆炸。
+	// maxRepeatItemsPerBlock 单块 repeat.items 默认上限，防止非虚拟循环展开爆炸。
 	maxRepeatItemsPerBlock = 200
+	// maxVirtualForItemsPerBlock 虚拟滚动模式（virtual=true）允许的最大条数上限。
+	maxVirtualForItemsPerBlock = 10000
+	// maxNonVirtualForItemsPerBlock 非虚拟模式显式配置 max_items 时允许的最大条数上限。
+	maxNonVirtualForItemsPerBlock = 1000
 )
 
 // ValidateDynamicPage 对传入的动态页面协议执行严格结构化校验与安全审计
@@ -805,8 +809,12 @@ func validateNestedBlockContracts(block *models.BlockItem, path string, idMap ma
 			}
 		}
 	}
-	// 校验 props 中嵌入的节点动作 (如 timeline 节点 action、item_grid 单元格 action)
+	// 校验 props 中嵌入的节点动作 (如 timeline 节点 action、item_grid 单元格 action、for.load_more_action)
 	validateEmbeddedActions(block.Props, path+".props", report, 0)
+	// 校验 for / for_virtual 原语虚拟滚动与条数上限参数
+	if (block.Type == "for" || block.Type == "for_virtual") && block.Props != nil {
+		validateForBlockProps(block.Type, block.Props, path+".props", report)
+	}
 	for _, state := range []*models.BlockItem{block.Loading, block.Empty, block.Error, block.Fallback} {
 		if state == nil {
 			continue
@@ -1733,4 +1741,63 @@ func validateDownloadFileActionPayload(payload map[string]interface{}, pathPrefi
 	}
 	report.IsValid = false
 	report.Errors = append(report.Errors, fmt.Sprintf("%s download_file 动作 payload.url '%s' 必须为 /api/v1/data/download 或受控 https:// 地址", pathPrefix, trimmed))
+}
+
+// validateForBlockProps 校验 for / for_virtual 原语的虚拟滚动与条数上限配置，防止负数、非法行高或越界 max_items。
+func validateForBlockProps(blockType string, props map[string]interface{}, pathPrefix string, report *ValidationReport) {
+	// for_virtual 类型天然即虚拟滚动语义，无需再依赖 props.virtual 开关
+	isVirtual := blockType == "for_virtual"
+	if !isVirtual {
+		isVirtual, _ = props["virtual"].(bool)
+	}
+	if rawMax, exists := props["max_items"]; exists && rawMax != nil {
+		limit := maxNonVirtualForItemsPerBlock
+		if isVirtual {
+			limit = maxVirtualForItemsPerBlock
+		}
+		val, ok := gttToInt(rawMax)
+		if !ok || val <= 0 || val > limit {
+			report.IsValid = false
+			report.Errors = append(report.Errors, fmt.Sprintf("%s.max_items 必须为 1~%d 的正整数", pathPrefix, limit))
+		}
+	}
+	if !isVirtual {
+		return
+	}
+	if rawH, exists := props["item_height"]; exists && rawH != nil {
+		switch v := rawH.(type) {
+		case float64:
+			if v <= 0 {
+				report.IsValid = false
+				report.Errors = append(report.Errors, fmt.Sprintf("%s.item_height 必须大于 0", pathPrefix))
+			}
+		case int:
+			if v <= 0 {
+				report.IsValid = false
+				report.Errors = append(report.Errors, fmt.Sprintf("%s.item_height 必须大于 0", pathPrefix))
+			}
+		case string:
+			if strings.TrimSpace(v) == "" {
+				report.IsValid = false
+				report.Errors = append(report.Errors, fmt.Sprintf("%s.item_height 不能为空字符串", pathPrefix))
+			}
+		default:
+			report.IsValid = false
+			report.Errors = append(report.Errors, fmt.Sprintf("%s.item_height 必须为正数或长度字符串（如 148 / 148rpx / 74px）", pathPrefix))
+		}
+	}
+	if rawOverscan, exists := props["overscan"]; exists && rawOverscan != nil {
+		val, ok := gttToInt(rawOverscan)
+		if !ok || val < 0 || val > 30 {
+			report.IsValid = false
+			report.Errors = append(report.Errors, fmt.Sprintf("%s.overscan 必须为 0~30 的整数", pathPrefix))
+		}
+	}
+	if rawThreshold, exists := props["load_more_threshold"]; exists && rawThreshold != nil {
+		val, ok := gttToInt(rawThreshold)
+		if !ok || val <= 0 || val > 50 {
+			report.IsValid = false
+			report.Errors = append(report.Errors, fmt.Sprintf("%s.load_more_threshold 必须为 1~50 的正整数", pathPrefix))
+		}
+	}
 }

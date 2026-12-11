@@ -141,10 +141,13 @@ func TestGTTAdapter_CustomPlaylistRanksData(t *testing.T) {
 				"expire_time": "2026-12-31"
 			},
 			"data_date": "2026-12-01",
-			"page": 2,
+			"page": 5,
+			"page_size": 50,
+			"total": 320,
 			"has_more": true,
 			"items": [
-				{"playlist_name": "深夜emo", "create_user_name": "小王", "tags": ["伤感", "华语"], "metric_value": 58000}
+				{"rank": 201, "playlist_name": "深夜emo", "create_user_name": "小王", "tags": ["伤感", "华语"], "metric_value": 58000},
+				{"rank": 250, "playlist_name": "夜晚治愈", "create_user_name": "小李", "tags": ["治愈"], "metric_value": 42000}
 			]
 		}
 	}`)
@@ -153,8 +156,11 @@ func TestGTTAdapter_CustomPlaylistRanksData(t *testing.T) {
 		t.Fatalf("rank 元信息与 data_date 未提升至顶层: %#v", res)
 	}
 	data := res["data"].(map[string]interface{})
-	if data["loaded_count"] != 1 || data["next_page"] != 3 {
-		t.Fatalf("期望 loaded_count=1 next_page=3，实际: loaded=%v next=%v", data["loaded_count"], data["next_page"])
+	if data["loaded_count"] != 2 || data["next_page"] != 6 || data["prev_page"] != 4 {
+		t.Fatalf("期望 loaded_count=2 prev_page=4 next_page=6，实际: loaded=%v prev=%v next=%v", data["loaded_count"], data["prev_page"], data["next_page"])
+	}
+	if data["has_prev"] != true || data["show_pager"] != true || data["total_pages"] != 7 || data["range_text"] != "201-250" {
+		t.Fatalf("分页元数据异常: has_prev=%v show_pager=%v total_pages=%v range_text=%v", data["has_prev"], data["show_pager"], data["total_pages"], data["range_text"])
 	}
 	row := data["items"].([]interface{})[0].(map[string]interface{})
 	if row["name"] != "深夜emo" || row["createUserName"] != "小王" || row["tagsText"] != "伤感 / 华语" || row["metricFormatted"] != "5.8万" {

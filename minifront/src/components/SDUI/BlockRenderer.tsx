@@ -210,6 +210,9 @@ export const BlockRenderer: React.FC<BlockRendererProps> = ({ block, onAction, c
         return <ScrollPrimitive {...commonProps} />
       case 'for':
         return <ForPrimitive {...commonProps} />
+      case 'for_virtual':
+        // for_virtual 为 for 的虚拟滚动变体，仅在客户端申报 for_virtual 能力时由服务端下发
+        return <ForPrimitive {...commonProps} />
       case 'input':
         return <InputPrimitive {...commonProps} />
       case 'textarea':

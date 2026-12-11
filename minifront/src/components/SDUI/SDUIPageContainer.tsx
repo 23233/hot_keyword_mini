@@ -1,7 +1,7 @@
 // SDUIPageContainer.tsx
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { View, Text, PageMeta } from '@tarojs/components'
-import Taro, { useRouter, useShareAppMessage, useShareTimeline, usePullDownRefresh, useReachBottom, useDidShow, useDidHide } from '@tarojs/taro'
+import Taro, { useRouter, useShareAppMessage, useShareTimeline, usePullDownRefresh, useReachBottom, usePageScroll, useDidShow, useDidHide } from '@tarojs/taro'
 import { PageDataSource, PageResponseEnvelope, ResponseInterceptor } from '../../types/sdui'
 import { request } from '../../utils/request'
 import { dispatchAction, getTenantStorageSnapshot, resolveObjectBindings, subscribeTenantStorage } from '../../utils/action'
@@ -753,6 +753,30 @@ export default function SDUIPageContainer({
     }
   })
 
+  // 页面滚动轻量级订阅通道：供虚拟滚动 for 原语按需监听，不触发整页 React state 重绘
+  const pageScrollTopRef = useRef<number>(0)
+  const pageScrollListenersRef = useRef<Set<(scrollTop: number) => void>>(new Set())
+  const subscribePageScroll = useCallback((listener: (scrollTop: number) => void) => {
+    pageScrollListenersRef.current.add(listener)
+    return () => {
+      pageScrollListenersRef.current.delete(listener)
+    }
+  }, [])
+  const getPageScrollTop = useCallback(() => pageScrollTopRef.current, [])
+
+  usePageScroll((res) => {
+    const top = Number(res?.scrollTop || 0)
+    pageScrollTopRef.current = Number.isFinite(top) ? top : 0
+    if (pageScrollListenersRef.current.size === 0) return
+    pageScrollListenersRef.current.forEach((fn) => {
+      try {
+        fn(pageScrollTopRef.current)
+      } catch {
+        // 忽略单个订阅者异常，防止中断滚动事件派发
+      }
+    })
+  })
+
   // 支持微信小程序原生触底加载
   useReachBottom(() => {
     const pageEvents = (envelope?.page as any)?.events
@@ -868,6 +892,8 @@ export default function SDUIPageContainer({
     setBlockState,
     themeClass: pageThemeClass,
     themeTokenStyle,
+    subscribePageScroll,
+    getPageScrollTop,
     __reset_key: boundaryResetKey
   }), [
     envelope,
@@ -886,6 +912,8 @@ export default function SDUIPageContainer({
     setBlockState,
     pageThemeClass,
     themeTokenStyle,
+    subscribePageScroll,
+    getPageScrollTop,
     boundaryResetKey
   ])
 

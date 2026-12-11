@@ -935,7 +935,7 @@ func adaptGTTCustomPlaylistRanks(root map[string]interface{}) {
 }
 
 // adaptGTTCustomPlaylistRanksData 适配 /mini_analysis/u/custom_playlist_ranks/data：
-// 提升 rank 元信息与 data_date 至顶层，规整行字段并补 loaded_count / next_page。
+// 提升 rank 元信息与 data_date 至顶层，规整行字段并补齐真分页展示字段（page/page_size/total_pages/has_prev/prev_page/next_page/range_text/loaded_count）。
 func adaptGTTCustomPlaylistRanksData(root map[string]interface{}) {
 	d := gttDataObj(root)
 
@@ -992,18 +992,80 @@ func adaptGTTCustomPlaylistRanksData(root map[string]interface{}) {
 	}
 	setIfAbsent(d, "items", items)
 	setIfAbsent(d, "loaded_count", len(items))
+
+	page, okPage := gttToInt(d["page"])
+	if !okPage || page <= 0 {
+		page = 1
+	}
+	d["page"] = page
+
+	pageSize, okSize := gttToInt(d["page_size"])
+	if !okSize || pageSize <= 0 {
+		pageSize = 50
+	}
+	d["page_size"] = pageSize
+
+	total, okTotal := gttToInt(d["total"])
+	if !okTotal || total < 0 {
+		total = len(items)
+	}
+	d["total"] = total
+
+	totalPages := 0
+	if total > 0 {
+		totalPages = (total + pageSize - 1) / pageSize
+	} else if len(items) > 0 {
+		totalPages = page
+	}
+	if totalPages < page && len(items) > 0 {
+		totalPages = page
+	}
+	d["total_pages"] = totalPages
+
+	hasPrev := page > 1
+	d["has_prev"] = hasPrev
+	if hasPrev {
+		d["prev_page"] = page - 1
+	} else {
+		d["prev_page"] = 0
+	}
+
+	hasMore, _ := d["has_more"].(bool)
 	if _, exists := d["next_page"]; !exists {
-		page, ok := gttToInt(d["page"])
-		if !ok || page <= 0 {
-			page = 1
-		}
-		hasMore, _ := d["has_more"].(bool)
 		if hasMore {
 			d["next_page"] = page + 1
 		} else {
 			d["next_page"] = 0
 		}
 	}
+
+	// 计算当前页展示排名区间（优先采用首尾项真实 rank，兜底按页码与页大小推导）。
+	rangeStart, rangeEnd := 0, 0
+	if len(items) > 0 {
+		firstRank, okFirst := 0, false
+		if firstObj, ok := items[0].(map[string]interface{}); ok && firstObj != nil {
+			firstRank, okFirst = gttToInt(firstObj["rank"])
+		}
+		lastRank, okLast := 0, false
+		if lastObj, ok := items[len(items)-1].(map[string]interface{}); ok && lastObj != nil {
+			lastRank, okLast = gttToInt(lastObj["rank"])
+		}
+		if okFirst && firstRank > 0 && okLast && lastRank >= firstRank {
+			rangeStart = firstRank
+			rangeEnd = lastRank
+		} else {
+			rangeStart = (page-1)*pageSize + 1
+			rangeEnd = rangeStart + len(items) - 1
+		}
+	}
+	d["range_start"] = rangeStart
+	d["range_end"] = rangeEnd
+	if rangeStart > 0 && rangeEnd >= rangeStart {
+		d["range_text"] = fmt.Sprintf("%d-%d", rangeStart, rangeEnd)
+	} else {
+		d["range_text"] = "-"
+	}
+	d["show_pager"] = hasPrev || hasMore
 }
 
 // adaptGTTArtistShieldSubscriptionStatus 适配 /mini_analysis/u/artist_shield/subscription_status：

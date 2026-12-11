@@ -1081,3 +1081,117 @@ test('通用路由首击节流：同页重复点击跳过，首击即时响应�
     '/pages/dynamic/index?page_id=music_home'
   ])
 })
+
+test('repeat 动态数组支持显式 max_items 放宽上限（最高 1000）与 append_field 累加 loaded_count', async () => {
+  const { capRepeatItems, resolveRepeatMaxItems, MAX_REPEAT_ITEMS, MAX_REPEAT_ITEMS_HARD_CAP, dispatchAction } = loadActions({
+    request: async () => ({
+      code: 0,
+      data: {
+        page: 2,
+        loaded_count: 2,
+        has_more: true,
+        items: [{ id: 3 }, { id: 4 }]
+      }
+    })
+  })
+
+  assert.equal(MAX_REPEAT_ITEMS, 200)
+  assert.equal(MAX_REPEAT_ITEMS_HARD_CAP, 1000)
+  assert.equal(resolveRepeatMaxItems(undefined), 200)
+  assert.equal(resolveRepeatMaxItems(500), 500)
+  assert.equal(resolveRepeatMaxItems(2500), 1000)
+
+  const largeList = Array.from({ length: 1200 }, (_, i) => i)
+  assert.equal(capRepeatItems(largeList, 500).length, 500)
+  assert.equal(capRepeatItems(largeList, 2500).length, 1000)
+
+  let savedData = null
+  const context = {
+    state: {},
+    data: {
+      custom_rank_data: {
+        page: 1,
+        loaded_count: 2,
+        items: [{ id: 1 }, { id: 2 }]
+      }
+    },
+    updateDataSource: (k, v) => {
+      if (k === 'custom_rank_data') savedData = v
+    }
+  }
+
+  await dispatchAction({
+    type: 'request',
+    payload: {
+      url: '/api/v1/data/query',
+      method: 'POST',
+      silent: true,
+      body: { upstream: 'gtt_analytics', path: '/mini_analysis/u/custom_playlist_ranks/data', method: 'GET' },
+      response: { save_to_data: 'custom_rank_data', append: true, append_field: 'items' }
+    }
+  }, context)
+
+  assert.equal(savedData.items.length, 4)
+  assert.equal(savedData.loaded_count, 4)
+})
+
+test('request 支持 silent_busy 静默防重入与 dedupe_key 追加去重', async () => {
+  const resolvers = []
+  const { dispatchAction, calls } = loadActions({
+    request: () => new Promise((resolve) => {
+      resolvers.push(resolve)
+    })
+  })
+
+  let savedData = null
+  const context = {
+    __block_id: 'ah_custom_list_pl_for',
+    state: {},
+    data: {
+      custom_rank_data: {
+        page: 1,
+        loaded_count: 2,
+        items: [
+          { playlist_id: 'p1', name: '歌单1' },
+          { playlist_id: 'p2', name: '歌单2' }
+        ]
+      }
+    },
+    updateDataSource: (k, v) => {
+      if (k === 'custom_rank_data') savedData = v
+    }
+  }
+
+  const reqAction = {
+    type: 'request',
+    payload: {
+      url: '/api/v1/data/query',
+      method: 'POST',
+      silent: true,
+      silent_busy: true,
+      body: { upstream: 'gtt_analytics', path: '/mini_analysis/u/custom_playlist_ranks/data', method: 'GET' },
+      response: { save_to_data: 'custom_rank_data', append: true, append_field: 'items', dedupe_key: 'playlist_id' }
+    }
+  }
+
+  const first = dispatchAction(reqAction, context)
+  const second = await dispatchAction(reqAction, context)
+  assert.equal(second, false)
+  assert.equal(calls.filter((c) => c.method === 'showToast').length, 0, 'silent_busy=true 时并发重入不得弹 Toast')
+
+  resolvers[0]({
+    code: 0,
+    data: {
+      page: 2,
+      loaded_count: 2,
+      items: [
+        { playlist_id: 'p2', name: '歌单2重复' },
+        { playlist_id: 'p3', name: '歌单3' }
+      ]
+    }
+  })
+  await first
+
+  assert.deepEqual(Array.from(savedData.items, (x) => x.playlist_id), ['p1', 'p2', 'p3'])
+  assert.equal(savedData.loaded_count, 3)
+})

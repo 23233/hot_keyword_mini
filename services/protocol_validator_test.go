@@ -322,3 +322,22 @@ func TestProtocolValidation_DataQueryBodyExtraction(t *testing.T) {
 		t.Fatalf("合法 payload.body 查询应通过发布门禁，实际错误: %+v", rep.Errors)
 	}
 }
+
+// TestProtocolValidation_VirtualForProps 验证 for 原语虚拟滚动参数与 load_more_action 校验门禁。
+func TestProtocolValidation_VirtualForProps(t *testing.T) {
+	okPage := &models.DynamicPage{
+		AppID: "wx65fe7dea9481f691", PageID: "test_vfor_ok", Title: "虚拟滚动合法测试", BusinessType: "custom",
+		Blocks: `[{"id":"vf_1","type":"for","props":{"items":"{{$data.list.items}}","virtual":true,"item_height":148,"overscan":6,"max_items":5000,"has_more":"{{$data.list.has_more}}","load_more_threshold":8,"load_more_action":{"type":"request","payload":{"url":"/api/v1/data/query","method":"POST","silent":true,"silent_busy":true,"body":{"upstream":"gtt_analytics","path":"/mini_analysis/u/custom_playlist_ranks/data","method":"GET"},"response":{"save_to_data":"list","append":true,"append_field":"items","dedupe_key":"playlist_id"}}}},"template":{"id":"vf_row","type":"view","children":[{"id":"vf_txt","type":"text","props":{"content":"{{$item.name}}"}}]}}]`,
+	}
+	if rep := ValidateDynamicPageForRelease(okPage); !rep.IsValid {
+		t.Fatalf("合法虚拟滚动 for 原语应通过发布校验，实际错误: %+v", rep.Errors)
+	}
+
+	badMaxPage := &models.DynamicPage{
+		AppID: "wx65fe7dea9481f691", PageID: "test_vfor_bad_max", Title: "虚拟滚动越界测试", BusinessType: "custom",
+		Blocks: `[{"id":"vf_2","type":"for","props":{"items":"{{$data.list.items}}","virtual":true,"item_height":-10,"max_items":20000,"overscan":99},"template":{"id":"vf_row2","type":"view"}}]`,
+	}
+	if rep := ValidateDynamicPage(badMaxPage); rep.IsValid {
+		t.Fatalf("非法 item_height / max_items / overscan 应被协议校验拦截")
+	}
+}

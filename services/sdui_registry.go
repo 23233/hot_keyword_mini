@@ -47,6 +47,8 @@ var registryBlocks = []BlockRegistryMeta{
 	{Type: "scroll", Category: "layout"},
 	{Type: "swiper", Category: "layout"},
 	{Type: "for", Category: "layout"},
+	// for_virtual 为 for 的虚拟滚动增强变体：仅新壳申报该能力，旧壳经服务端能力协商降级为 fallback 分页版
+	{Type: "for_virtual", Category: "layout"},
 	// 内容原语
 	{Type: "text", Category: "content"},
 	{Type: "image", Category: "content"},

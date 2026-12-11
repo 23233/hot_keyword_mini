@@ -872,7 +872,7 @@ func gttAnalysisPlaylistList(idPrefix, title, itemsExpr, emptyText string) model
 		S2View(
 			idPrefix+"_pl_left",
 			"flex flex-row items-center gap-[14rpx] flex-1 overflow-hidden",
-			S2Text(idPrefix+"_pl_idx", "{{$item.rank | default:$rank}}", "w-[40rpx] text-[26rpx] font-bold text-[#ff9f0a] text-center shrink-0").
+			S2Text(idPrefix+"_pl_idx", "{{$item.rank | default:$rank}}", "min-w-[54rpx] text-[26rpx] font-bold text-[#ff9f0a] text-center shrink-0").
 				WithCondTW(&models.ConditionRule{Path: "$item.rank", Gt: 3}, "text-[#8e8e93]").Build(),
 			S2Image(idPrefix+"_pl_avatar", "{{$item.cover_img_url | default:$item.avatar | default:$item.cover_url}}", "w-[72rpx] h-[72rpx] rounded-[12rpx] bg-[#1d1d1f] text-white text-[30rpx] shrink-0 overflow-hidden").
 				WithProps(map[string]interface{}{"fallback_text": "♪"}).Build(),
@@ -910,6 +910,157 @@ func gttAnalysisPlaylistList(idPrefix, title, itemsExpr, emptyText string) model
 					S2Text(idPrefix+"_pl_empty_txt", emptyText, "text-[24rpx] text-[#8e8e93]").Build(),
 				).Build(),
 			).Build(),
+	).Build()
+}
+
+// gttCustomRankPlaylistCard 构建定制榜歌单白卡：
+// 新壳申报 for_virtual 能力时走虚拟滚动 + 触底自动加载，可平滑承载千级排名；
+// 旧壳未申报该能力时由服务端能力协商下发 fallback 分页版（每页 50 条），绕过旧壳 200 条循环截断。
+func gttCustomRankPlaylistCard() models.BlockItem {
+	const rankPath = "/mini_analysis/u/custom_playlist_ranks/data"
+
+	// rankQuery 统一拼装定制榜分页查询参数，保证主榜与翻页共用同一套绑定表达式
+	rankQuery := func(pageExpr string) map[string]interface{} {
+		return map[string]interface{}{
+			"rank_id": "{{$state.active_custom_rank_id | default:$data.custom_ranks.ranks.0.rank_id}}",
+			"date":    "{{$state.custom_rank_date}}",
+			"page":    pageExpr,
+		}
+	}
+	// scrollTopAction 翻页成功后回到列表顶部，避免用户停留在上一页尾部看不到新一页首条
+	scrollTopAction := models.BlockAction{
+		Type:    "page_scroll_to",
+		Payload: map[string]interface{}{"scroll_top": 0, "duration": 200},
+	}
+	// buildRow 构建固定 128rpx 高度的歌单行；prefix 隔离虚拟版与降级版的积木 ID，防止同页 ID 冲突
+	buildRow := func(prefix string) models.BlockItem {
+		return S2View(
+			prefix+"_row",
+			"h-[128rpx] box-border overflow-hidden flex flex-row items-center justify-between py-[16rpx] px-[20rpx] border-t-[1rpx] border-[#f2f3f5]",
+			S2View(
+				prefix+"_left",
+				"flex flex-row items-center gap-[14rpx] flex-1 overflow-hidden",
+				S2Text(prefix+"_idx", "{{$item.rank | default:$rank}}", "min-w-[54rpx] text-[26rpx] font-bold text-[#ff9f0a] text-center shrink-0").
+					WithCondTW(&models.ConditionRule{Path: "$item.rank", Gt: 3}, "text-[#8e8e93]").Build(),
+				S2Image(prefix+"_avatar", "{{$item.cover_img_url | default:$item.avatar | default:$item.cover_url}}", "w-[72rpx] h-[72rpx] rounded-[12rpx] bg-[#1d1d1f] text-white text-[30rpx] shrink-0 overflow-hidden").
+					WithProps(map[string]interface{}{"fallback_text": "♪"}).Build(),
+				S2View(
+					prefix+"_meta",
+					"flex flex-col flex-1 overflow-hidden",
+					S2Text(prefix+"_name", "{{$item.name | default:'精选歌单'}}", "text-[27rpx] font-semibold text-[#101114] truncate").Build(),
+					S2Text(prefix+"_creator", "{{$item.createUserName | default:$item.creator_name}}", "text-[21rpx] text-[#8e8e93] truncate mt-[2rpx]").
+						WithVisibleWhen(map[string]interface{}{"path": "$item.createUserName", "neq": ""}).Build(),
+					S2Text(prefix+"_tags", "{{$item.tagsText}}", "text-[20rpx] text-[#999999] truncate mt-[2rpx]").
+						WithVisibleWhen(map[string]interface{}{"path": "$item.tagsText", "neq": ""}).Build(),
+				).Build(),
+			).Build(),
+			S2View(
+				prefix+"_right",
+				"flex flex-col items-end shrink-0 ml-[12rpx]",
+				S2Text(prefix+"_inc", "{{$item.metricFormatted | default:$item.incrementFormatted | default:$item.increment_format | default:$item.increment}}", "text-[26rpx] font-bold text-[#f5222d] shrink-0").Build(),
+				S2Text(prefix+"_sub", "{{$item.secondaryMetricText}}", "text-[20rpx] text-[#8e8e93] mt-[2rpx] shrink-0").
+					WithVisibleWhen(map[string]interface{}{"path": "$item.secondaryMetricText", "neq": ""}).Build(),
+			).Build(),
+		).WithActiveTW("opacity-80").WithAction(gttNavAction("playlist_analysis", map[string]interface{}{"playlist_id": "$item.playlist_id"})).Build()
+	}
+	// buildEmpty 构建空态占位；prefix 隔离不同版本的积木 ID
+	buildEmpty := func(prefix string) models.BlockItem {
+		return S2View(
+			prefix+"_empty",
+			"py-[40rpx] flex items-center justify-center",
+			S2Text(prefix+"_empty_txt", "当前条件下暂无歌单数据", "text-[24rpx] text-[#8e8e93]").Build(),
+		).Build()
+	}
+
+	// 降级版：旧壳走「整页 50 条 + 上一页/下一页」，保证 200 名之后的排名同样可达
+	fallbackGroup := S2View(
+		"ah_custom_list_fb",
+		"flex flex-col w-full",
+		S2For("ah_custom_list_fb_items", "{{$data.custom_rank_data.items}}", "flex flex-col w-full", buildRow("ah_custom_list_fb")).
+			WithEmptyNode(buildEmpty("ah_custom_list_fb")).Build(),
+		S2View(
+			"ah_custom_rank_pager",
+			"flex flex-row items-center justify-between gap-[16rpx] bg-white rounded-[16rpx] px-[20rpx] py-[16rpx] mb-[16rpx] border-[1rpx] border-[#eceef2] shadow-sm",
+			S2Button("ah_custom_rank_prev", "上一页", "px-[28rpx] h-[64rpx] rounded-[12rpx] bg-[#e8f8ef] text-[#07c160] text-[24rpx] font-semibold flex items-center justify-center shrink-0").
+				WithVisibleWhen(map[string]interface{}{"path": "$data.custom_rank_data.has_prev", "eq": true}).
+				WithActiveTW("opacity-80").
+				WithAction(gttQueryAction(rankPath, "GET", rankQuery("{{$data.custom_rank_data.prev_page | default:1}}"), "custom_rank_data", true, scrollTopAction)).Build(),
+			S2Text("ah_custom_rank_prev_dis", "上一页", "px-[28rpx] h-[64rpx] rounded-[12rpx] bg-[#f2f3f5] text-[#c0c4cc] text-[24rpx] font-medium flex items-center justify-center shrink-0").
+				WithVisibleWhen(map[string]interface{}{"path": "$data.custom_rank_data.has_prev", "neq": true}).Build(),
+			S2View(
+				"ah_custom_rank_page_info",
+				"flex flex-col items-center justify-center flex-1",
+				S2Text("ah_custom_rank_page_num", "第 {{$data.custom_rank_data.page | default:'1'}} / {{$data.custom_rank_data.total_pages | default:'1'}} 页", "text-[24rpx] font-semibold text-[#101114]").Build(),
+				S2Text("ah_custom_rank_page_range", "排名 {{$data.custom_rank_data.range_text | default:'-'}} · 共 {{$data.custom_rank_data.total | default:'0'}} 条", "text-[20rpx] text-[#8e8e93] mt-[2rpx]").Build(),
+			).Build(),
+			S2Button("ah_custom_rank_next", "下一页", "px-[28rpx] h-[64rpx] rounded-[12rpx] bg-[#07c160] text-white text-[24rpx] font-semibold flex items-center justify-center shrink-0").
+				WithVisibleWhen(map[string]interface{}{"path": "$data.custom_rank_data.has_more", "eq": true}).
+				WithActiveTW("opacity-80").
+				WithAction(gttQueryAction(rankPath, "GET", rankQuery("{{$data.custom_rank_data.next_page | default:2}}"), "custom_rank_data", true, scrollTopAction)).Build(),
+			S2Text("ah_custom_rank_next_dis", "下一页", "px-[28rpx] h-[64rpx] rounded-[12rpx] bg-[#f2f3f5] text-[#c0c4cc] text-[24rpx] font-medium flex items-center justify-center shrink-0").
+				WithVisibleWhen(map[string]interface{}{"path": "$data.custom_rank_data.has_more", "neq": true}).Build(),
+		).WithVisibleWhen(map[string]interface{}{"path": "$data.custom_rank_data.show_pager", "eq": true}).Build(),
+		S2Text("ah_custom_rank_done", "已展示全部 {{$data.custom_rank_data.total | default:$data.custom_rank_data.loaded_count | default:'0'}} 条", "text-[22rpx] text-[#8e8e93] text-center py-[16rpx]").
+			WithVisibleWhen(map[string]interface{}{
+				"and": []interface{}{
+					map[string]interface{}{"path": "$data.custom_rank_data.show_pager", "neq": true},
+					map[string]interface{}{"path": "$data.custom_rank_data.loaded_count", "gt": 0},
+				},
+			}).Build(),
+	).Build()
+
+	// 主版：虚拟滚动按需切片，滚动逼近尾部时静默追加下一页并按 playlist_id 去重
+	virtualList := S2ForVirtual(
+		"ah_custom_list_virtual",
+		"{{$data.custom_rank_data.items}}",
+		"flex flex-col w-full",
+		buildRow("ah_custom_list_virtual"),
+	).
+		WithProps(map[string]interface{}{
+			"item_height":         "128rpx",
+			"overscan":            6,
+			"max_items":           5000,
+			"has_more":            "{{$data.custom_rank_data.has_more}}",
+			"load_more_threshold": 8,
+			"show_footer":         true,
+			"loading_text":        "正在加载更多...",
+			"end_text":            "已展示全部 {{$data.custom_rank_data.loaded_count | default:'0'}} 条",
+			"load_more_action": map[string]interface{}{
+				"type": "request",
+				"payload": map[string]interface{}{
+					"url":         "/api/v1/data/query",
+					"method":      "POST",
+					"silent":      true,
+					"silent_busy": true,
+					"body": map[string]interface{}{
+						"upstream": "gtt_analytics",
+						"path":     rankPath,
+						"method":   "GET",
+						"query":    rankQuery("{{$data.custom_rank_data.next_page | default:2}}"),
+					},
+					"response": map[string]interface{}{
+						"save_to_data": "custom_rank_data",
+						"append":       true,
+						"append_field": "items",
+						"dedupe_key":   "playlist_id",
+					},
+				},
+			},
+		}).
+		WithEmptyNode(buildEmpty("ah_custom_list_virtual")).
+		WithFallback(fallbackGroup).
+		Build()
+
+	return S2View(
+		"ah_custom_pl_card",
+		"flex flex-col bg-white rounded-[16rpx] overflow-hidden border-[1rpx] border-[#eceef2] shadow-sm mb-[16rpx]",
+		S2View(
+			"ah_custom_pl_hdr",
+			"flex flex-row items-center justify-between px-[20rpx] py-[14rpx] bg-white",
+			S2Text("ah_custom_pl_t1", "歌单", "text-[22rpx] font-normal text-[#999999]").Build(),
+			S2Text("ah_custom_pl_t2", "{{$data.custom_rank_data.metric_label | default:'昨日播放量增量'}}", "text-[22rpx] font-normal text-[#999999]").Build(),
+		).Build(),
+		virtualList,
 	).Build()
 }
 
@@ -2103,48 +2254,15 @@ func buildGTTPageSpecs() []gttPageSpec {
 						).Build(),
 						// 第 2 行：条件摘要
 						S2Text("ah_custom_meta_s", "{{$data.custom_rank_data.description | default:$data.custom_ranks.ranks.0.safe_summary | default:'按自定义条件实时追踪歌单增量'}}", "text-[22rpx] text-[#666666] leading-[1.4] mt-[8rpx]").Build(),
-						// 第 3 行：左侧歌单总数与已加载条数 + 右侧权限有效期标签
+						// 第 3 行：左侧歌单总数与当前排名区间 + 右侧权限有效期标签
 						S2View(
 							"ah_custom_meta_sub",
 							"flex flex-row items-center justify-between gap-[12rpx] mt-[10rpx] pt-[10rpx] border-t-[1rpx] border-[#f2f3f5]",
-							S2Text("ah_custom_meta_count", "共 {{$data.custom_rank_data.total | default:'0'}} 个歌单（已加载 {{$data.custom_rank_data.loaded_count | default:'0'}} 条）", "text-[21rpx] text-[#8e8e93] truncate flex-1").Build(),
+							S2Text("ah_custom_meta_count", "共 {{$data.custom_rank_data.total | default:'0'}} 个歌单 · 已加载 {{$data.custom_rank_data.loaded_count | default:'0'}} 条", "text-[21rpx] text-[#8e8e93] truncate flex-1").Build(),
 							S2Text("ah_custom_meta_expire", "有效期至 {{$data.custom_rank_data.expire_time | default:$data.custom_ranks.ranks.0.expire_time | default:'-'}}", "px-[14rpx] py-[4rpx] rounded-full bg-[#e8f8ef] text-[#07c160] text-[20rpx] font-semibold shrink-0").Build(),
 						).Build(),
 					).Build(),
-					gttAnalysisPlaylistList("ah_custom_list", "{{$data.custom_rank_data.metric_label | default:'昨日播放量增量'}}", "{{$data.custom_rank_data.items}}", "当前条件下暂无歌单数据"),
-					S2Button("ah_custom_rank_more", "加载更多（已显示 {{$data.custom_rank_data.loaded_count | default:'0'}} / {{$data.custom_rank_data.total | default:'0'}}）▼", "w-full h-[72rpx] rounded-[16rpx] bg-[#f2f3f5] text-[#666666] text-[24rpx] font-medium flex items-center justify-center").
-						WithVisibleWhen(map[string]interface{}{"path": "$data.custom_rank_data.has_more", "eq": true}).
-						WithActiveTW("opacity-80").
-						WithAction(&models.BlockAction{
-							Type: "request",
-							Payload: map[string]interface{}{
-								"url":    "/api/v1/data/query",
-								"method": "POST",
-								"silent": true,
-								"body": map[string]interface{}{
-									"upstream": "gtt_analytics",
-									"path":     "/mini_analysis/u/custom_playlist_ranks/data",
-									"method":   "GET",
-									"query": map[string]interface{}{
-										"rank_id": "{{$state.active_custom_rank_id | default:$data.custom_ranks.ranks.0.rank_id}}",
-										"date":    "{{$state.custom_rank_date}}",
-										"page":    "{{$data.custom_rank_data.next_page | default:2}}",
-									},
-								},
-								"response": map[string]interface{}{
-									"save_to_data": "custom_rank_data",
-									"append":       true,
-									"append_field": "items",
-								},
-							},
-						}).Build(),
-					S2Text("ah_custom_rank_done", "已展示全部 {{$data.custom_rank_data.loaded_count | default:'0'}} 条", "text-[22rpx] text-[#8e8e93] text-center py-[16rpx]").
-						WithVisibleWhen(map[string]interface{}{
-							"and": []interface{}{
-								map[string]interface{}{"path": "$data.custom_rank_data.has_more", "neq": true},
-								map[string]interface{}{"path": "$data.custom_rank_data.loaded_count", "gt": 0},
-							},
-						}).Build(),
+					gttCustomRankPlaylistCard(),
 				).WithVisibleWhen(map[string]interface{}{"path": "$state.active_tab", "eq": "custom_ranks"}).Build(),
 				// 非 VIP 锁提示与专属客服弹窗入口
 				gttVIPServiceModal("ah", "申请开通VIP"),

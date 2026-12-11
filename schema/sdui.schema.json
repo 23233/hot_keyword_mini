@@ -201,6 +201,7 @@
             "image",
             "scroll",
             "for",
+            "for_virtual",
             "input",
             "textarea",
             "switch",
@@ -218,7 +219,7 @@
         },
         "props": {
           "type": "object",
-          "description": "传递给积木的属性，支持受控数据绑定求值"
+          "description": "传递给积木的属性，支持受控数据绑定求值。for 原语支持 virtual(boolean)、item_height(number|string)、height(string|number)、overscan(number)、max_items(number)、has_more(boolean|string)、load_more_threshold(number)、load_more_action(BlockAction)、show_footer(boolean)、loading_text(string)、end_text(string)"
         },
         "tw": {
           "type": "string",

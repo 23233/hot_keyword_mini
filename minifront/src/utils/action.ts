@@ -557,6 +557,7 @@ const STRUCTURAL_PROP_KEYS = new Set([
   'scroll_to_lower_action',
   'scroll_to_upper_action',
   'refresher_action',
+  'load_more_action',
   'blur_action',
   'focus_action',
   'column_change_action',
@@ -592,12 +593,50 @@ export function resolveBlockPropsBindings(props: Record<string, any>, context: A
   return resolve(props) || {}
 }
 
-// 单个 repeat 积木最大展开项数；服务端发布门禁限制 repeat.items，这里兜住 $entity 等动态路径的超大数组
+// 单个 repeat 积木默认最大展开项数；服务端发布门禁限制 repeat.items，这里兜住 $entity 等动态路径的超大数组
 export const MAX_REPEAT_ITEMS = 200
+// 单个 repeat 积木显式声明 max_items 时允许的绝对上限，防止极端数据拖垮小程序
+export const MAX_REPEAT_ITEMS_HARD_CAP = 1000
+
+/** 解析循环渲染条数上限：默认 200，显式传入正整数 max_items 时最高放宽至 1000。 */
+export function resolveRepeatMaxItems(rawMax: unknown): number {
+  const parsed = Number(rawMax)
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return MAX_REPEAT_ITEMS
+  }
+  return Math.min(Math.floor(parsed), MAX_REPEAT_ITEMS_HARD_CAP)
+}
 
 /** 截断 repeat 展开列表，避免超大动态数组一次渲染拖垮小程序。 */
 export function capRepeatItems<T>(items: T[], max = MAX_REPEAT_ITEMS): T[] {
-  return Array.isArray(items) && items.length > max ? items.slice(0, max) : items
+  const safeMax = resolveRepeatMaxItems(max)
+  return Array.isArray(items) && items.length > safeMax ? items.slice(0, safeMax) : items
+}
+
+/** 合并分页追加列表；当提供 dedupeKey 时按该字段去重并保持原有顺序。 */
+export function mergeAppendedItems<T>(prevArr: T[], nextArr: T[], dedupeKey?: string): T[] {
+  const safePrev = Array.isArray(prevArr) ? prevArr : []
+  const safeNext = Array.isArray(nextArr) ? nextArr : []
+  const key = typeof dedupeKey === 'string' ? dedupeKey.trim() : ''
+  if (!key || UNSAFE_PROTO_KEYS.has(key)) {
+    return [...safePrev, ...safeNext]
+  }
+  const seen = new Set<string>()
+  const merged: T[] = []
+  const pushWithDedupe = (item: T) => {
+    if (item && typeof item === 'object' && !Array.isArray(item)) {
+      const rawVal = (item as Record<string, any>)[key]
+      if (rawVal !== undefined && rawVal !== null && String(rawVal) !== '') {
+        const idStr = String(rawVal)
+        if (seen.has(idStr)) return
+        seen.add(idStr)
+      }
+    }
+    merged.push(item)
+  }
+  safePrev.forEach(pushWithDedupe)
+  safeNext.forEach(pushWithDedupe)
+  return merged
 }
 
 // 块级动作互斥锁：同一积木的同类请求在途时拒绝重复触发，避免双击生成重复订单
@@ -1716,7 +1755,9 @@ export async function dispatchAction(action?: BlockAction | BlockAction[], conte
       const stateTarget = typeof payload.target === 'string' ? payload.target : ''
       const requestLock = tryAcquireActionLock(context, `request:${endpoint || targetUrl}`)
       if (requestLock.busy) {
-        Taro.showToast({ title: '请求处理中，请稍候', icon: 'none' })
+        if (!Boolean(payload.silent_busy)) {
+          Taro.showToast({ title: '请求处理中，请稍候', icon: 'none' })
+        }
         actionSuccess = false
         break
       }
@@ -1748,8 +1789,8 @@ export async function dispatchAction(action?: BlockAction | BlockAction[], conte
           const reservedKeys = new Set([
             'endpoint', 'url', 'method', 'idempotency_key', 'timeout_ms', 'timeout',
             'target', 'response', 'on_success', 'on_error', 'path_params', 'query', 'headers',
-            'body', 'payload', 'data', 'require_auth', 'save_as', 'save_to_data', 'data_path', 'silent',
-            'append', 'append_field'
+            'body', 'payload', 'data', 'require_auth', 'save_as', 'save_to_data', 'data_path', 'silent', 'silent_busy',
+            'append', 'append_field', 'dedupe_key'
           ])
           const extracted: Record<string, any> = {}
           for (const [k, v] of Object.entries(payload)) {
@@ -1858,6 +1899,7 @@ export async function dispatchAction(action?: BlockAction | BlockAction[], conte
           if (saveToData && !UNSAFE_PROTO_KEYS.has(saveToData) && context) {
             const appendMode = Boolean(payload.response?.append ?? payload.append)
             const appendField = String(payload.response?.append_field || payload.append_field || '').trim()
+            const dedupeKey = String(payload.response?.dedupe_key || payload.dedupe_key || '').trim()
             let nextDataValue = extractedData
             if (appendMode) {
               const prevData = context.data?.[saveToData]
@@ -1865,15 +1907,19 @@ export async function dispatchAction(action?: BlockAction | BlockAction[], conte
                 if (extractedData && typeof extractedData === 'object' && !Array.isArray(extractedData)) {
                   const prevArr = Array.isArray(prevData?.[appendField]) ? prevData[appendField] : []
                   const nextArr = Array.isArray(extractedData[appendField]) ? extractedData[appendField] : []
+                  const mergedArr = mergeAppendedItems(prevArr, nextArr, dedupeKey)
+                  const hasLoadedCount = Object.prototype.hasOwnProperty.call(extractedData, 'loaded_count') ||
+                    Boolean(prevData && typeof prevData === 'object' && Object.prototype.hasOwnProperty.call(prevData, 'loaded_count'))
                   nextDataValue = {
                     ...(prevData && typeof prevData === 'object' && !Array.isArray(prevData) ? prevData : {}),
                     ...extractedData,
-                    [appendField]: [...prevArr, ...nextArr]
+                    [appendField]: mergedArr,
+                    ...(hasLoadedCount ? { loaded_count: mergedArr.length } : {})
                   }
                 }
               } else if (Array.isArray(extractedData)) {
                 const prevArr = Array.isArray(prevData) ? prevData : []
-                nextDataValue = [...prevArr, ...extractedData]
+                nextDataValue = mergeAppendedItems(prevArr, extractedData, dedupeKey)
               }
             }
             context.data = { ...(context.data || {}), [saveToData]: nextDataValue }

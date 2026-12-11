@@ -1,7 +1,7 @@
 // Package services mcp_contracts.go
 package services
 
-// mcpBlockContracts 返回 AI 编排纯 SDUI 2.0 页面时可直接消费的 18 个原子原语契约。
+// mcpBlockContracts 返回 AI 编排纯 SDUI 2.0 页面时可直接消费的 19 个原子原语契约。
 func mcpBlockContracts() map[string]interface{} {
 	contracts := map[string]interface{}{}
 	add := func(name, purpose string, props []string, example map[string]interface{}) {
@@ -22,6 +22,7 @@ func mcpBlockContracts() map[string]interface{} {
 	add("swiper", "SDUI 2.0 微信原生轮播容器原语；支持自动播放、循环与指示点", []string{"children: BlockItem[]", "autoplay?", "circular?", "interval?", "indicator_dots?", "vertical?"}, map[string]interface{}{"autoplay": true, "circular": true, "indicator_dots": true})
 	add("modal", "SDUI 2.0 居中弹窗或底部抽屉原语（基于 RootPortal）；由 visible_key 控制显隐", []string{"visible_key", "placement?: center|bottom", "mask_closable?", "show_close?", "children: BlockItem[]"}, map[string]interface{}{"visible_key": "show_modal", "placement": "center"})
 	add("for", "SDUI 2.0 声明式循环渲染原语；结合 template 与 empty_node 展开列表并注入 $item/$index", []string{"items", "item_key?", "template: BlockItem", "empty_node?: BlockItem"}, map[string]interface{}{"items": "{{$data.list}}"})
+	add("for_virtual", "SDUI 2.0 虚拟滚动循环渲染原语；固定行高按需切片 + 触底自动加载，仅在客户端申报 for_virtual 能力时下发，未申报由 fallback 优雅降级", []string{"items", "template: BlockItem", "item_height?", "overscan?", "max_items?", "has_more?", "load_more_threshold?", "load_more_action?", "show_footer?", "loading_text?", "end_text?", "empty_node?: BlockItem", "fallback?: BlockItem"}, map[string]interface{}{"items": "{{$data.list.items}}", "item_height": "128rpx", "has_more": "{{$data.list.has_more}}", "max_items": 5000})
 
 	// 表单与交互控件原语
 	add("input", "SDUI 2.0 微信原生单行输入框原语；绑定 state_key 实时同步输入值", []string{"state_key", "placeholder?", "input_type?", "maxlength?", "confirm_type?", "confirm_action?"}, map[string]interface{}{"state_key": "keyword", "placeholder": "请输入关键词", "input_type": "text"})

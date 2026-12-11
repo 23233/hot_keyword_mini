@@ -78,6 +78,17 @@ func S2For(id, items, tw string, template models.BlockItem) *S2Builder {
 	return b
 }
 
+// S2ForVirtual 创建 SDUI 2.0 for_virtual 虚拟滚动循环渲染原语（仅新壳申报 for_virtual 能力时下发）。
+func S2ForVirtual(id, items, tw string, template models.BlockItem) *S2Builder {
+	b := newS2Builder(id, "for_virtual", tw)
+	b.block.Props = map[string]interface{}{
+		"items": items,
+	}
+	tplCopy := template
+	b.block.Template = &tplCopy
+	return b
+}
+
 // S2Input 创建 SDUI 2.0 input 微信原生输入框原语。
 func S2Input(id, stateKey, placeholder, tw string) *S2Builder {
 	b := newS2Builder(id, "input", tw)
@@ -185,6 +196,13 @@ func (b *S2Builder) WithProps(props map[string]interface{}) *S2Builder {
 func (b *S2Builder) WithEmptyNode(node models.BlockItem) *S2Builder {
 	nodeCopy := node
 	b.block.EmptyNode = &nodeCopy
+	return b
+}
+
+// WithFallback 设置块级降级子树：旧壳未申报该原语能力时，服务端能力协商会下发此子树替换。
+func (b *S2Builder) WithFallback(node models.BlockItem) *S2Builder {
+	nodeCopy := node
+	b.block.Fallback = &nodeCopy
 	return b
 }
 

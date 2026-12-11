@@ -10,11 +10,11 @@ import (
 
 func TestSDUIRegistrySSOTAndSnapshot(t *testing.T) {
 	v2Blocks := []string{
-		"view", "text", "image", "scroll", "for", "input", "textarea", "switch", "slider",
+		"view", "text", "image", "scroll", "for", "for_virtual", "input", "textarea", "switch", "slider",
 		"swiper", "video", "picker", "button", "icon", "modal", "chart", "webview", "canvas_stage",
 	}
-	if len(registryBlocks) != 18 {
-		t.Fatalf("纯 SDUI 2.0 原语数量应为 18，实际为 %d", len(registryBlocks))
+	if len(registryBlocks) != 19 {
+		t.Fatalf("纯 SDUI 2.0 原语数量应为 19，实际为 %d", len(registryBlocks))
 	}
 	for _, b := range v2Blocks {
 		if !IsAllowedBlockType(b) {
