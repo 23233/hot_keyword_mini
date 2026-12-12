@@ -5,6 +5,9 @@ import Taro from '@tarojs/taro'
 import { BlockItem, BlockAction } from '../../types/sdui'
 import { evaluateCondition } from '../../utils/condition'
 import { resolveBlockPropsBindings } from '../../utils/action'
+import { collectBlockDependencies } from '../../utils/blockDeps'
+import { areBlockRendererPropsEqual } from '../../utils/scopedContext'
+import { useScopedBlockContext } from './useScopedBlockContext'
 import { BlockErrorBoundary } from './BlockErrorBoundary'
 import {
   ViewPrimitive,
@@ -24,7 +27,15 @@ import {
   ModalPrimitive,
   ChartPrimitive,
   WebViewPrimitive,
-  CanvasStagePrimitive
+  CanvasStagePrimitive,
+  MarkdownPrimitive,
+  FormPrimitive,
+  FieldPrimitive,
+  MasonryPrimitive,
+  StickyGroupPrimitive,
+  DateRangePrimitive,
+  SortablePrimitive,
+  ProgressPrimitive
 } from './Primitives'
 import './sdui.scss'
 
@@ -37,6 +48,15 @@ interface BlockRendererProps {
   context?: Record<string, any>
   /** 错误边界重置键（页面刷新或版本变更时重置错误态） */
   resetKey?: string | number
+  /** 依赖抽取源：循环克隆行复用模板的依赖结果，避免每行重复序列化子树 */
+  depSource?: BlockItem
+}
+
+interface BlockRendererInnerProps extends BlockRendererProps {
+  /** 完整（未经作用域裁剪）上下文：渲染以它为准，切片结果只用于判断是否需要重渲染 */
+  fullContext?: Record<string, any>
+  /** 完整上下文的最新提交值：供动作派发读取，保证 memo 命中时也不读到旧闭包 */
+  fullContextRef?: React.MutableRefObject<Record<string, any> | undefined>
 }
 
 // 渲染递归深度熔断阈值，防止超深嵌套协议拖垮前端渲染
@@ -60,13 +80,22 @@ function isDevelopEnv(context?: Record<string, any>): boolean {
  * SDUI 2.0 极简原子调度渲染器 (BlockRenderer)
  * 彻底移除业务特化组件与默认外框，100% 路由至 12+1 个无样式原子原语。
  */
-export const BlockRenderer: React.FC<BlockRendererProps> = ({ block, onAction, context, resetKey }) => {
+/**
+ * 内部渲染实现：接收已完成作用域切片处理的上下文。
+ * 外层由 BlockRenderer 负责按依赖裁剪上下文，并交给 React.memo 跳过无变化子树。
+ * 注意：渲染与动作派发一律使用 fullContextRef 里的完整上下文，
+ * 切片上下文只承担「是否需要重渲染」的判定，避免动作读到被裁空的 $data / $state。
+ */
+const BlockRendererInner: React.FC<BlockRendererInnerProps> = ({ block, onAction, context, resetKey, fullContext, fullContextRef }) => {
   if (!block || !block.type) return null
 
+  // 完整运行时上下文：渲染一律使用本次提交传进来的完整上下文（不经作用域裁剪）
+  const runtimeContext = fullContext || context
+
   // 1. 渲染深度熔断
-  const renderDepth = Number(context?.__render_depth) || 0
+  const renderDepth = Number(runtimeContext?.__render_depth) || 0
   if (renderDepth > MAX_RENDER_DEPTH) {
-    if (!isDevelopEnv(context)) return null
+    if (!isDevelopEnv(runtimeContext)) return null
     return (
       <View className="sdui-fallback-block">
         <Text className="fallback-hint">组件嵌套层级过深，已停止渲染</Text>
@@ -76,7 +105,7 @@ export const BlockRenderer: React.FC<BlockRendererProps> = ({ block, onAction, c
 
   // 2. 构建当前节点作用域，确保 $item / $index 透传至 props、visible_when、conditional_tw 与 action
   const rawBlockContext: Record<string, any> = {
-    ...context,
+    ...runtimeContext,
     __render_depth: renderDepth + 1,
     props: block.props || {}
   }
@@ -97,8 +126,8 @@ export const BlockRenderer: React.FC<BlockRendererProps> = ({ block, onAction, c
 
   // 5. 块级局部状态多态（loading / empty / error）
   const blockState =
-    context?.blockStates?.[scopedBlockId] ??
-    context?.blockStates?.[block.id] ??
+    runtimeContext?.blockStates?.[scopedBlockId] ??
+    runtimeContext?.blockStates?.[block.id] ??
     (block.props as any)?._state
   if (blockState === 'loading' && block.loading) {
     return <BlockRenderer block={block.loading} onAction={onAction} context={blockContext} />
@@ -112,19 +141,30 @@ export const BlockRenderer: React.FC<BlockRendererProps> = ({ block, onAction, c
 
   // 6. 统一事件动作拦截器
   const handleWrappedAction = (act?: BlockAction, extraContext?: Record<string, any>) => {
-    const baseItem = blockContext?.$item ?? blockContext?.item
+    // 事件触发时重新读取完整上下文：memo 命中时本闭包里的 blockContext 是旧快照，
+    // 直接用它会让「读取未渲染键」的动作（append 合并底稿、toggle_state 等）拿到过期数据。
+    const liveContext = fullContextRef?.current
+    // 拖拽/手势结束后的抑制窗口：由容器注入 __suppressTap 判定函数，命中则吞掉本次点击
+    const suppressTap = (liveContext as any)?.__suppressTap
+    if (typeof suppressTap === 'function' ? suppressTap() : suppressTap === true) {
+      return
+    }
+    const actionBase: Record<string, any> = liveContext
+      ? { ...liveContext, __render_depth: renderDepth + 1, props: resolvedProps }
+      : blockContext
+    const baseItem = actionBase?.$item ?? actionBase?.item
     const extItem = extraContext?.$item ?? extraContext?.item
     const finalItem = extItem !== undefined ? extItem : baseItem
     const mergedContext: Record<string, any> = {
-      ...blockContext,
+      ...actionBase,
       ...(extraContext || {}),
       __block_id: scopedBlockId,
       item: finalItem,
       $item: finalItem,
-      index: extraContext?.index ?? blockContext?.$index ?? blockContext?.index,
-      $index: extraContext?.$index ?? extraContext?.index ?? blockContext?.$index ?? blockContext?.index,
-      rank: extraContext?.rank ?? blockContext?.$rank ?? blockContext?.rank,
-      $rank: extraContext?.$rank ?? extraContext?.rank ?? blockContext?.$rank ?? blockContext?.rank
+      index: extraContext?.index ?? actionBase?.$index ?? actionBase?.index,
+      $index: extraContext?.$index ?? extraContext?.index ?? actionBase?.$index ?? actionBase?.index,
+      rank: extraContext?.rank ?? actionBase?.$rank ?? actionBase?.rank,
+      $rank: extraContext?.$rank ?? extraContext?.rank ?? actionBase?.$rank ?? actionBase?.rank
     }
 
     const actionPayload = (mergedContext as any)?.actionPayload
@@ -182,13 +222,18 @@ export const BlockRenderer: React.FC<BlockRendererProps> = ({ block, onAction, c
     props: resolvedProps
   }
 
-  const renderChildBlock = (child: BlockItem, childCtx?: Record<string, any>) => (
-    <BlockRenderer
-      block={child}
-      onAction={onAction}
-      context={{ ...blockContext, isNested: true, ...(childCtx || {}) }}
-    />
-  )
+  const renderChildBlock = (child: BlockItem, childCtx?: Record<string, any>) => {
+    // __dep_source 只用于复用模板依赖，不能泄漏进渲染上下文
+    const { __dep_source: depSource, ...restCtx } = (childCtx || {}) as Record<string, any>
+    return (
+      <BlockRenderer
+        block={child}
+        depSource={depSource}
+        onAction={onAction}
+        context={{ ...blockContext, isNested: true, ...restCtx }}
+      />
+    )
+  }
 
   const commonProps = {
     block: resolvedBlock,
@@ -197,7 +242,7 @@ export const BlockRenderer: React.FC<BlockRendererProps> = ({ block, onAction, c
     renderBlock: renderChildBlock
   }
 
-  // 8. 路由至 18 个无样式原子原语（纯 SDUI 2.0，含向前兼容护城河）
+  // 8. 路由至 27 个无样式原子原语（纯 SDUI 2.0，含向前兼容护城河）
   const renderPrimitive = () => {
     switch (block.type) {
       case 'view':
@@ -239,6 +284,22 @@ export const BlockRenderer: React.FC<BlockRendererProps> = ({ block, onAction, c
         return <WebViewPrimitive {...commonProps} />
       case 'canvas_stage':
         return <CanvasStagePrimitive {...commonProps} />
+      case 'markdown':
+        return <MarkdownPrimitive {...commonProps} />
+      case 'form':
+        return <FormPrimitive {...commonProps} />
+      case 'field':
+        return <FieldPrimitive {...commonProps} />
+      case 'masonry':
+        return <MasonryPrimitive {...commonProps} />
+      case 'sticky_group':
+        return <StickyGroupPrimitive {...commonProps} />
+      case 'date_range':
+        return <DateRangePrimitive {...commonProps} />
+      case 'sortable':
+        return <SortablePrimitive {...commonProps} />
+      case 'progress':
+        return <ProgressPrimitive {...commonProps} />
       default: {
         // 向前兼容护城河：1. block.fallback -> 2. props.degrade === 'children' -> 3. 非 develop 静默返回 null
         if (block.fallback) {
@@ -274,6 +335,35 @@ export const BlockRenderer: React.FC<BlockRendererProps> = ({ block, onAction, c
   const effectiveResetKey = resetKey ?? context?.__reset_key
   const boundaryProps: any = { block, resetKey: effectiveResetKey }
   return <BlockErrorBoundary {...boundaryProps}>{renderPrimitive()}</BlockErrorBoundary>
+}
+
+/** memo 化的内部实现：作用域上下文引用稳定时整棵子树跳过 diff 与 setData 过桥 */
+const MemoizedBlockRenderer = React.memo(BlockRendererInner, areBlockRendererPropsEqual)
+
+/**
+ * SDUI 积木渲染入口。
+ * 先按子树实际引用的 $data/$state/$app/$storage 键裁剪上下文，
+ * 再把稳定上下文交给 memo 化渲染器；出现动态访问等不安全场景时自动退回全量上下文。
+ * 完整上下文同时以 prop（供本次渲染）与 ref（供动作派发读取最新提交值）传入：
+ * 切片只决定「要不要重渲染」，渲染与动作始终读完整数据。
+ */
+export const BlockRenderer: React.FC<BlockRendererProps> = (props) => {
+  const deps = collectBlockDependencies(props.depSource || props.block)
+  const scopedContext = useScopedBlockContext(props.context, deps)
+  const fullContextRef = React.useRef<Record<string, any> | undefined>(props.context)
+  // 在提交后写入最新完整上下文：动作派发可能读取切片之外的键，
+  // 而被 memo 跳过的子树不会重建闭包，因此不能在渲染期把完整上下文塞进闭包。
+  React.useEffect(() => {
+    fullContextRef.current = props.context
+  })
+  return (
+    <MemoizedBlockRenderer
+      {...props}
+      context={scopedContext}
+      fullContext={props.context}
+      fullContextRef={fullContextRef}
+    />
+  )
 }
 
 /**

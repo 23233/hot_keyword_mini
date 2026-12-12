@@ -12,9 +12,10 @@ func TestSDUIRegistrySSOTAndSnapshot(t *testing.T) {
 	v2Blocks := []string{
 		"view", "text", "image", "scroll", "for", "for_virtual", "input", "textarea", "switch", "slider",
 		"swiper", "video", "picker", "button", "icon", "modal", "chart", "webview", "canvas_stage",
+		"markdown", "form", "field", "masonry", "sticky_group", "date_range", "sortable", "progress",
 	}
-	if len(registryBlocks) != 19 {
-		t.Fatalf("纯 SDUI 2.0 原语数量应为 19，实际为 %d", len(registryBlocks))
+	if len(registryBlocks) != 27 {
+		t.Fatalf("纯 SDUI 2.0 原语数量应为 27，实际为 %d", len(registryBlocks))
 	}
 	for _, b := range v2Blocks {
 		if !IsAllowedBlockType(b) {
@@ -25,6 +26,7 @@ func TestSDUIRegistrySSOTAndSnapshot(t *testing.T) {
 	v2Actions := []string{
 		"navigate", "request", "wechat_login", "set_app_state", "download_file", "bind_phone",
 		"audio_play", "audio_pause", "audio_toggle", "audio_next", "audio_prev", "audio_resume", "audio_stop", "audio_seek", "audio_queue",
+		"reorder_list", "form_submit",
 	}
 	for _, a := range v2Actions {
 		if !IsAllowedActionType(a) {

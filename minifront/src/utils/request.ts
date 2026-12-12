@@ -135,7 +135,7 @@ export async function request<T>(options: RequestOptions): Promise<T> {
     requestHeaders['X-SDUI-Version'] = '2.0'
     requestHeaders['X-Client-Version'] = '2.0.0'
     requestHeaders['X-Client-Capabilities'] =
-      'view,text,image,scroll,for,for_virtual,input,textarea,switch,slider,swiper,video,picker,button,icon,modal,chart,webview,canvas_stage,clipboard,request_payment,subscribe_message,media_upload,wechat_customer_service,upstream,charts,audio,set_app_state,download_file,bind_phone,audio_play,audio_control,audio_queue,storage_get,remove_list_item,update_list_item,prepend_list,page_scroll_to,set_navigation_bar,delay,show_loading,hide_loading'
+      'view,text,image,scroll,for,for_virtual,input,textarea,switch,slider,swiper,video,picker,button,icon,modal,chart,webview,canvas_stage,markdown,form,field,masonry,sticky_group,date_range,sortable,progress,clipboard,request_payment,subscribe_message,media_upload,wechat_customer_service,upstream,charts,audio,set_app_state,download_file,bind_phone,audio_play,audio_control,audio_queue,storage_get,remove_list_item,update_list_item,prepend_list,reorder_list,form_submit,page_scroll_to,set_navigation_bar,delay,show_loading,hide_loading'
     const currentAppId = getCurrentAppId()
     if (currentAppId) {
       requestHeaders['X-WX-AppID'] = currentAppId

@@ -1,7 +1,7 @@
 // Package services mcp_contracts.go
 package services
 
-// mcpBlockContracts 返回 AI 编排纯 SDUI 2.0 页面时可直接消费的 19 个原子原语契约。
+// mcpBlockContracts 返回 AI 编排纯 SDUI 2.0 页面时可直接消费的 27 个原子原语契约。
 func mcpBlockContracts() map[string]interface{} {
 	contracts := map[string]interface{}{}
 	add := func(name, purpose string, props []string, example map[string]interface{}) {
@@ -37,6 +37,16 @@ func mcpBlockContracts() map[string]interface{} {
 	add("chart", "SDUI 2.0 通用 Canvas 数据图表原语；支持折线、柱状、面积、饼图与环形图", []string{"chart_type: line|bar|area|pie|ring", "title?", "x_axis", "series", "height?", "unit?", "palette?"}, map[string]interface{}{"chart_type": "bar", "title": "流量分布", "height": "360rpx"})
 	add("canvas_stage", "SDUI 2.0 受控 Canvas 2D 画布原语；用于局部高性能图形与互动渲染", []string{"canvas_id?", "width?", "height?", "scene?"}, map[string]interface{}{"canvas_id": "stage_main", "height": "320rpx"})
 
+	// 富文本、表单、瀑布流、吸顶、日期区间、拖拽排序与进度条原语
+	add("markdown", "SDUI 2.0 Markdown 富文本混排原语；把 Markdown 编译为 RichText 节点树，支持标题/列表/引用/代码块/强调/链接/图片", []string{"content|text|source", "allow_images?", "allow_links?", "user_select?", "space?", "mode?"}, map[string]interface{}{"content": "## 本周热榜\n\n1. **歌手 A** — 播放量 1.2 亿\n2. 歌手 B\n\n> 数据更新于 {{$data.updated_at}}", "allow_images": true, "allow_links": true})
+	add("form", "SDUI 2.0 表单容器原语；读取 $state 模型执行校验，写回错误字典并派发提交/失败链式动作，字段控件仍由 input/textarea/picker 组合", []string{"state_key?", "rules?", "errors_key?", "valid_key?", "validate_on?: submit|change|blur", "submit_action?", "invalid_action?", "reset_action?", "defaults?", "disabled?", "children: BlockItem[]", "slots.footer?: BlockItem[]"}, map[string]interface{}{"state_key": "form", "rules": []interface{}{map[string]interface{}{"key": "name", "label": "姓名", "required": true, "min_length": 2}, map[string]interface{}{"key": "phone", "label": "手机号", "pattern": "^1[3-9]\\d{9}$"}}, "validate_on": "blur", "submit_action": map[string]interface{}{"type": "form_submit", "payload": map[string]interface{}{"state_key": "form"}}})
+	add("field", "SDUI 2.0 表单字段包装器原语；负责标签、必填标记与错误/提示文案，控件本身由 children 组合", []string{"label|title", "required?", "error_key?", "error?", "hint?", "label_tw?", "error_tw?", "hint_tw?", "children: BlockItem[]"}, map[string]interface{}{"label": "手机号", "required": true, "error_key": "phone", "hint": "用于接收服务通知"})
+	add("masonry", "SDUI 2.0 不等高多列瀑布流原语；客户端按协议给出的估算高度贪心装列，渲染期零测量", []string{"items", "template: BlockItem", "columns?|column_count?", "gap?", "height_field?", "item_height?", "heights?", "max_items?", "empty_node?: BlockItem", "fallback?: BlockItem"}, map[string]interface{}{"items": "{{$data.feed.items}}", "columns": 2, "gap": "12rpx", "height_field": "cover_height"})
+	add("sticky_group", "SDUI 2.0 分组吸顶原语；组头 position:sticky，支持整页滚动与容器内滚动两种模式", []string{"groups", "items_field?", "slots.header?: BlockItem[]", "slots.item?: BlockItem[]|template: BlockItem", "sticky?", "sticky_top?", "scroll?", "height?", "item_gap?", "group_gap?", "empty_node?: BlockItem"}, map[string]interface{}{"groups": "{{$data.rank_groups}}", "sticky": true, "sticky_top": "0", "items_field": "items"})
+	add("date_range", "SDUI 2.0 日期区间选择原语；起止互斥限位并原子写回 $state，杜绝非法区间", []string{"start_key?", "end_key?", "min?", "max?", "start_placeholder?", "end_placeholder?", "separator?", "start_template?: BlockItem", "end_template?: BlockItem", "change_action?", "disabled?"}, map[string]interface{}{"start_key": "filters.start_date", "end_key": "filters.end_date", "separator": "至", "change_action": map[string]interface{}{"type": "request", "payload": map[string]interface{}{"endpoint": "query.ranking"}}})
+	add("sortable", "SDUI 2.0 长按拖拽排序原语；位移换算目标下标，结果交回 reorder_list 动作，保持单一数据源", []string{"items", "template: BlockItem", "state_key?", "item_height?", "item_gap?", "long_press_ms?", "auto_reorder?", "sort_action?", "disabled?", "max_items?", "empty_node?: BlockItem"}, map[string]interface{}{"items": "{{$state.playlist}}", "state_key": "playlist", "auto_reorder": true, "item_height": "96rpx", "long_press_ms": 300})
+	add("progress", "SDUI 2.0 微信原生进度条原语；百分比、配色与圆角全部由协议控制", []string{"percent|value", "show_info?", "stroke_width?", "active_color?", "background_color?", "border_radius?", "font_size?", "active?", "active_mode?", "duration?"}, map[string]interface{}{"percent": 62, "show_info": true, "active_color": "#007aff", "stroke_width": 8})
+
 	return contracts
 }
 
@@ -62,6 +72,8 @@ func mcpActionContracts() map[string]interface{} {
 		"prepend_list":       map[string]interface{}{"purpose": "向页面状态数组头部插入数据项", "payload": []string{"key", "items|item"}},
 		"update_list_item":   map[string]interface{}{"purpose": "按索引或匹配键局部更新页面状态数组中的元素", "payload": []string{"key", "index|match_field?", "match_value?", "patch"}},
 		"remove_list_item":   map[string]interface{}{"purpose": "按索引或匹配键从页面状态数组中移除元素", "payload": []string{"key", "index|match_field?", "match_value?"}},
+		"reorder_list":       map[string]interface{}{"purpose": "按 from/to 下标重排页面状态数组，供拖拽排序与手写排序共用", "payload": []string{"key", "from", "to"}},
+		"form_submit":        map[string]interface{}{"purpose": "校验表单模型并按结果派发 on_valid / on_invalid 链式动作", "payload": []string{"state_key", "rules?", "errors_key?", "valid_key?", "on_valid?", "on_invalid?"}},
 		"show_error_state":   map[string]interface{}{"purpose": "将目标原语切换为 error 分支", "payload": []string{"target"}},
 		"show_empty_state":   map[string]interface{}{"purpose": "将目标原语切换为 empty 分支", "payload": []string{"target"}},
 		"show_loading_state": map[string]interface{}{"purpose": "将目标原语切换为 loading 分支", "payload": []string{"target"}},

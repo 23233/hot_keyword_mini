@@ -14,6 +14,7 @@ func TestSDUI2RegistryPrimitivesAndActions(t *testing.T) {
 		"view", "text", "image", "scroll", "for",
 		"input", "picker", "button", "icon", "modal",
 		"chart", "canvas_stage", "video", "webview",
+		"markdown", "form", "field", "masonry", "sticky_group", "date_range", "sortable", "progress",
 	}
 	for _, p := range primitives {
 		if !IsAllowedBlockType(p) {
@@ -30,6 +31,7 @@ func TestSDUI2RegistryPrimitivesAndActions(t *testing.T) {
 		"save_image", "choose_media", "upload_file", "wechat_login",
 		"request_payment", "subscribe_message", "open_customer_service",
 		"share", "open_webview", "open_miniprogram", "open_setting",
+		"reorder_list", "form_submit",
 	}
 	for _, act := range actions {
 		if !IsAllowedActionType(act) {

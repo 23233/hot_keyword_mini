@@ -39,6 +39,9 @@ function loadActions(overrides = {}) {
         if (id === './pipes') return load('pipes')
         if (id === './appStore') return load('appStore')
         if (id === './audioPlayer') return load('audioPlayer')
+        if (id === './statePath') return load('statePath')
+        if (id === './formRules') return load('formRules')
+        if (id === './sortable') return load('sortable')
         throw new Error(`未声明的测试依赖: ${id}`)
       }
     })
@@ -1194,4 +1197,240 @@ test('request 支持 silent_busy 静默防重入与 dedupe_key 追加去重', as
 
   assert.deepEqual(Array.from(savedData.items, (x) => x.playlist_id), ['p1', 'p2', 'p3'])
   assert.equal(savedData.loaded_count, 3)
+})
+
+test('append 追加合并支持 max_items 截断，loaded_count 与截断后长度保持一致', async () => {
+  let resolveRequest
+  const { dispatchAction } = loadActions({ request: () => new Promise((resolve) => { resolveRequest = resolve }) })
+
+  let savedData = null
+  const context = {
+    __block_id: 'cap_list',
+    state: {},
+    data: {
+      rank: {
+        loaded_count: 2,
+        items: [
+          { playlist_id: 'p1' },
+          { playlist_id: 'p2' }
+        ]
+      }
+    },
+    updateDataSource: (k, v) => { if (k === 'rank') savedData = v }
+  }
+
+  const pending = dispatchAction({
+    type: 'request',
+    payload: {
+      url: '/api/v1/data/query',
+      method: 'POST',
+      silent: true,
+      body: { upstream: 'gtt_analytics', path: '/mini_analysis/u/list', method: 'GET' },
+      response: { save_to_data: 'rank', append: true, append_field: 'items', dedupe_key: 'playlist_id', max_items: 3 }
+    }
+  }, context)
+
+  resolveRequest({ code: 0, data: { loaded_count: 3, items: [{ playlist_id: 'p3' }, { playlist_id: 'p4' }, { playlist_id: 'p5' }] } })
+  await pending
+
+  assert.deepEqual(Array.from(savedData.items, (x) => x.playlist_id), ['p1', 'p2', 'p3'])
+  assert.equal(savedData.loaded_count, 3)
+})
+
+test('append 达到 max_items 上限时同步关闭 has_more，避免分页按钮空转', async () => {
+  let resolveRequest
+  const { dispatchAction } = loadActions({ request: () => new Promise((resolve) => { resolveRequest = resolve }) })
+
+  let savedData = null
+  const context = {
+    __block_id: 'cap_has_more',
+    state: {},
+    data: { rank: { items: [{ playlist_id: 'p1' }, { playlist_id: 'p2' }] } },
+    updateDataSource: (k, v) => { if (k === 'rank') savedData = v }
+  }
+
+  const pending = dispatchAction({
+    type: 'request',
+    payload: {
+      url: '/api/v1/data/query',
+      method: 'POST',
+      silent: true,
+      body: { upstream: 'gtt_analytics', path: '/mini_analysis/u/list', method: 'GET' },
+      response: { save_to_data: 'rank', append: true, append_field: 'items', dedupe_key: 'playlist_id', max_items: 3 }
+    }
+  }, context)
+
+  resolveRequest({ code: 0, data: { has_more: true, items: [{ playlist_id: 'p3' }, { playlist_id: 'p4' }] } })
+  await pending
+
+  assert.equal(savedData.items.length, 3)
+  assert.equal(savedData.has_more, false, '已截断到上限时不能再保留 has_more=true')
+})
+
+test('append 未达到 max_items 上限时保留服务端 has_more', async () => {
+  let resolveRequest
+  const { dispatchAction } = loadActions({ request: () => new Promise((resolve) => { resolveRequest = resolve }) })
+
+  let savedData = null
+  const context = {
+    __block_id: 'cap_keep_more',
+    state: {},
+    data: { rank: { items: [{ playlist_id: 'p1' }] } },
+    updateDataSource: (k, v) => { if (k === 'rank') savedData = v }
+  }
+
+  const pending = dispatchAction({
+    type: 'request',
+    payload: {
+      url: '/api/v1/data/query',
+      method: 'POST',
+      silent: true,
+      body: { upstream: 'gtt_analytics', path: '/mini_analysis/u/list', method: 'GET' },
+      response: { save_to_data: 'rank', append: true, append_field: 'items', dedupe_key: 'playlist_id', max_items: 5 }
+    }
+  }, context)
+
+  resolveRequest({ code: 0, data: { has_more: true, items: [{ playlist_id: 'p2' }] } })
+  await pending
+
+  assert.equal(savedData.items.length, 2)
+  assert.equal(savedData.has_more, true)
+})
+
+test('append 裸数组合并同样受 max_items 截断约束', async () => {
+  let resolveRequest
+  const { dispatchAction } = loadActions({ request: () => new Promise((resolve) => { resolveRequest = resolve }) })
+
+  const saved = {}
+  const context = {
+    __block_id: 'bare_list',
+    state: {},
+    data: { plain: [1, 2] },
+    updateDataSource: (k, v) => { saved[k] = v }
+  }
+
+  const pending = dispatchAction({
+    type: 'request',
+    payload: {
+      url: '/api/v1/data/query',
+      method: 'POST',
+      silent: true,
+      body: { upstream: 'gtt_analytics', path: '/mini_analysis/u/list', method: 'GET' },
+      response: { save_to_data: 'plain', append: true, max_items: 3 }
+    }
+  }, context)
+
+  resolveRequest({ code: 0, data: [3, 4, 5] })
+  await pending
+
+  assert.deepEqual(Array.from(saved.plain), [1, 2, 3])
+})
+
+test('resolveBooleanFlag 统一解析 has_more 的布尔/数字/字符串形态', () => {
+  const { resolveBooleanFlag } = loadActions()
+  assert.equal(resolveBooleanFlag(true), true)
+  assert.equal(resolveBooleanFlag(false), false)
+  assert.equal(resolveBooleanFlag(1), true)
+  assert.equal(resolveBooleanFlag(0), false)
+  assert.equal(resolveBooleanFlag('true'), true)
+  assert.equal(resolveBooleanFlag(' TRUE '), true)
+  assert.equal(resolveBooleanFlag('1'), true)
+  assert.equal(resolveBooleanFlag('false'), false, '字符串 "false" 不得被 Boolean() 误判为真')
+  assert.equal(resolveBooleanFlag('0'), false)
+  assert.equal(resolveBooleanFlag(''), false)
+  assert.equal(resolveBooleanFlag(undefined, true), true)
+  assert.equal(resolveBooleanFlag(null, true), true)
+  assert.equal(resolveBooleanFlag('{{$data.x.has_more}}'), false, '未解析的模板串按兜底值处理')
+})
+
+test('reorder_list 按下标重排状态数组，越界下标自动收敛且不改入参', async () => {
+  const { dispatchAction } = loadActions()
+  const updates = []
+  const source = ['a', 'b', 'c']
+  const context = {
+    state: { playlist: source, filters: { page: 2 } },
+    updateState: (key, value) => updates.push([key, value]),
+    updateStatePath: (path, value) => updates.push([path, value])
+  }
+  await dispatchAction({ type: 'reorder_list', payload: { key: 'playlist', from: 0, to: 2 } }, context)
+  assert.deepEqual(updates, [['playlist', ['b', 'c', 'a']]])
+  assert.deepEqual(source, ['a', 'b', 'c'], '排序不得原地修改入参数组')
+
+  // 嵌套路径必须走 updateStatePath，且不能覆盖同级的其他字段
+  const nested = {
+    state: { board: { columns: [{ id: 1 }, { id: 2 }, { id: 3 }], title: '榜单' }, 'board.columns': [] },
+    updateState: () => { throw new Error('嵌套路径不应调用顶层 updateState') },
+    updateStatePath: (path, value) => updates.push([path, value])
+  }
+  await dispatchAction({ type: 'reorder_list', payload: { key: 'board.columns', from: 2, to: 0 } }, nested)
+  assert.deepEqual(updates[1], ['board.columns', [{ id: 3 }, { id: 1 }, { id: 2 }]])
+  assert.equal(nested.state.board.title, '榜单')
+})
+
+test('reorder_list 拒绝危险路径与非数组状态', async () => {
+  const { dispatchAction } = loadActions()
+  const updates = []
+  const context = {
+    state: { safe: 'value' },
+    updateState: (key, value) => updates.push([key, value])
+  }
+  await dispatchAction({ type: 'reorder_list', payload: { key: '__proto__', from: 0, to: 1 } }, context)
+  await dispatchAction({ type: 'reorder_list', payload: { key: 'safe', from: 0, to: 1 } }, context)
+  assert.deepEqual(updates, [])
+})
+
+test('form_submit 校验表单模型，写回错误字典并按结果只派发命中的链式动作', async () => {
+  const { dispatchAction } = loadActions()
+  const updates = []
+  const context = {
+    state: { form: { name: '张三', phone: '123' } },
+    updateState: (key, value) => updates.push(['update', key, value]),
+    updateStatePath: (path, value) => updates.push(['path', path, value])
+  }
+  await dispatchAction({
+    type: 'form_submit',
+    payload: {
+      state_key: 'form',
+      rules: [
+        { key: 'name', required: true, min_length: 2 },
+        { key: 'phone', pattern: '^1[3-9]\\d{9}$', message: '手机号格式不正确' }
+      ],
+      errors_key: 'form_errors',
+      valid_key: 'form_valid',
+      on_valid: { type: 'set_state', payload: { key: 'submitted', value: true } },
+      on_invalid: { type: 'set_state', payload: { key: 'submitted', value: false } }
+    }
+  }, context)
+
+  assert.equal(updates[0][0], 'path')
+  assert.equal(updates[0][1], 'form_errors')
+  assert.equal(JSON.stringify(updates[0][2]), JSON.stringify({ phone: '手机号格式不正确' }))
+  assert.deepEqual(updates[1], ['path', 'form_valid', false])
+  assert.deepEqual(updates[2], ['update', 'submitted', false], '失败分支不应派发成功链')
+  assert.equal(updates.length, 3)
+})
+
+test('form_submit 合法表单派发成功链，默认键名按 state_key 派生', async () => {
+  const { dispatchAction } = loadActions()
+  const updates = []
+  const context = {
+    state: { apply: { name: '李四' } },
+    updateState: (key, value) => updates.push(['update', key, value])
+  }
+  await dispatchAction({
+    type: 'form_submit',
+    payload: {
+      state_key: 'apply',
+      rules: [{ key: 'name', required: true, min_length: 2 }],
+      on_valid: { type: 'set_state', payload: { key: 'ok', value: true } },
+      on_invalid: { type: 'set_state', payload: { key: 'ok', value: false } }
+    }
+  }, context)
+
+  assert.equal(updates[0][0], 'update')
+  assert.equal(updates[0][1], 'apply_errors')
+  assert.equal(JSON.stringify(updates[0][2]), '{}')
+  assert.deepEqual(updates[1], ['update', 'apply_valid', true])
+  assert.deepEqual(updates[2], ['update', 'ok', true])
+  assert.equal(updates.length, 3)
 })

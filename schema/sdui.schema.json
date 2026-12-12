@@ -214,7 +214,15 @@
             "modal",
             "chart",
             "webview",
-            "canvas_stage"
+            "canvas_stage",
+            "markdown",
+            "form",
+            "field",
+            "masonry",
+            "sticky_group",
+            "date_range",
+            "sortable",
+            "progress"
           ]
         },
         "props": {

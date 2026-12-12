@@ -40,7 +40,9 @@ type RegistrySnapshot struct {
 	Capabilities []CapabilityDefinition `json:"capabilities"`
 }
 
-// registryBlocks 为全系统唯一合法的 SDUI 2.0 18 个纯原语白名单（SSOT）。
+// registryBlocks 为全系统唯一合法的 SDUI 2.0 27 个纯原语白名单（SSOT）。
+// 原语只做「无样式原子能力」，业务外观一律由 tw / active_tw / conditional_tw 下发，
+// 因此新增原语不需要小程序重新提审，服务端发布即可生效。
 var registryBlocks = []BlockRegistryMeta{
 	// 布局原语
 	{Type: "view", Category: "layout"},
@@ -49,11 +51,21 @@ var registryBlocks = []BlockRegistryMeta{
 	{Type: "for", Category: "layout"},
 	// for_virtual 为 for 的虚拟滚动增强变体：仅新壳申报该能力，旧壳经服务端能力协商降级为 fallback 分页版
 	{Type: "for_virtual", Category: "layout"},
+	// masonry 为不等高多列瀑布流：客户端按协议给出的估算高度贪心装列，渲染期零测量
+	{Type: "masonry", Category: "layout"},
+	// sticky_group 为分组吸顶容器：组头 position:sticky，支持整页滚动与容器内滚动两种模式
+	{Type: "sticky_group", Category: "layout"},
+	// field 为表单字段包装器：负责标签、必填标记与错误文案，控件本身仍由 children 组合
+	{Type: "field", Category: "layout"},
 	// 内容原语
 	{Type: "text", Category: "content"},
 	{Type: "image", Category: "content"},
 	{Type: "icon", Category: "content"},
 	{Type: "webview", Category: "content", Capability: "webview"},
+	// markdown 为富文本混排：把 Markdown 编译为 RichText 节点树，支持标题/列表/引用/代码块/强调/链接/图片
+	{Type: "markdown", Category: "content"},
+	// progress 为原生进度条：百分比、配色与圆角全部由协议控制
+	{Type: "progress", Category: "content"},
 	// 交互与表单原语
 	{Type: "button", Category: "interactive"},
 	{Type: "input", Category: "interactive"},
@@ -62,6 +74,12 @@ var registryBlocks = []BlockRegistryMeta{
 	{Type: "switch", Category: "interactive"},
 	{Type: "slider", Category: "interactive"},
 	{Type: "modal", Category: "interactive"},
+	// form 为表单容器：读取 $state 模型执行校验，写回错误字典并派发提交/失败链式动作
+	{Type: "form", Category: "interactive"},
+	// date_range 为日期区间选择：起止互斥限位并原子写回 $state，杜绝非法区间
+	{Type: "date_range", Category: "interactive"},
+	// sortable 为长按拖拽排序：位移换算目标下标，结果交回 reorder_list 动作，保持单一数据源
+	{Type: "sortable", Category: "interactive"},
 	// 媒体与数据可视化原语
 	{Type: "video", Category: "media"},
 	{Type: "canvas_stage", Category: "media"},
@@ -87,6 +105,10 @@ var registryActions = []ActionRegistryMeta{
 	{Type: "prepend_list"},
 	{Type: "update_list_item"},
 	{Type: "remove_list_item"},
+	// reorder_list 按 from/to 下标重排列表状态，供拖拽排序与手写排序共用
+	{Type: "reorder_list"},
+	// form_submit 校验表单模型并按结果派发 on_valid / on_invalid 链式动作
+	{Type: "form_submit"},
 	// 本地存储
 	{Type: "storage_set"},
 	{Type: "storage_get"},

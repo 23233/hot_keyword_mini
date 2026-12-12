@@ -12,7 +12,7 @@
     "build:weapp": "taro build --type weapp && node scripts/copy-agent.mjs",
     "dev:weapp": "taro build --type weapp --watch",
     "type-check": "tsc --noEmit",
-    "test:sdui": "node --test --experimental-strip-types tests/condition.test.ts tests/action.test.mjs tests/url.test.mjs tests/page-layout.test.ts tests/tw-engine.test.ts tests/virtual-list.test.ts",
+    "test:sdui": "node --test --experimental-strip-types tests/condition.test.ts tests/action.test.mjs tests/url.test.mjs tests/page-layout.test.ts tests/tw-engine.test.ts tests/virtual-list.test.ts tests/block-deps.test.ts tests/perf-telemetry.test.ts tests/markdown.test.ts tests/masonry.test.ts tests/gesture.test.ts tests/date-range.test.ts tests/sortable.test.ts tests/form-rules.test.ts tests/state-path.test.ts",
     "test:wechat-agent": "node --test tests/wechat-agent.acceptance.test.mjs"
   },
   "dependencies": {

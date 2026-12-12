@@ -878,7 +878,7 @@
     (() => {
       'use strict';
 
-      // ======================== 18 个纯 SDUI 2.0 原语定义 ========================
+      // ======================== 27 个纯 SDUI 2.0 原语定义 ========================
       const PRIMITIVE_GROUPS = [
         {
           title: '基础布局',
@@ -886,7 +886,9 @@
             { type: 'view', label: '容器视图', container: true, defaultTw: 'flex flex-col gap-3 p-4 bg-white rounded-xl border', defaultProps: {} },
             { type: 'scroll', label: '滚动容器', container: true, defaultTw: 'flex flex-row gap-3 p-3 overflow-x-auto', defaultProps: { direction: 'x' } },
             { type: 'swiper', label: '轮播容器', container: true, defaultTw: 'w-full h-40 rounded-xl overflow-hidden bg-gray-100', defaultProps: { autoplay: true, indicator_dots: true } },
-            { type: 'modal', label: '弹窗浮层', container: true, defaultTw: 'p-4 bg-white rounded-2xl border shadow-md', defaultProps: { title: '提示弹窗', visible_key: 'show_modal' } }
+            { type: 'modal', label: '弹窗浮层', container: true, defaultTw: 'p-4 bg-white rounded-2xl border shadow-md', defaultProps: { title: '提示弹窗', visible_key: 'show_modal' } },
+            { type: 'masonry', label: '瀑布流', container: true, defaultTw: 'w-full', defaultProps: { items: '$ds.feed.items', columns: 2, gap: '12rpx', height_field: 'cover_height' } },
+            { type: 'sticky_group', label: '分组吸顶', container: true, defaultTw: 'w-full', defaultProps: { groups: '$ds.rank_groups', items_field: 'items', sticky: true, sticky_top: '0' } }
           ]
         },
         {
@@ -898,7 +900,9 @@
             { type: 'video', label: '视频播放', defaultTw: 'w-full h-44 rounded-xl bg-black', defaultProps: { src: '', controls: true } },
             { type: 'canvas_stage', label: '画布舞台', defaultTw: 'w-full h-32 rounded-xl bg-gray-100 border', defaultProps: { width: 320, height: 140 } },
             { type: 'chart', label: '数据图表', defaultTw: 'w-full p-3 rounded-xl bg-white border', defaultProps: { chart_type: 'bar', title: '趋势统计' } },
-            { type: 'webview', label: '嵌入式网页', defaultTw: 'w-full h-40 rounded-xl bg-gray-100 border', defaultProps: { url_key: 'music_web_upload' } }
+            { type: 'webview', label: '嵌入式网页', defaultTw: 'w-full h-40 rounded-xl bg-gray-100 border', defaultProps: { url_key: 'music_web_upload' } },
+            { type: 'markdown', label: 'Markdown 富文本', defaultTw: 'w-full p-4 bg-white rounded-xl text-sm leading-relaxed', defaultProps: { content: '## 标题\n\n- 第一项\n- 第二项\n\n> 引用说明', allow_images: true, allow_links: true } },
+            { type: 'progress', label: '进度条', defaultTw: 'w-full', defaultProps: { percent: 62, show_info: true, active_color: '#007aff', stroke_width: 8 } }
           ]
         },
         {
@@ -909,7 +913,11 @@
             { type: 'textarea', label: '多行输入', defaultTw: 'w-full p-3 bg-gray-100 rounded-lg text-sm h-20', defaultProps: { placeholder: '请输入详细描述', state_key: 'remark' } },
             { type: 'picker', label: '选择器', defaultTw: 'w-full px-3 py-2 bg-gray-100 rounded-lg text-sm flex flex-row justify-between', defaultProps: { placeholder: '请选择项', options: ['选项 A', '选项 B'] } },
             { type: 'switch', label: '开关', defaultTw: 'flex flex-row items-center justify-between py-1', defaultProps: { label: '启用通知', checked: true, state_key: 'notify_enabled' } },
-            { type: 'slider', label: '滑块', defaultTw: 'w-full py-2', defaultProps: { min: 0, max: 100, value: 50, state_key: 'volume' } }
+            { type: 'slider', label: '滑块', defaultTw: 'w-full py-2', defaultProps: { min: 0, max: 100, value: 50, state_key: 'volume' } },
+            { type: 'form', label: '表单容器', container: true, defaultTw: 'flex flex-col gap-3 p-4 bg-white rounded-xl border', defaultProps: { state_key: 'form', validate_on: 'blur' } },
+            { type: 'field', label: '表单字段', container: true, defaultTw: 'flex flex-col gap-2 py-1', defaultProps: { label: '字段名称', required: true, error_key: 'name' } },
+            { type: 'date_range', label: '日期区间', defaultTw: 'flex flex-row items-center p-2 bg-gray-100 rounded-lg', defaultProps: { start_key: 'filters.start_date', end_key: 'filters.end_date', separator: '至' } },
+            { type: 'sortable', label: '拖拽排序', container: true, defaultTw: 'flex flex-col gap-2', defaultProps: { items: '$state.playlist', state_key: 'playlist', item_height: '96rpx', long_press_ms: 300 } }
           ]
         },
         {
@@ -1383,6 +1391,88 @@
             fill.style.cssText = 'height:100%;background:#0071e3;border-radius:999px;width:' + pct + '%;';
             track.appendChild(fill);
             el.appendChild(track);
+            break;
+          }
+          case 'markdown': {
+            const raw = String(props.content !== undefined ? props.content : (props.text !== undefined ? props.text : (props.source || '')));
+            el.style.whiteSpace = 'pre-wrap';
+            el.style.fontSize = el.style.fontSize || '13px';
+            el.textContent = raw.replace(/^#{1,6}\s*/gm, '').replace(/[*_`>]/g, '').slice(0, 240) || 'Markdown 富文本';
+            break;
+          }
+          case 'form': {
+            const tag = document.createElement('div');
+            tag.style.cssText = 'font-size:10px;color:#0071e3;font-weight:600;margin-bottom:6px;';
+            tag.textContent = 'form · ' + (props.state_key || 'form');
+            el.appendChild(tag);
+            const children = Array.isArray(node.children) ? node.children : [];
+            children.forEach((child, idx) => {
+              el.appendChild(renderPreviewNode(child, pathStr + '.children.' + idx));
+            });
+            const footer = node.slots && Array.isArray(node.slots.footer) ? node.slots.footer : [];
+            footer.forEach((child, idx) => {
+              el.appendChild(renderPreviewNode(child, pathStr + '.slots.footer.' + idx));
+            });
+            break;
+          }
+          case 'field': {
+            const label = document.createElement('div');
+            label.style.cssText = 'font-size:12px;color:#6e6e73;margin-bottom:6px;';
+            label.textContent = String(props.label || props.title || '') + (props.required ? ' *' : '');
+            if (String(props.label || props.title || '')) el.appendChild(label);
+            const children = Array.isArray(node.children) ? node.children : [];
+            children.forEach((child, idx) => {
+              el.appendChild(renderPreviewNode(child, pathStr + '.children.' + idx));
+            });
+            const err = document.createElement('div');
+            err.style.cssText = 'font-size:11px;color:#ff3b30;margin-top:4px;';
+            err.textContent = String(props.error || '');
+            if (props.error) el.appendChild(err);
+            break;
+          }
+          case 'masonry': {
+            const tag = document.createElement('div');
+            tag.style.cssText = 'font-size:10px;color:#0071e3;font-weight:600;margin-bottom:4px;';
+            tag.textContent = 'masonry · ' + (props.columns || 2) + ' 列';
+            el.appendChild(tag);
+            if (node.template) el.appendChild(renderPreviewNode(node.template, pathStr + '.template'));
+            break;
+          }
+          case 'sticky_group': {
+            const tag = document.createElement('div');
+            tag.style.cssText = 'font-size:10px;color:#0071e3;font-weight:600;margin-bottom:4px;';
+            tag.textContent = 'sticky_group · 吸顶' + (props.sticky === false ? '关闭' : '开启');
+            el.appendChild(tag);
+            const header = node.slots && Array.isArray(node.slots.header) ? node.slots.header[0] : null;
+            if (header) el.appendChild(renderPreviewNode(header, pathStr + '.slots.header.0'));
+            const item = node.slots && Array.isArray(node.slots.item) ? node.slots.item[0] : (node.template || null);
+            if (item) el.appendChild(renderPreviewNode(item, pathStr + '.slots.item.0'));
+            break;
+          }
+          case 'date_range': {
+            el.style.display = 'flex';
+            el.style.alignItems = 'center';
+            el.style.gap = '8px';
+            const left = document.createElement('span');
+            left.style.cssText = 'padding:6px 10px;background:#fff;border-radius:8px;font-size:12px;color:#86868b;';
+            left.textContent = props.start_placeholder || '开始日期';
+            const sep = document.createElement('span');
+            sep.style.cssText = 'font-size:12px;color:#86868b;';
+            sep.textContent = props.separator || '至';
+            const right = document.createElement('span');
+            right.style.cssText = left.style.cssText;
+            right.textContent = props.end_placeholder || '结束日期';
+            el.appendChild(left);
+            el.appendChild(sep);
+            el.appendChild(right);
+            break;
+          }
+          case 'sortable': {
+            const tag = document.createElement('div');
+            tag.style.cssText = 'font-size:10px;color:#0071e3;font-weight:600;margin-bottom:4px;';
+            tag.textContent = 'sortable · 长按拖拽';
+            el.appendChild(tag);
+            if (node.template) el.appendChild(renderPreviewNode(node.template, pathStr + '.template'));
             break;
           }
           default: {

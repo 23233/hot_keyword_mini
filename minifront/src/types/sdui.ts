@@ -38,6 +38,8 @@ export type BlockActionType =
   | 'prepend_list'           // 向列表状态头部插入元素
   | 'remove_list_item'       // 从列表状态移除元素
   | 'update_list_item'       // 更新列表状态中指定元素
+  | 'reorder_list'           // 按 from/to 下标重排列表状态（拖拽排序）
+  | 'form_submit'            // 校验表单模型并按结果派发成功/失败链式动作
   | 'storage_set'            // 写入本地受控缓存 ($storage)
   | 'storage_get'            // 读取本地受控缓存 ($storage)
   | 'storage_remove'         // 删除本地受控缓存 ($storage)
@@ -263,6 +265,17 @@ export interface ResponseInterceptor {
   action: BlockAction
 }
 
+// 页面级状态占位：加载中 / 加载失败 / 空态。
+// 由后端协议声明后，这些占位的内容与样式无需再改前端代码；未声明时回落到客户端内置占位。
+export interface PageStatusStates {
+  // 加载中占位积木
+  loading?: BlockItem[]
+  // 加载失败占位积木（可内含重试按钮，走标准 action 派发）
+  error?: BlockItem[]
+  // 空态占位积木
+  empty?: BlockItem[]
+}
+
 // 动态页面实体传输对象
 export interface DynamicPageDTO {
   // 页面唯一标识 (如 home / detail)
@@ -293,6 +306,8 @@ export interface DynamicPageDTO {
   data_sources?: PageDataSource[]
   // 原子积木列表
   blocks: BlockItem[]
+  // 页面级状态占位（加载中 / 失败 / 空态），缺省时使用客户端内置占位
+  states?: PageStatusStates
 }
 
 // 缓存控制元数据

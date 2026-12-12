@@ -10,6 +10,8 @@ import { ensureSession, getStoredSession } from '../../utils/auth'
 import { appStore, AppStoreState } from '../../utils/appStore'
 import { contentPaddingStyle, resolvePageLayout } from '../../utils/pageLayout'
 import { setQueryStringParams, setUrlQueryParams } from '../../utils/url'
+import { countBlockNodes, createPagePerfTracker, createSetDataProbe, defaultPerfLogger, estimateJsonBytes, installSetDataProbe } from '../../utils/perfTelemetry'
+import { setStatePath } from '../../utils/statePath'
 import { AppleNavbar } from '../AppleNavbar'
 import { SafeBlockRenderer } from './BlockRenderer'
 import { PrivacyGuardModal } from './PrivacyGuardModal'
@@ -35,6 +37,9 @@ const inFlightProtocolRequests = new Map<string, Promise<PageResponseEnvelope>>(
 const prefetchedProtocolKeys = new Set<string>()
 // 记住当前租户最近主题（默认浅色 light_clean），加载期零黑屏闪烁且同样兼容深色租户
 let lastKnownTenantTheme = 'light_clean'
+// 页面渲染性能采集器（进程级共享）：按 页面#修订号 去重，默认 20% 稳定采样，
+// 生产写入微信实时日志，后续据此评估 setData 规模与首屏渲染耗时。
+const pagePerfTracker = createPagePerfTracker({ logger: defaultPerfLogger, sampleRate: 0.2 })
 
 function getCachedPageData(cacheKey: string): Record<string, any> | null {
   const entry = pageDataCache.get(cacheKey)
@@ -283,14 +288,23 @@ interface SDUIPageContainerProps {
   shareBasePath?: string
   // 朋友圈默认 query；默认携带 page_id。
   defaultTimelineQuery?: string
+  // 离线静态协议信封：开发者工具验收或本地预览注入后不再发起网络请求。
+  staticEnvelope?: PageResponseEnvelope
+  // 静态信封配套的页面初始 $state（仅本地预览使用，不影响线上协议）。
+  staticState?: Record<string, any>
 }
 
 export default function SDUIPageContainer({
   pageId: pageIdOverride,
   defaultTitle = '',
   shareBasePath,
-  defaultTimelineQuery
+  defaultTimelineQuery,
+  staticEnvelope,
+  staticState
 }: SDUIPageContainerProps) {
+  // 静态信封以 ref 恒定保存：供拉取函数与副作用判断，不参与依赖数组
+  const staticEnvelopeRef = useRef<PageResponseEnvelope | undefined>(staticEnvelope)
+  staticEnvelopeRef.current = staticEnvelope
   // 首次挂载提前锁定当前页路由参数（自动安全解码 URL 百分号编码），用于首帧同步命中 SWR 缓存消除骨架屏闪烁
   const router = useRouter()
   const lockedRouterParamsRef = useRef<Record<string, any> | null>(null)
@@ -311,26 +325,37 @@ export default function SDUIPageContainer({
   const initialCachedDataRef = useRef<Record<string, any> | undefined>(undefined)
   if (initialCachedRef.current === undefined) {
     const rawCached = getCachedPageEnvelope(initialCacheKey)
-    initialCachedRef.current = rawCached && (!rawCached.page?.require_auth || Boolean(getStoredSession()?.access_token))
-      ? rawCached
-      : null
+    initialCachedRef.current = staticEnvelopeRef.current || (
+      rawCached && (!rawCached.page?.require_auth || Boolean(getStoredSession()?.access_token))
+        ? rawCached
+        : null
+    )
     initialCachedDataRef.current = initialCachedRef.current
-      ? (getCachedPageData(initialCacheKey) || {})
+      ? (staticEnvelopeRef.current ? {} : (getCachedPageData(initialCacheKey) || {}))
       : {}
   }
   // 标记首帧是否已同步完成缓存水合，避免首次 useEffect 重复触发全页 setData 重绘
   const hydratedFirstFrameRef = useRef<boolean>(Boolean(initialCachedRef.current))
+  // 协议加载计时锚点：用于采样网络耗时与是否命中进程缓存
+  const protocolFromCacheRef = useRef<boolean>(Boolean(initialCachedRef.current))
+  const protocolNetworkMsRef = useRef<number>(0)
+  // 数据源批量拉取计时锚点
+  const dataSourceStartedAtRef = useRef<number>(0)
 
   // 当前动态承载页统一响应信封（命中进程缓存时首帧 0ms 同步渲染真实内容与 TabBar）
   const [envelope, setEnvelope] = useState<PageResponseEnvelope | null>(initialCachedRef.current)
+  // 本次协议渲染起点：随 envelope / 页面变化重新计时，供提交耗时采样使用（避免在渲染期写 ref）
+  const renderStartedAt = useMemo(() => Date.now(), [envelope, pageId])
   // 加载中状态
   const [loading, setLoading] = useState<boolean>(!initialCachedRef.current)
   // 错误提示文案
   const [errorMsg, setErrorMsg] = useState<string>('')
   // 是否需要登录授权阻断
   const [authRequired, setAuthRequired] = useState<boolean>(false)
-  // 页面响应式状态空间 ($state.* 真实闭环)
-  const [pageState, setPageState] = useState<Record<string, any>>({})
+  // 页面响应式状态空间 ($state.* 真实闭环)；静态信封可注入初始状态用于本地预览
+  const [pageState, setPageState] = useState<Record<string, any>>(() =>
+    staticEnvelopeRef.current ? { ...(staticState || {}) } : {}
+  )
   // 页面声明式数据源结果空间 ($data.*)，命中缓存时首帧直出历史数据消除布局跳动
   const [dataSourceValues, setDataSourceValues] = useState<Record<string, any>>(initialCachedDataRef.current || {})
   // 跨页全局响应式状态快照 ($app.*)
@@ -405,6 +430,12 @@ export default function SDUIPageContainer({
     }))
   }, [])
 
+  // 嵌套状态路径更新方法（表单/日期区间等 a.b.c 绑定）
+  // 走函数式更新，保证同帧内连续写两个字段时不会互相覆盖。
+  const updateStatePath = useCallback((path: string, value: any) => {
+    setPageState((prev) => setStatePath(prev, path, value))
+  }, [])
+
   // 页面声明式数据源原地更新方法 (支持 request_data save_to_data 刷新 $data.*)
   const updateDataSource = useCallback((key: string, value: any) => {
     setDataSourceValues((prev) => ({
@@ -437,6 +468,9 @@ export default function SDUIPageContainer({
   const blockStatesRef = useRef<Record<string, string>>(blockStates)
   blockStatesRef.current = blockStates
   const mergedPageDataRef = useRef<Record<string, any>>({})
+  // 最新协议引用：供动作派发读取，保证 handleBlockAction 引用稳定（memo 化积木不再因它重渲染）
+  const envelopeRef = useRef<PageResponseEnvelope | null>(envelope)
+  envelopeRef.current = envelope
 
   // 只读运行环境快照 ($env)
   const envSnapshot = useMemo(() => getReadonlyEnvSnapshot(), [])
@@ -459,6 +493,8 @@ export default function SDUIPageContainer({
     if (sources.length === 0) return
 
     const epoch = ++dataFetchEpochRef.current
+    // 性能采样：记录本批数据源拉取起点
+    dataSourceStartedAtRef.current = Date.now()
     const interceptors: ResponseInterceptor[] = Array.isArray(env?.response_interceptors)
       ? env.response_interceptors
       : []
@@ -580,11 +616,30 @@ export default function SDUIPageContainer({
         await Promise.all(allowedGated.map((ds) => runSingleSource(ds, wave2Ctx)))
       }
     }
+
+    // 性能采样：本批数据源回写规模与总耗时（含门控二波），用于评估 setData 压力。
+    // 先判定是否采样，命中后才做数据体序列化，避免未采样页面白付序列化成本。
+    if (!unmountedRef.current && dataFetchEpochRef.current === epoch) {
+      const revision = Number(env?.page?.revision) || 0
+      if (pagePerfTracker.shouldReportDataSources(pageId, revision)) {
+        pagePerfTracker.reportDataSources({
+          pageId,
+          revision,
+          sourceCount: sources.length,
+          payloadBytes: estimateJsonBytes(wave1Data),
+          totalMs: Math.max(0, Date.now() - dataSourceStartedAtRef.current)
+        })
+      }
+    }
   }, [envSnapshot, pageId, routerParams, setBlockState, updateDataSource, updateState])
 
   // 拉取服务端动态页面协议（支持 SWR 进程缓存瞬开 + 后台无感热更）
   const fetchPageProtocol = useCallback(async (forceRefresh = false) => {
+    // 静态信封（本地预览/验收）不发起任何网络请求，交互仍由完整运行时处理
+    if (staticEnvelopeRef.current) return
     const protocolEpoch = ++protocolEpochRef.current
+    // 性能采样：记录本次协议加载起点
+    const perfStartedAt = Date.now()
     // 重拉协议前递增数据源世代号，避免旧请求回写污染
     dataFetchEpochRef.current += 1
     const isInitialHydratedSWR = !forceRefresh && hydratedFirstFrameRef.current
@@ -618,6 +673,7 @@ export default function SDUIPageContainer({
 
     let servedFromCache = false
     const canServeCached = Boolean(cachedEnv) && (!cachedEnv?.page?.require_auth || Boolean(getStoredSession()?.access_token))
+    protocolFromCacheRef.current = canServeCached
     if (canServeCached && cachedEnv) {
       // 命中有效协议缓存：0ms 保持首帧已呈现内容不重绘，静默在后台刷新最新数据源与协议版本
       servedFromCache = true
@@ -651,6 +707,8 @@ export default function SDUIPageContainer({
         if (unmountedRef.current || protocolEpochRef.current !== protocolEpoch) return
         if (!session) {
           setAuthRequired(true)
+          // 该信封来自网络，采样标记必须同步为「非缓存」
+          protocolFromCacheRef.current = false
           setEnvelope(res)
           return
         }
@@ -666,6 +724,10 @@ export default function SDUIPageContainer({
         }
       }
 
+      // 性能采样：协议网络往返耗时（含必要的登录态重试）
+      protocolNetworkMsRef.current = Math.max(0, Date.now() - perfStartedAt)
+      // 接下来要应用的协议来自网络：SWR 后台热更后不能再沿用「命中缓存」标记，否则采样统计会低估网络耗时
+      protocolFromCacheRef.current = false
       const finalCacheKey = buildProtocolCacheKey(pageId, queryStr)
       setCachedPageEnvelope(finalCacheKey, res)
       prefetchSiblingTabProtocols(res, pageId)
@@ -711,8 +773,54 @@ export default function SDUIPageContainer({
   }, [fetchOnLoadDataSources, pageId, routerParams])
 
   useEffect(() => {
+    if (staticEnvelopeRef.current) return
     fetchPageProtocol()
   }, [fetchPageProtocol])
+
+  // 首帧渲染性能采样：协议版本变化时上报一次（采集器内部再按采样率与 页面#修订号 去重）。
+  // 整树遍历与整包序列化放进 collect 惰性执行，未命中采样时不付出这部分首屏成本。
+  useEffect(() => {
+    if (!envelope?.page) return
+    const pageMeta: any = envelope.page
+    pagePerfTracker.reportPageLazy(
+      {
+        pageId,
+        revision: Number(pageMeta.revision) || 0,
+        fromCache: protocolFromCacheRef.current,
+        networkMs: protocolNetworkMsRef.current,
+        renderMs: Math.max(0, Date.now() - renderStartedAt)
+      },
+      () => ({
+        blockCount: Array.isArray(pageMeta.blocks) ? pageMeta.blocks.length : 0,
+        nodeCount: countBlockNodes(pageMeta.blocks),
+        dataSourceCount: Array.isArray(pageMeta.data_sources) ? pageMeta.data_sources.length : 0,
+        envelopeBytes: estimateJsonBytes(envelope)
+      })
+    )
+  }, [envelope, pageId, renderStartedAt])
+
+  // setData 桥接计量：探针自身按采样率决定是否启用，未命中采样的会话完全不包裹 setData，
+  // 因此这里可以无条件安装。这是「长期性能分析机制」的核心指标——协议层再怎么优化，
+  // 也看不到客户端提交后产生的 key 数与字节数；有了它，后端调整后能直接从线上日志验证收益。
+  useEffect(() => {
+    const revision = Number(envelope?.page?.revision) || 0
+    if (!revision) return
+    const currentPage: any = (Taro.getCurrentInstance() as any)?.page
+    if (!currentPage) return
+    const probe = createSetDataProbe({ logger: defaultPerfLogger, pageId, revision, sampleRate: 0.2 })
+    const uninstall = installSetDataProbe(currentPage, probe)
+    if (!probe.enabled) {
+      uninstall()
+      return
+    }
+    // 兜底定时上报：低频交互页面单次访问可能凑不满整个窗口，5 秒落一次避免数据丢失
+    const timer = setInterval(() => probe.flush(), 5000)
+    return () => {
+      clearInterval(timer)
+      probe.dispose()
+      uninstall()
+    }
+  }, [envelope, pageId])
 
   // 微信好友分享配置 (从页面下发协议中动态读取)
   useShareAppMessage(() => {
@@ -818,29 +926,32 @@ export default function SDUIPageContainer({
   fetchPageProtocolRef.current = fetchPageProtocol
 
   // 处理积木交互点击 (通过 Ref 读取最新 pageState / blockStates / mergedPageData，消除异步过期闭包脏读)
-  const handleBlockAction = (action?: any, extraContext?: Record<string, any>) => {
+  // 必须保持引用稳定：积木渲染器已 memo 化，本回调若每次重建会让所有积木重新 diff。
+  const handleBlockAction = useCallback((action?: any, extraContext?: Record<string, any>) => {
+    const currentEnvelope = envelopeRef.current
     dispatchAction(action, {
       refresh: () => fetchPageProtocol(true),
-      entity: envelope?.data,
+      entity: currentEnvelope?.data,
       data: mergedPageDataRef.current,
       app: appStore.getSnapshot(),
       env: envSnapshot,
       $env: envSnapshot,
       storage: storageSnapshotRef.current,
       $storage: storageSnapshotRef.current,
-      page: envelope?.page,
+      page: currentEnvelope?.page,
       query: routerParams,
       state: pageStateRef.current,
       updateState,
+      updateStatePath,
       updateDataSource,
       blockStates: blockStatesRef.current,
-      capabilities: envelope?.capabilities_required || [],
-      viewer: envelope?.viewer || {},
-      responseInterceptors: envelope?.response_interceptors || [],
+      capabilities: currentEnvelope?.capabilities_required || [],
+      viewer: currentEnvelope?.viewer || {},
+      responseInterceptors: currentEnvelope?.response_interceptors || [],
       setBlockState,
       ...extraContext
     })
-  }
+  }, [envSnapshot, fetchPageProtocol, routerParams, setBlockState, updateDataSource, updateState, updateStatePath])
 
   // 触发登录重试
   const handleLoginRetry = async () => {
@@ -883,6 +994,7 @@ export default function SDUIPageContainer({
     query: routerParams,
     state: pageState,
     updateState,
+    updateStatePath,
     updateDataSource,
     blockStates,
     responseInterceptors: envelope?.response_interceptors || [],
@@ -904,6 +1016,7 @@ export default function SDUIPageContainer({
     routerParams,
     pageState,
     updateState,
+    updateStatePath,
     updateDataSource,
     blockStates,
     cosCdnUrl,
@@ -962,6 +1075,29 @@ export default function SDUIPageContainer({
     Taro.reLaunch({ url: '/pages/index/index' })
   }, [shareGuard, handleLoginRetry])
 
+  // 页面级状态占位：协议声明了就用协议积木，未声明才回落到内置占位。
+  // 这样骨架的品牌样式、错误文案、空态引导都能由后端发布调整，不需要重新提审前端。
+  const statusStates: any = (envelope?.page as any)?.states || null
+  const renderStatusBlocks = useCallback((raw: unknown) => {
+    if (!Array.isArray(raw) || raw.length === 0) return null
+    return (
+      <>
+        {raw.map((item: any, idx: number) => (
+          <SafeBlockRenderer
+            key={item?.id || `status_${idx}`}
+            block={item}
+            onAction={handleBlockAction}
+            context={blockContext}
+            resetKey={boundaryResetKey}
+          />
+        ))}
+      </>
+    )
+  }, [handleBlockAction, blockContext, boundaryResetKey])
+  const loadingStateNode = renderStatusBlocks(statusStates?.loading)
+  const errorStateNode = renderStatusBlocks(statusStates?.error)
+  const emptyStateNode = renderStatusBlocks(statusStates?.empty)
+
   return (
     <View className={themeClass} style={{ ...themeTokenStyle, ['--sdui-font-scale' as any]: String(fontScale) }}>
       <PageMeta pageStyle={overlayOpen ? 'overflow: hidden;' : ''} />
@@ -987,13 +1123,15 @@ export default function SDUIPageContainer({
           marginRight: pageLayout.contentMaxWidth > 0 ? 'auto' : undefined
         }}
       >
-        {/* 1. 加载中骨架占位 */}
+        {/* 1. 加载中占位：优先使用协议声明，未声明时回落到内置骨架 */}
         {loading && (
-          <View className="sdui-loading-skeleton">
-            <View className="skeleton-hero" />
-            <View className="skeleton-card" />
-            <View className="skeleton-btn" />
-          </View>
+          loadingStateNode || (
+            <View className="sdui-loading-skeleton">
+              <View className="skeleton-hero" />
+              <View className="skeleton-card" />
+              <View className="skeleton-btn" />
+            </View>
+          )
         )}
 
         {/* 2. 分享落地访问拦截提示 */}
@@ -1020,16 +1158,18 @@ export default function SDUIPageContainer({
           </View>
         )}
 
-        {/* 4. 网络错误提示与重试 */}
+        {/* 4. 网络错误提示与重试：优先使用协议声明，未声明时回落到内置面板 */}
         {!loading && !shareGuard && !authRequired && errorMsg && (
-          <View className="sdui-error-panel">
-            <Text className="error-emoji">⚠️</Text>
-            <Text className="error-title">页面加载失败</Text>
-            <Text className="error-desc">{errorMsg}</Text>
-            <View className="retry-btn" onClick={() => fetchPageProtocol(true)}>
-              <Text>重新加载</Text>
+          errorStateNode || (
+            <View className="sdui-error-panel">
+              <Text className="error-emoji">⚠️</Text>
+              <Text className="error-title">页面加载失败</Text>
+              <Text className="error-desc">{errorMsg}</Text>
+              <View className="retry-btn" onClick={() => fetchPageProtocol(true)}>
+                <Text>重新加载</Text>
+              </View>
             </View>
-          </View>
+          )
         )}
 
         {/* 5. 文档流积木列表渲染 */}
@@ -1047,13 +1187,15 @@ export default function SDUIPageContainer({
           </View>
         )}
 
-        {/* 6. 暂无积木空态 */}
+        {/* 6. 空态：优先使用协议声明，未声明时回落到内置面板 */}
         {!loading && !shareGuard && !authRequired && !errorMsg && effectiveBlocks.length === 0 && (
-          <View className="sdui-empty-panel">
-            <Text className="empty-emoji">📭</Text>
-            <Text className="empty-title">页面暂未配置内容</Text>
-            <Text className="empty-desc">该页面暂无积木组件，请在管理后台进行配置</Text>
-          </View>
+          emptyStateNode || (
+            <View className="sdui-empty-panel">
+              <Text className="empty-emoji">📭</Text>
+              <Text className="empty-title">页面暂未配置内容</Text>
+              <Text className="empty-desc">该页面暂无积木组件，请在管理后台进行配置</Text>
+            </View>
+          )
         )}
       </View>
 

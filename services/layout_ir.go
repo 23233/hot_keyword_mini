@@ -1284,6 +1284,42 @@ func CalculateAdaptiveBlockHeight(block *models.BlockItem, props map[string]inte
 		return 220, "wechat_canvas_stub"
 	case "chart":
 		return 240, "wechat_canvas_chart_stub"
+	case "markdown":
+		// Markdown 按正文长度粗估行数，与 text 保持同一套换算口径
+		content, _ := props["content"].(string)
+		if content == "" {
+			content, _ = props["text"].(string)
+		}
+		if content == "" {
+			content, _ = props["source"].(string)
+		}
+		if content == "" {
+			return 32, ""
+		}
+		charsPerLine := contentWidth / 15
+		if charsPerLine < 10 {
+			charsPerLine = 10
+		}
+		lineCount := (len([]rune(content)) + charsPerLine - 1) / charsPerLine
+		if lineCount < 1 {
+			lineCount = 1
+		}
+		return lineCount*24 + 8, ""
+	case "form":
+		return 240, ""
+	case "field":
+		return 88, ""
+	case "masonry":
+		// 瀑布流高度由列内条目决定，骨架期给一个双列两行的保守占位
+		return 360, ""
+	case "sticky_group":
+		return 400, ""
+	case "date_range":
+		return 48, ""
+	case "sortable":
+		return 300, ""
+	case "progress":
+		return 24, ""
 	default:
 		return 64, ""
 	}

@@ -8,6 +8,9 @@ import { getBaseUrl, resolveRemoteUrl } from '../config/env'
 import { applyPipes, evaluatePipeExpression } from './pipes'
 import { appStore } from './appStore'
 import { audioPlayer } from './audioPlayer'
+import { getStatePath, isUnsafeStatePath, setStatePath, setStatePaths, splitStatePath } from './statePath'
+import { getFormValue, normalizeFieldRules, validateFormFields } from './formRules'
+import { moveItem } from './sortable'
 
 // 全局 Loading 引用计数：防止并发 hideLoading 误杀 Taro.showToast
 let activeLoadingCount = 0
@@ -200,6 +203,8 @@ export interface ActionContext {
   state?: Record<string, any>
   // 响应式状态更新回调 (触发 React 页面重新渲染)
   updateState?: (key: string, value: any) => void
+  // 嵌套状态路径更新回调（表单/日期区间等 `a.b.c` 绑定使用），缺失时回落到 updateState
+  updateStatePath?: (path: string, value: any) => void
   // 页面声明式数据源原地更新回调 ($data.* 刷新)
   updateDataSource?: (key: string, value: any) => void
   // 请求动作关联 block 的状态切换
@@ -531,11 +536,29 @@ function resolveActionPayload(payload: Record<string, any>, context?: ActionCont
   Object.keys(payload || {}).forEach((key) => {
     // 阻断原型污染：危险键直接丢弃
     if (UNSAFE_PROTO_KEYS.has(key)) return
-    resolved[key] = key === 'on_success' || key === 'on_error' || key === 'on_accept' || key === 'on_reject' || key === 'on_complete' || key === 'fallback_action' || key === 'endpoint'
+    resolved[key] = key === 'on_success' || key === 'on_error' || key === 'on_accept' || key === 'on_reject' || key === 'on_complete' || key === 'on_valid' || key === 'on_invalid' || key === 'fallback_action' || key === 'endpoint'
       ? payload[key]
       : resolveObjectBindings(payload[key], context)
   })
   return resolved
+}
+
+/**
+ * 统一写入页面状态并同步动作上下文
+ * 嵌套路径（如 form.user.name）优先走 updateStatePath，避免顶层 updateState 覆盖父对象；
+ * 返回值是最新状态快照，供级联动作立即读取。
+ */
+function writeActionState(context: ActionContext | undefined, key: string, value: any): Record<string, any> {
+  const segments = splitStatePath(key)
+  if (segments.length === 0) return context?.state || {}
+  const nextState = setStatePath(context?.state || {}, key, value)
+  if (context) context.state = nextState
+  if (segments.length > 1 && context?.updateStatePath) {
+    context.updateStatePath(key, value)
+  } else {
+    context?.updateState?.(key, value)
+  }
+  return nextState
 }
 
 // 属于嵌套子积木/插槽/动作的结构键：跳过提前绑定求值，交由子积木或触发时解析
@@ -544,6 +567,12 @@ const STRUCTURAL_PROP_KEYS = new Set([
   'blocks',
   'template',
   'empty_node',
+  // 模板型 props：内部绑定必须在各自循环/字段作用域内求值，父容器不得提前消费
+  'start_template',
+  'end_template',
+  'header_template',
+  'item_template',
+  'label_template',
   'loading',
   'empty',
   'error',
@@ -611,6 +640,25 @@ export function resolveRepeatMaxItems(rawMax: unknown): number {
 export function capRepeatItems<T>(items: T[], max = MAX_REPEAT_ITEMS): T[] {
   const safeMax = resolveRepeatMaxItems(max)
   return Array.isArray(items) && items.length > safeMax ? items.slice(0, safeMax) : items
+}
+
+/**
+ * 解析协议里的真假标志（has_more / show_footer 等）。
+ * 模板绑定可能产出布尔、数字或字符串，直接 Boolean() 会把 "false" 误判为真，
+ * 因此只认白名单里的真值写法，其余按 fallback 处理。
+ */
+export function resolveBooleanFlag(value: unknown, fallback = false): boolean {
+  if (value === undefined || value === null) return fallback
+  if (typeof value === 'boolean') return value
+  if (typeof value === 'number') return Number.isFinite(value) ? value !== 0 : fallback
+  if (typeof value === 'string') {
+    const normalized = value.trim().toLowerCase()
+    if (!normalized) return fallback
+    if (normalized === 'true' || normalized === '1' || normalized === 'yes' || normalized === 'on') return true
+    if (normalized === 'false' || normalized === '0' || normalized === 'no' || normalized === 'off') return false
+    return fallback
+  }
+  return Boolean(value)
 }
 
 /** 合并分页追加列表；当提供 dedupeKey 时按该字段去重并保持原有顺序。 */
@@ -1195,11 +1243,15 @@ export async function dispatchAction(action?: BlockAction | BlockAction[], conte
     case 'set_state': {
       const stateKey = String(payload.key || payload.name || payload.target || '').trim()
       const stateVal = payload.value !== undefined ? payload.value : payload.val
-      if (stateKey && !UNSAFE_PROTO_KEYS.has(stateKey)) {
+      const segments = splitStatePath(stateKey)
+      if (segments.length > 0) {
         if (context) {
-          context.state = { ...(context.state || {}), [stateKey]: stateVal }
+          context.state = setStatePath(context.state || {}, stateKey, stateVal)
         }
-        if (context?.updateState) {
+        // 嵌套路径必须整体回写父对象，避免顶层 updateState 覆盖同级字段
+        if (context?.updateStatePath && segments.length > 1) {
+          context.updateStatePath(stateKey, stateVal)
+        } else if (context?.updateState) {
           context.updateState(stateKey, stateVal)
         }
         actionResult = { key: stateKey, value: stateVal }
@@ -1210,13 +1262,16 @@ export async function dispatchAction(action?: BlockAction | BlockAction[], conte
     // 页面响应式状态反转/折叠切换
     case 'toggle_state': {
       const stateKey = String(payload.key || payload.name || payload.target || '').trim()
-      if (stateKey && !UNSAFE_PROTO_KEYS.has(stateKey)) {
-        const curr = context?.state?.[stateKey]
+      const segments = splitStatePath(stateKey)
+      if (segments.length > 0) {
+        const curr = getStatePath(context?.state, stateKey)
         const toggled = !curr
         if (context) {
-          context.state = { ...(context.state || {}), [stateKey]: toggled }
+          context.state = setStatePath(context.state || {}, stateKey, toggled)
         }
-        if (context?.updateState) {
+        if (context?.updateStatePath && segments.length > 1) {
+          context.updateStatePath(stateKey, toggled)
+        } else if (context?.updateState) {
           context.updateState(stateKey, toggled)
         }
         actionResult = { key: stateKey, value: toggled }
@@ -1283,14 +1338,21 @@ export async function dispatchAction(action?: BlockAction | BlockAction[], conte
     case 'batch_state': {
       const updates = payload.states || payload.values || payload.updates || {}
       if (updates && typeof updates === 'object' && !Array.isArray(updates)) {
-        const nextState = { ...(context?.state || {}) }
+        const safeUpdates: Record<string, any> = {}
         for (const [k, val] of Object.entries(updates)) {
-          if (!k || UNSAFE_PROTO_KEYS.has(k)) continue
-          nextState[k] = val
-          context?.updateState?.(k, val)
+          if (!k || isUnsafeStatePath(k)) continue
+          safeUpdates[k] = val
         }
-        if (context) context.state = nextState
-        actionResult = updates
+        if (Object.keys(safeUpdates).length > 0) {
+          const nextState = setStatePaths(context?.state || {}, safeUpdates)
+          for (const [k, val] of Object.entries(safeUpdates)) {
+            const nested = splitStatePath(k).length > 1
+            if (nested && context?.updateStatePath) context.updateStatePath(k, val)
+            else context?.updateState?.(k, val)
+          }
+          if (context) context.state = nextState
+          actionResult = safeUpdates
+        }
       }
       break
     }
@@ -1385,6 +1447,55 @@ export async function dispatchAction(action?: BlockAction | BlockAction[], conte
         if (context) context.state = { ...(context.state || {}), [listKey]: next }
         context?.updateState?.(listKey, next)
         actionResult = { key: listKey, count: next.length }
+      }
+      break
+    }
+
+    // 状态数组重排：拖拽排序与上下移动共用，from/to 越界自动收敛，不改入参
+    case 'reorder_list': {
+      const listKey = String(payload.key || payload.state_key || '').trim()
+      const source = getStatePath(context?.state, listKey)
+      if (listKey && Array.isArray(source)) {
+        const from = Number(payload.from)
+        const to = Number(payload.to)
+        const next = moveItem(source, from, to)
+        writeActionState(context, listKey, next)
+        actionResult = { key: listKey, from, to, count: next.length, changed: next !== source }
+      }
+      break
+    }
+
+    // 表单校验：读取 $state 中的表单模型，写回错误字典与有效标记，再按结果派发后续动作
+    case 'form_submit': {
+      const stateKey = String(payload.state_key || payload.source || 'form').trim()
+      const rules = normalizeFieldRules(payload.rules)
+      const model = getFormValue(context?.state || {}, stateKey)
+      const values = model && typeof model === 'object' && !Array.isArray(model) ? model : {}
+      const validation = validateFormFields(rules, values)
+      const errorsKey = String(payload.errors_key || `${stateKey.replace(/\./g, '_')}_errors`)
+      const validKey = String(payload.valid_key || `${stateKey.replace(/\./g, '_')}_valid`)
+      const nextState = setStatePaths(context?.state || {}, {
+        [errorsKey]: validation.errors,
+        [validKey]: validation.valid
+      })
+      if (context) context.state = nextState
+      if (context?.updateStatePath) {
+        context.updateStatePath(errorsKey, validation.errors)
+        context.updateStatePath(validKey, validation.valid)
+      } else {
+        context?.updateState?.(errorsKey, validation.errors)
+        context?.updateState?.(validKey, validation.valid)
+      }
+      actionResult = {
+        valid: validation.valid,
+        errors: validation.errors,
+        list: validation.list,
+        values,
+        state_key: stateKey
+      }
+      const chainAction = validation.valid ? payload.on_valid : payload.on_invalid
+      if (chainAction) {
+        await dispatchAction(chainAction, nextDepthContext({ result: actionResult }))
       }
       break
     }
@@ -1786,11 +1897,13 @@ export async function dispatchAction(action?: BlockAction | BlockAction[], conte
         // 智能提取请求体: 优先读取 payload.body、payload.payload 或 payload.data; 若未显式包裹，则提取 payload 顶层业务参数
         let rawBody = payload.body ?? payload.payload ?? payload.data
         if (!rawBody || (typeof rawBody === 'object' && Object.keys(rawBody).length === 0)) {
+          // max_items 是纯客户端分页控制键（append 累积上限），不参与业务请求体透传：
+          // 若确实需要向后端发送同名字段，请显式写入 payload.body —— 隐式透传会把控制键误发给服务端。
           const reservedKeys = new Set([
             'endpoint', 'url', 'method', 'idempotency_key', 'timeout_ms', 'timeout',
             'target', 'response', 'on_success', 'on_error', 'path_params', 'query', 'headers',
             'body', 'payload', 'data', 'require_auth', 'save_as', 'save_to_data', 'data_path', 'silent', 'silent_busy',
-            'append', 'append_field', 'dedupe_key'
+            'append', 'append_field', 'dedupe_key', 'max_items'
           ])
           const extracted: Record<string, any> = {}
           for (const [k, v] of Object.entries(payload)) {
@@ -1900,6 +2013,10 @@ export async function dispatchAction(action?: BlockAction | BlockAction[], conte
             const appendMode = Boolean(payload.response?.append ?? payload.append)
             const appendField = String(payload.response?.append_field || payload.append_field || '').trim()
             const dedupeKey = String(payload.response?.dedupe_key || payload.dedupe_key || '').trim()
+            // 追加合并条数上限：无限翻页会把 $data 撑到小程序 setData 体积上限（硬上限 1MB），
+            // 显式声明 max_items 时生效；未声明则保持原行为，渲染侧由 capRepeatItems 兜住
+            const rawMaxItems = Number(payload.response?.max_items ?? payload.max_items)
+            const maxItems = Number.isFinite(rawMaxItems) && rawMaxItems > 0 ? Math.floor(rawMaxItems) : 0
             let nextDataValue = extractedData
             if (appendMode) {
               const prevData = context.data?.[saveToData]
@@ -1908,18 +2025,23 @@ export async function dispatchAction(action?: BlockAction | BlockAction[], conte
                   const prevArr = Array.isArray(prevData?.[appendField]) ? prevData[appendField] : []
                   const nextArr = Array.isArray(extractedData[appendField]) ? extractedData[appendField] : []
                   const mergedArr = mergeAppendedItems(prevArr, nextArr, dedupeKey)
+                  const cappedArr = maxItems > 0 ? mergedArr.slice(0, maxItems) : mergedArr
                   const hasLoadedCount = Object.prototype.hasOwnProperty.call(extractedData, 'loaded_count') ||
                     Boolean(prevData && typeof prevData === 'object' && Object.prototype.hasOwnProperty.call(prevData, 'loaded_count'))
                   nextDataValue = {
                     ...(prevData && typeof prevData === 'object' && !Array.isArray(prevData) ? prevData : {}),
                     ...extractedData,
-                    [appendField]: mergedArr,
-                    ...(hasLoadedCount ? { loaded_count: mergedArr.length } : {})
+                    [appendField]: cappedArr,
+                    ...(hasLoadedCount ? { loaded_count: cappedArr.length } : {}),
+                    // 达到累积上限后必须同步关闭 has_more：否则按钮仍显示「加载更多」，
+                    // 点击追加又被截回同样长度，用户看到的是原地空转。
+                    ...(maxItems > 0 && mergedArr.length > cappedArr.length ? { has_more: false } : {})
                   }
                 }
               } else if (Array.isArray(extractedData)) {
                 const prevArr = Array.isArray(prevData) ? prevData : []
-                nextDataValue = mergeAppendedItems(prevArr, extractedData, dedupeKey)
+                const mergedArr = mergeAppendedItems(prevArr, extractedData, dedupeKey)
+                nextDataValue = maxItems > 0 ? mergedArr.slice(0, maxItems) : mergedArr
               }
             }
             context.data = { ...(context.data || {}), [saveToData]: nextDataValue }

@@ -15,24 +15,46 @@ import {
   Picker,
   Button,
   Canvas,
-  RootPortal
+  RootPortal,
+  RichText,
+  Progress
 } from '@tarojs/components'
 import Taro from '@tarojs/taro'
 import { BlockItem, BlockAction } from '../../types/sdui'
-import { capRepeatItems, resolveBindingValue, resolveRepeatMaxItems } from '../../utils/action'
+import { capRepeatItems, resolveBindingValue, resolveBooleanFlag, resolveRepeatMaxItems } from '../../utils/action'
 import {
-  computeVirtualWindow,
   DEFAULT_LOAD_MORE_THRESHOLD,
   DEFAULT_VIRTUAL_ITEM_HEIGHT_RPX,
   DEFAULT_VIRTUAL_OVERSCAN,
+  buildHeightPrefix,
+  buildItemHeights,
+  computeAnchoredScrollTop,
+  computeVariableWindow,
+  findIndexByOffset,
   parseLengthToPx,
   resolveVirtualMaxItems,
-  shouldTriggerVirtualLoadMore
+  shouldTriggerVirtualLoadMore,
+  VirtualHeightSpec
 } from '../../utils/virtualList'
 import { evaluateCondition } from '../../utils/condition'
 import { resolveRemoteUrl } from '../../config/env'
 import { resolveNodeStyle } from './twEngine'
 import { resolvePendingPrivacy } from './PrivacyGuardModal'
+import { parseMarkdown } from '../../utils/markdown'
+import { computeMasonryLayout, normalizeColumnCount } from '../../utils/masonry'
+import {
+  DEFAULT_DOUBLE_TAP_INTERVAL_MS,
+  DEFAULT_DOUBLE_TAP_MAX_DISTANCE_PX,
+  DEFAULT_SWIPE_MAX_DURATION_MS,
+  DEFAULT_SWIPE_MAX_VERTICAL_RATIO,
+  DEFAULT_SWIPE_MIN_DISTANCE_PX,
+  createDoubleTapTracker,
+  detectSwipe
+} from '../../utils/gesture'
+import { clampDateRange, resolveDateRangeLimits } from '../../utils/dateRange'
+import { computeLongPressDragState, moveItem } from '../../utils/sortable'
+import { FormFieldRule, getFormValue, normalizeFieldRules, validateFormFields } from '../../utils/formRules'
+import { getStatePath, setStatePath, setStatePaths, splitStatePath } from '../../utils/statePath'
 
 /** 将动态属性安全清洗为有限数值，杜绝 NaN / Infinity 传入小程序原生组件 */
 export function toFiniteNumber(raw: any, fallback: number, min?: number): number {
@@ -105,6 +127,193 @@ function getChildren(block: BlockItem): BlockItem[] {
   return Array.isArray(block.children) ? block.children : []
 }
 
+/** 解析列表型绑定：数组直接使用，字符串按 $data/$state 等作用域求值，其余回退空数组 */
+function resolveListBinding(raw: any, context?: Record<string, any>): any[] {
+  const resolved = Array.isArray(raw) ? raw : (typeof raw === 'string' ? resolveBindingValue(raw, context) : [])
+  return Array.isArray(resolved) ? resolved : []
+}
+
+/** 读取 $state 点号路径，并兼容历史扁平键 */
+function readBoundState(context: Record<string, any> | undefined, key: string): any {
+  if (!key) return undefined
+  const value = getStatePath(context?.state, key)
+  if (value !== undefined) return value
+  return context?.state && Object.prototype.hasOwnProperty.call(context.state, key) ? context.state[key] : undefined
+}
+
+/**
+ * 写入单个状态路径，返回最新状态快照。
+ * 不回写 context.state：上下文是渲染期只读快照，状态一律经 updateState/updateStatePath
+ * 提交给页面容器，避免在事件期原地篡改共享对象造成状态污染。
+ */
+function writeBoundState(context: Record<string, any> | undefined, key: string, value: any): Record<string, any> {
+  const segments = splitStatePath(key)
+  if (segments.length === 0) return context?.state || {}
+  const nextState = setStatePath(context?.state || {}, key, value)
+  if (segments.length > 1 && typeof context?.updateStatePath === 'function') {
+    context.updateStatePath(key, value)
+  } else if (typeof context?.updateState === 'function') {
+    if (segments.length > 1) {
+      context.updateState(segments[0], nextState[segments[0]])
+    } else {
+      context.updateState(key, value)
+    }
+  }
+  return nextState
+}
+
+/** 批量写入多个状态路径，只复制一次状态树 */
+function writeBoundStates(
+  context: Record<string, any> | undefined,
+  updates: Record<string, any>
+): Record<string, any> {
+  const nextState = setStatePaths(context?.state || {}, updates)
+  Object.entries(updates || {}).forEach(([key, value]) => {
+    const segments = splitStatePath(key)
+    if (segments.length === 0) return
+    if (segments.length > 1 && typeof context?.updateStatePath === 'function') {
+      context.updateStatePath(key, value)
+    } else if (typeof context?.updateState === 'function') {
+      if (segments.length > 1) context.updateState(segments[0], nextState[segments[0]])
+      else context.updateState(key, value)
+    }
+  })
+  return nextState
+}
+
+/** 输入类控件统一写状态：change 阶段触发字段校验，blur 阶段触发失焦校验 */
+function commitFieldState(
+  context: Record<string, any> | undefined,
+  stateKey: string,
+  value: any,
+  phase: 'change' | 'blur'
+): Record<string, any> {
+  const nextState = stateKey ? writeBoundState(context, stateKey, value) : (context?.state || {})
+  const form = context?.__form
+  if (stateKey && form) {
+    if (phase === 'change') form.onFieldChange?.(stateKey, value, nextState)
+    else form.onFieldBlur?.(stateKey)
+  }
+  return nextState
+}
+
+/** 解析间距：显式 0 / "0" / "0rpx" / "0px" 必须返回 0，不能回落到默认间距 */
+function parseGapPx(raw: unknown, viewport: { width: number; height: number }, fallbackPx = 0): number {
+  if (raw === 0 || raw === '0' || raw === '0rpx' || raw === '0px') return 0
+  if (raw === undefined || raw === null || raw === '') return fallbackPx
+  return parseLengthToPx(raw, viewport.width, viewport.height, fallbackPx)
+}
+
+/** 提取触摸点坐标（兼容 touches / changedTouches） */
+function getTouchPoint(e: any): { x: number; y: number } | null {
+  const touch = e?.touches?.[0] || e?.changedTouches?.[0]
+  if (!touch) return null
+  const x = Number(touch.clientX ?? touch.pageX ?? touch.x)
+  const y = Number(touch.clientY ?? touch.pageY ?? touch.y)
+  return Number.isFinite(x) && Number.isFinite(y) ? { x, y } : null
+}
+
+/** 手势事件名清单：由协议 events 声明后才会绑定触摸监听 */
+const GESTURE_SWIPE_EVENTS = ['swipe_left', 'swipe_right', 'swipe_up', 'swipe_down'] as const
+
+/**
+ * 手势事件桥接
+ * 把 touchstart/touchend 采样归一为 swipe_* 与 double_tap 事件，
+ * 手势命中时吞掉随后的 tap，避免「滑一下同时触发点击」。
+ */
+function useGestureEvents(
+  block: BlockItem,
+  onAction?: PrimitiveProps['onAction']
+): {
+  onTouchStart?: (e: any) => void
+  onTouchEnd?: (e: any) => void
+  onTouchCancel?: (e: any) => void
+  consumeSuppressedTap?: () => boolean
+} | null {
+  const props = block.props || {}
+  const events = block.events || {}
+  const config = props.gesture && typeof props.gesture === 'object' ? props.gesture : {}
+  const swipeCfg = config.swipe && typeof config.swipe === 'object' ? config.swipe : {}
+  const doubleCfg = config.double_tap && typeof config.double_tap === 'object' ? config.double_tap : {}
+  const hasSwipe = GESTURE_SWIPE_EVENTS.some((name) => {
+    const value = events[name]
+    return Array.isArray(value) ? value.length > 0 : Boolean(value)
+  })
+  const hasDouble = Boolean(events.double_tap)
+  const trackerRef = useRef(
+    hasDouble
+      ? createDoubleTapTracker({
+          intervalMs: toFiniteNumber(doubleCfg.interval_ms, DEFAULT_DOUBLE_TAP_INTERVAL_MS, 0),
+          maxDistancePx: toFiniteNumber(doubleCfg.max_distance, DEFAULT_DOUBLE_TAP_MAX_DISTANCE_PX, 0)
+        })
+      : null
+  )
+  const startRef = useRef<{ x: number; y: number; at: number } | null>(null)
+  const suppressRef = useRef(false)
+
+  if (!hasSwipe && !hasDouble) return null
+
+  const onTouchStart = (e: any) => {
+    const point = getTouchPoint(e)
+    if (!point) return
+    startRef.current = { ...point, at: Date.now() }
+    suppressRef.current = false
+  }
+
+  const onTouchEnd = (e: any) => {
+    const start = startRef.current
+    startRef.current = null
+    if (!start) return
+    const point = getTouchPoint(e)
+    if (!point) return
+    const durationMs = Math.max(0, Date.now() - start.at)
+
+    // 1. 滑动优先：命中协议声明的方向事件才吞掉点击
+    if (hasSwipe) {
+      const direction = detectSwipe(
+        { startX: start.x, startY: start.y, endX: point.x, endY: point.y, durationMs },
+        {
+          minDistancePx: toFiniteNumber(swipeCfg.min_distance, DEFAULT_SWIPE_MIN_DISTANCE_PX, 1),
+          maxDurationMs: toFiniteNumber(swipeCfg.max_duration, DEFAULT_SWIPE_MAX_DURATION_MS, 1),
+          maxVerticalRatio: toFiniteNumber(swipeCfg.vertical_ratio, DEFAULT_SWIPE_MAX_VERTICAL_RATIO, 0),
+          allowVertical: Boolean(swipeCfg.vertical)
+        }
+      )
+      const eventName = direction ? `swipe_${direction}` : ''
+      if (eventName && events[eventName]) {
+        suppressRef.current = true
+        onAction?.(undefined, { __event: eventName })
+        return
+      }
+    }
+
+    // 2. 双击：第二次轻触落在时间与位置窗口内即命中
+    if (hasDouble) {
+      const maxMove = toFiniteNumber(doubleCfg.max_distance, DEFAULT_DOUBLE_TAP_MAX_DISTANCE_PX, 0)
+      const moved = Math.max(Math.abs(point.x - start.x), Math.abs(point.y - start.y))
+      if (moved <= maxMove && trackerRef.current?.tap(Date.now(), point.x, point.y)) {
+        suppressRef.current = true
+        onAction?.(undefined, { __event: 'double_tap' })
+      }
+    }
+  }
+
+  const consumeSuppressedTap = () => {
+    if (!suppressRef.current) return false
+    suppressRef.current = false
+    return true
+  }
+
+  return {
+    onTouchStart,
+    onTouchEnd,
+    onTouchCancel: () => {
+      startRef.current = null
+    },
+    consumeSuppressedTap
+  }
+}
+
 // 拦截 cover_color 中的 CSS 注入向量（url / javascript / expression / 分号 / 花括号 / @import）
 const UNSAFE_COVER_COLOR_RE = /[;{}<>]|url\s*\(|expression\s*\(|@import|javascript:/i
 
@@ -138,6 +347,8 @@ export const ViewPrimitive: React.FC<PrimitiveProps> = ({ block, onAction, conte
   const children = getChildren(block)
   const clickable = Boolean(block.action || block.events?.tap)
   const longPressable = Boolean(block.events?.longpress || props.longpress_action)
+  // 手势事件（滑动 / 双击）由协议 events 声明后启用，命中手势时吞掉随后的点击
+  const gesture = useGestureEvents(block, onAction)
 
   return (
     <View
@@ -145,10 +356,28 @@ export const ViewPrimitive: React.FC<PrimitiveProps> = ({ block, onAction, conte
       className="sdui-p sdui-p-view"
       style={style}
       hoverClass={props.hover_class ? String(props.hover_class) : undefined}
-      onTouchStart={hasPressStyle ? () => setPressed(true) : undefined}
-      onTouchEnd={hasPressStyle ? () => setPressed(false) : undefined}
-      onTouchCancel={hasPressStyle ? () => setPressed(false) : undefined}
-      onClick={clickable ? (e) => { e.stopPropagation(); onAction?.(block.action) } : undefined}
+      onTouchStart={(e) => {
+        if (hasPressStyle) setPressed(true)
+        gesture?.onTouchStart?.(e)
+      }}
+      onTouchMove={(e) => {
+        // touchmove 仅用于按键态复位判定，手势采样在 touchend 完成
+        if (!hasPressStyle) return
+        void e
+      }}
+      onTouchEnd={(e) => {
+        if (hasPressStyle) setPressed(false)
+        gesture?.onTouchEnd?.(e)
+      }}
+      onTouchCancel={(e) => {
+        if (hasPressStyle) setPressed(false)
+        gesture?.onTouchCancel?.(e)
+      }}
+      onClick={clickable ? (e) => {
+        e.stopPropagation()
+        if (gesture?.consumeSuppressedTap?.()) return
+        onAction?.(block.action)
+      } : undefined}
       onLongPress={longPressable ? (e) => { e.stopPropagation(); onAction?.(props.longpress_action, { __event: 'longpress' }) } : undefined}
     >
       {children.map((child, idx) => (
@@ -168,6 +397,7 @@ export const TextPrimitive: React.FC<PrimitiveProps> = ({ block, onAction, conte
   const textStr = rawContent === null || rawContent === undefined ? '' : String(rawContent)
   const clickable = Boolean(block.action || block.events?.tap)
   const longPressable = Boolean(block.events?.longpress || props.longpress_action)
+  const gesture = useGestureEvents(block, onAction)
 
   return (
     <Text
@@ -175,7 +405,14 @@ export const TextPrimitive: React.FC<PrimitiveProps> = ({ block, onAction, conte
       className="sdui-p sdui-p-text"
       style={style}
       userSelect={Boolean(props.user_select ?? props.selectable)}
-      onClick={clickable ? (e) => { e.stopPropagation(); onAction?.(block.action) } : undefined}
+      onTouchStart={gesture?.onTouchStart}
+      onTouchEnd={gesture?.onTouchEnd}
+      onTouchCancel={gesture?.onTouchCancel}
+      onClick={clickable ? (e) => {
+        e.stopPropagation()
+        if (gesture?.consumeSuppressedTap?.()) return
+        onAction?.(block.action)
+      } : undefined}
       onLongPress={longPressable ? (e) => { e.stopPropagation(); onAction?.(props.longpress_action, { __event: 'longpress' }) } : undefined}
     >
       {textStr}
@@ -201,8 +438,10 @@ export const ImagePrimitive: React.FC<PrimitiveProps> = ({ block, onAction, cont
   const canPreview = Boolean(props.preview) && Boolean(src) && !/^data:/i.test(src)
   const clickable = Boolean(block.action || block.events?.tap)
   const coverColor = sanitizeCoverColor(props.cover_color)
+  const gesture = useGestureEvents(block, onAction)
 
   const handleImageClick = (e: any) => {
+    if (gesture?.consumeSuppressedTap?.()) return
     if (clickable) {
       e.stopPropagation()
       onAction?.(block.action)
@@ -236,7 +475,14 @@ export const ImagePrimitive: React.FC<PrimitiveProps> = ({ block, onAction, cont
         id={block.id}
         className="sdui-p sdui-p-image sdui-p-image-fallback"
         style={fallbackStyle}
-        onClick={clickable ? (e) => { e.stopPropagation(); onAction?.(block.action) } : undefined}
+        onTouchStart={gesture?.onTouchStart}
+        onTouchEnd={gesture?.onTouchEnd}
+        onTouchCancel={gesture?.onTouchCancel}
+        onClick={clickable ? (e) => {
+          e.stopPropagation()
+          if (gesture?.consumeSuppressedTap?.()) return
+          onAction?.(block.action)
+        } : undefined}
       >
         {fallbackText ? (
           <Text style={{ fontWeight: 'bold' }}>{fallbackText}</Text>
@@ -262,6 +508,9 @@ export const ImagePrimitive: React.FC<PrimitiveProps> = ({ block, onAction, cont
       webp={Boolean(props.webp)}
       showMenuByLongpress={Boolean(props.show_menu_by_longpress)}
       onError={() => setLoadError(true)}
+      onTouchStart={gesture?.onTouchStart}
+      onTouchEnd={gesture?.onTouchEnd}
+      onTouchCancel={gesture?.onTouchCancel}
       onClick={(clickable || canPreview) ? handleImageClick : undefined}
     />
   )
@@ -343,8 +592,36 @@ const VirtualForPrimitive: React.FC<{
     ? parseLengthToPx(props.height, viewport.width, viewport.height, Math.round(viewport.height * 0.7))
     : viewport.height
   const overscan = toFiniteNumber(props.overscan, DEFAULT_VIRTUAL_OVERSCAN, 0)
+  // 行高规格：完全由协议声明，支持「同模板多行型」（by_field）与「按下标指定」（by_index）。
+  // 未配置 item_heights 时退化为单一默认行高，行为与旧版定高虚拟列表完全一致。
+  const rawHeightSpec: any = (props as any).item_heights
+  const heightSpec = useMemo<VirtualHeightSpec>(() => {
+    if (!rawHeightSpec || typeof rawHeightSpec !== 'object' || Array.isArray(rawHeightSpec)) {
+      return { defaultPx: itemHeightPx }
+    }
+    const toPx = (raw: unknown, fb: number) => parseLengthToPx(raw, viewport.width, viewport.height, fb)
+    const defaultPx = toPx(rawHeightSpec.default ?? props.item_height, itemHeightPx)
+    const byIndex = Array.isArray(rawHeightSpec.by_index)
+      ? rawHeightSpec.by_index.map((v: unknown) => (v === null || v === undefined ? defaultPx : toPx(v, defaultPx)))
+      : undefined
+    let byField: VirtualHeightSpec['byField']
+    const rawField = rawHeightSpec.by_field
+    if (rawField && typeof rawField === 'object' && typeof rawField.field === 'string' && rawField.field) {
+      const map: Record<string, number> = {}
+      if (rawField.map && typeof rawField.map === 'object') {
+        Object.keys(rawField.map).forEach((key) => {
+          map[key] = toPx(rawField.map[key], defaultPx)
+        })
+      }
+      byField = { field: rawField.field, map, fallbackPx: toPx(rawField.default, defaultPx) }
+    }
+    return { defaultPx, byIndex, byField }
+  }, [rawHeightSpec, props.item_height, itemHeightPx, viewport.width, viewport.height])
+  // 行高前缀和：只在列表或规格变化时重算，滚动期仅做二分查找（1 万条下 O(log n)）
+  const heights = useMemo(() => buildItemHeights(list, heightSpec), [list, heightSpec])
+  const heightPrefix = useMemo(() => buildHeightPrefix(heights), [heights])
   const loadMoreThreshold = toFiniteNumber(props.load_more_threshold, DEFAULT_LOAD_MORE_THRESHOLD, 1)
-  const hasMore = Boolean(props.has_more)
+  const hasMore = resolveBooleanFlag(props.has_more)
   const loadMoreAction = (block.events?.load_more as any) || props.load_more_action
   const hasLoadMoreAction = Boolean(loadMoreAction)
 
@@ -352,26 +629,26 @@ const VirtualForPrimitive: React.FC<{
   const listTopMeasuredRef = useRef<boolean>(false)
   const relScrollTopRef = useRef<number>(0)
   const prevLenRef = useRef<number>(list.length)
+  // 上一帧的行高前缀和：列表变化时用它反解锚点下标，变高列表才能钉住当前位置
+  const prevPrefixRef = useRef<number[]>(heightPrefix)
   const lastLoadMoreCountRef = useRef<number>(-1)
   const [containerScrollTop, setContainerScrollTop] = useState<number | undefined>(undefined)
   const [windowState, setWindowState] = useState(() =>
-    computeVirtualWindow({
-      totalCount: list.length,
+    computeVariableWindow({
+      prefix: heightPrefix,
       scrollTop: 0,
       viewportHeight: viewportHeightPx,
-      itemHeight: itemHeightPx,
       overscan
     })
   )
 
   // 仅当切片下标或占位高度实际变化时才触发 React 更新，避免逐像素滚动重绘
-  const syncWindow = useCallback((nextRelScrollTop: number, totalCount: number) => {
+  const syncWindow = useCallback((nextRelScrollTop: number) => {
     relScrollTopRef.current = Math.max(0, nextRelScrollTop)
-    const next = computeVirtualWindow({
-      totalCount,
+    const next = computeVariableWindow({
+      prefix: heightPrefix,
       scrollTop: relScrollTopRef.current,
       viewportHeight: viewportHeightPx,
-      itemHeight: itemHeightPx,
       overscan
     })
     setWindowState((prev) => {
@@ -385,7 +662,7 @@ const VirtualForPrimitive: React.FC<{
       }
       return next
     })
-  }, [viewportHeightPx, itemHeightPx, overscan])
+  }, [heightPrefix, viewportHeightPx, overscan])
 
   // 测量整页滚动模式下列表容器距离页面顶部的偏移量（px）
   const measureListTop = useCallback(() => {
@@ -399,36 +676,51 @@ const VirtualForPrimitive: React.FC<{
         const absTop = Math.max(0, rect.top + currentPageScroll)
         listTopRef.current = absTop
         listTopMeasuredRef.current = true
-        syncWindow(Math.max(0, currentPageScroll - absTop), list.length)
+        syncWindow(Math.max(0, currentPageScroll - absTop))
       }).exec()
     } catch {
       // 忽略非小程序或测量不可用环境异常
     }
   }, [hasExplicitHeight, block.id, context, list.length, syncWindow])
 
-  // 数据长度变化处理：切榜/切日期变短时自动回顶，并同步最新切片窗口
+  // 数据长度变化处理：默认切榜/切日期变短时自动回顶；
+  // keep_position="anchor" 时改为钉住当前锚点行，头部插入或行高变化都不跳动。
+  const keepPosition = String((props as any).keep_position || 'reset')
   useEffect(() => {
     const prevLen = prevLenRef.current
+    const prevPrefix = prevPrefixRef.current
     prevLenRef.current = list.length
+    prevPrefixRef.current = heightPrefix
     if (list.length !== lastLoadMoreCountRef.current) {
       lastLoadMoreCountRef.current = -1
     }
-    if (list.length < prevLen) {
+    if (list.length < prevLen && keepPosition !== 'anchor') {
       relScrollTopRef.current = 0
       listTopMeasuredRef.current = false
       if (hasExplicitHeight) {
         setContainerScrollTop(0)
         setTimeout(() => setContainerScrollTop(undefined), 0)
       }
-      syncWindow(0, list.length)
+      syncWindow(0)
       if (!hasExplicitHeight) measureListTop()
       return
     }
-    syncWindow(relScrollTopRef.current, list.length)
+    // 锚点换算：先用旧前缀和反解出「当前视口顶部那一行 + 行内偏移」，再用新前缀和换回滚动距离
+    let nextScrollTop = relScrollTopRef.current
+    if (keepPosition === 'anchor' && prevPrefix.length > 1) {
+      const anchorIndex = findIndexByOffset(prevPrefix, relScrollTopRef.current)
+      const anchorOffset = relScrollTopRef.current - (prevPrefix[anchorIndex] || 0)
+      nextScrollTop = computeAnchoredScrollTop(heightPrefix, anchorIndex, anchorOffset)
+      if (hasExplicitHeight && nextScrollTop !== relScrollTopRef.current) {
+        setContainerScrollTop(nextScrollTop)
+        setTimeout(() => setContainerScrollTop(undefined), 0)
+      }
+    }
+    syncWindow(nextScrollTop)
     if (!hasExplicitHeight && !listTopMeasuredRef.current && list.length > 0) {
       measureListTop()
     }
-  }, [list.length, hasExplicitHeight, syncWindow, measureListTop])
+  }, [list.length, heightPrefix, keepPosition, hasExplicitHeight, syncWindow, measureListTop])
 
   // 整页滚动模式：订阅页面滚动事件通道
   useEffect(() => {
@@ -440,7 +732,7 @@ const VirtualForPrimitive: React.FC<{
         measureListTop()
       }
       const relTop = Math.max(0, pageScrollTop - listTopRef.current)
-      syncWindow(relTop, prevLenRef.current)
+      syncWindow(relTop)
     })
   }, [hasExplicitHeight, context, measureListTop, syncWindow])
 
@@ -483,6 +775,7 @@ const VirtualForPrimitive: React.FC<{
     return (
       <React.Fragment key={reactKey}>
         {renderBlock(cloned, {
+          __dep_source: template,
           __loop_path: loopPath,
           item: itemData,
           $item: itemData,
@@ -495,7 +788,7 @@ const VirtualForPrimitive: React.FC<{
     )
   })
 
-  const showFooter = hasLoadMoreAction && props.show_footer !== false
+  const showFooter = hasLoadMoreAction && resolveBooleanFlag(props.show_footer, true)
   const loadingText = String(props.loading_text || '正在加载更多...')
   const endText = String(props.end_text || `已展示全部 ${list.length} 条`)
   const footerNode = showFooter ? (
@@ -524,7 +817,7 @@ const VirtualForPrimitive: React.FC<{
         lowerThreshold={Math.max(80, itemHeightPx * 2)}
         onScroll={(e: any) => {
           const top = Number(e?.detail?.scrollTop || 0)
-          syncWindow(Number.isFinite(top) ? top : 0, list.length)
+          syncWindow(Number.isFinite(top) ? top : 0)
         }}
         onScrollToLower={triggerLoadMore}
       >
@@ -557,6 +850,30 @@ export const ForPrimitive: React.FC<PrimitiveProps> = ({ block, onAction, contex
     : []
   const template: BlockItem | undefined = block.template
   const emptyNode: BlockItem | undefined = block.empty_node
+
+  // 分页请求状态：进行中标记用 ref 做同步闸门（state 要等下一次渲染才生效，同一帧内连点会漏拦），
+  // 列表引用变化即视为本次回写完成；长度没涨说明服务端已无新数据，直接提示「没有更多了」。
+  const [loadMorePending, setLoadMorePending] = useState(false)
+  const [loadMoreEmpty, setLoadMoreEmpty] = useState(false)
+  const loadMorePendingRef = useRef(false)
+  const loadMoreBaseCountRef = useRef(-1)
+  const finishLoadMore = useCallback(() => {
+    loadMorePendingRef.current = false
+    setLoadMorePending(false)
+  }, [])
+  useEffect(() => {
+    if (loadMoreBaseCountRef.current < 0) return
+    const grew = list.length > loadMoreBaseCountRef.current
+    loadMoreBaseCountRef.current = -1
+    setLoadMoreEmpty(!grew)
+    finishLoadMore()
+  }, [list, finishLoadMore])
+  useEffect(() => {
+    if (!loadMorePending) return
+    // 兜底：请求被丢弃或异常返回时自动解锁，避免按钮永久卡在加载中
+    const timer = setTimeout(finishLoadMore, 8000)
+    return () => clearTimeout(timer)
+  }, [loadMorePending, finishLoadMore])
 
   if (list.length === 0) {
     if (emptyNode && typeof emptyNode === 'object' && emptyNode.type) {
@@ -596,6 +913,7 @@ export const ForPrimitive: React.FC<PrimitiveProps> = ({ block, onAction, contex
     return (
       <React.Fragment key={reactKey}>
         {renderBlock(cloned, {
+          __dep_source: template,
           __loop_path: loopPath,
           item: itemData,
           $item: itemData,
@@ -608,13 +926,58 @@ export const ForPrimitive: React.FC<PrimitiveProps> = ({ block, onAction, contex
     )
   })
 
+  // 非虚拟列表的分页能力：由协议声明 has_more 与 load_more 事件，
+  // 点击尾部按钮派发下一页请求（request 动作配合 append 合并），避免一次性拉全量撑爆 setData。
+  const hasMore = resolveBooleanFlag(props.has_more)
+  const loadMoreAction = (block.events?.load_more as any) || props.load_more_action
+  const totalCount = Array.isArray(resolvedItems) ? resolvedItems.length : 0
+  // 数据已超过单页渲染上限时，继续翻页也看不到新条目，直接停掉分页并如实说明
+  const renderCapReached = totalCount > list.length
+  const showPager = Boolean(loadMoreAction) && resolveBooleanFlag(props.show_footer, true)
+  // 已无更多：协议声明 has_more=false，或上一次翻页没有拿到新数据
+  const exhausted = !hasMore || loadMoreEmpty
+  const canLoadMore = !exhausted && !renderCapReached && !loadMorePending
+  const handleLoadMoreTap = () => {
+    if (!canLoadMore || loadMorePendingRef.current) return
+    loadMorePendingRef.current = true
+    loadMoreBaseCountRef.current = list.length
+    setLoadMoreEmpty(false)
+    setLoadMorePending(true)
+    onAction?.(loadMoreAction, { __event: 'load_more' })
+  }
+  const pagerText = renderCapReached
+    ? `已展示前 ${list.length} 条（共 ${totalCount} 条）`
+    : exhausted
+      ? String(props.end_text || `已展示全部 ${list.length} 条`)
+      : loadMorePending
+        ? String(props.loading_text || '正在加载更多...')
+        : String(props.load_more_text || '加载更多')
+  const pagerNode = showPager ? (
+    <View
+      id={`${block.id || 'for'}_pager`}
+      style={{ paddingTop: '12px', paddingBottom: '16px', textAlign: 'center' }}
+      onClick={canLoadMore ? handleLoadMoreTap : undefined}
+    >
+      <Text style={{ fontSize: '12px', color: canLoadMore ? 'var(--sdui-accent, #ff2d55)' : 'var(--sdui-text-muted, #8e8e93)' }}>
+        {pagerText}
+      </Text>
+    </View>
+  ) : null
+
   if (props.fragment === true) {
-    return <>{renderedItems}</>
+    // 无包裹输出同样保留分页脚，否则协议声明了 load_more 却永远没有可点击的入口
+    return (
+      <>
+        {renderedItems}
+        {pagerNode}
+      </>
+    )
   }
 
   return (
     <View id={block.id} className="sdui-p sdui-p-for" style={style}>
       {renderedItems}
+      {pagerNode}
     </View>
   )
 }
@@ -624,8 +987,9 @@ export const InputPrimitive: React.FC<PrimitiveProps> = ({ block, onAction, cont
   const props = block.props || {}
   const style = computeNodeStyle(block, context, false)
   const stateKey = String(props.state_key || '')
-  const boundValue = stateKey && context?.state?.[stateKey] !== undefined
-    ? String(context.state[stateKey])
+  const boundState = stateKey ? readBoundState(context, stateKey) : undefined
+  const boundValue = boundState !== undefined
+    ? String(boundState)
     : (props.value !== undefined ? String(props.value) : '')
   const [localVal, setLocalVal] = useState(boundValue)
 
@@ -636,10 +1000,7 @@ export const InputPrimitive: React.FC<PrimitiveProps> = ({ block, onAction, cont
   const handleInput = (e: any) => {
     const val = String(e?.detail?.value ?? '')
     setLocalVal(val)
-    const nextState = stateKey ? { ...(context?.state || {}), [stateKey]: val } : (context?.state || {})
-    if (stateKey && context?.updateState) {
-      context.updateState(stateKey, val)
-    }
+    const nextState = commitFieldState(context, stateKey, val, 'change')
     if (props.change_action || block.events?.change) {
       onAction?.(props.change_action, {
         __event: 'change',
@@ -653,10 +1014,7 @@ export const InputPrimitive: React.FC<PrimitiveProps> = ({ block, onAction, cont
   const handleConfirm = (e: any) => {
     const val = String(e?.detail?.value ?? localVal)
     setLocalVal(val)
-    const nextState = stateKey ? { ...(context?.state || {}), [stateKey]: val } : (context?.state || {})
-    if (stateKey && context?.updateState) {
-      context.updateState(stateKey, val)
-    }
+    const nextState = commitFieldState(context, stateKey, val, 'change')
     const act = props.confirm_action || block.action
     if (act || block.events?.confirm) {
       onAction?.(act, {
@@ -671,10 +1029,7 @@ export const InputPrimitive: React.FC<PrimitiveProps> = ({ block, onAction, cont
   const handleBlur = (e: any) => {
     const val = String(e?.detail?.value ?? localVal)
     setLocalVal(val)
-    const nextState = stateKey ? { ...(context?.state || {}), [stateKey]: val } : (context?.state || {})
-    if (stateKey && context?.updateState) {
-      context.updateState(stateKey, val)
-    }
+    const nextState = commitFieldState(context, stateKey, val, 'blur')
     if (props.blur_action || block.events?.blur) {
       onAction?.(props.blur_action, {
         __event: 'blur',
@@ -733,8 +1088,9 @@ export const PickerPrimitive: React.FC<PrimitiveProps> = ({ block, onAction, con
   const range = Array.isArray(props.range) ? props.range : []
   const isObjectRange = mode === 'selector' && range.length > 0 && range[0] !== null && typeof range[0] === 'object'
   const rangeKey = props.range_key ? String(props.range_key) : (isObjectRange ? 'label' : undefined)
-  const currentVal = stateKey && context?.state?.[stateKey] !== undefined
-    ? context.state[stateKey]
+  const boundPickerState = stateKey ? readBoundState(context, stateKey) : undefined
+  const currentVal = boundPickerState !== undefined
+    ? boundPickerState
     : (props.value !== undefined ? props.value : (mode === 'selector' ? 0 : (mode === 'region' || mode === 'multiSelector' ? [] : '')))
   const children = getChildren(block)
 
@@ -776,10 +1132,7 @@ export const PickerPrimitive: React.FC<PrimitiveProps> = ({ block, onAction, con
         finalVal = picked !== undefined ? picked : rawVal
       }
     }
-    const nextState = stateKey ? { ...(context?.state || {}), [stateKey]: finalVal } : (context?.state || {})
-    if (stateKey && context?.updateState) {
-      context.updateState(stateKey, finalVal)
-    }
+    const nextState = commitFieldState(context, stateKey, finalVal, 'change')
     const act = props.change_action || block.action
     if (act || block.events?.change) {
       onAction?.(act, {
@@ -1298,12 +1651,92 @@ function resolveChartHeightPx(rawHeight: any, fallbackPx = 180): number {
   return fallbackPx
 }
 
+/**
+ * Canvas 2D 单边最大物理像素。
+ * 微信官方约束：Canvas 2D 必须显式设置宽高，且最大 1365×1365，超出在部分安卓机型会直接崩溃。
+ */
+const CANVAS_MAX_PX = 1365
+
+/**
+ * 把已绘制完成的 Canvas 2D 导出为可交给 <Image> 展示的地址。
+ * 优先落地临时文件：桥接层只需下发几十字节的路径，而不是上百 KB 的 base64 位图；
+ * 低版本基础库或临时文件导出失败时回退到 toDataURL，保证图表始终可见。
+ */
+function exportChartBitmap(
+  canvas: any,
+  preferFile: boolean,
+  onReady: (src: string) => void
+): void {
+  const readDataUrl = () => {
+    try {
+      if (typeof canvas?.toDataURL !== 'function') return
+      const dataUrl = String(canvas.toDataURL('image/png') || '')
+      if (dataUrl.startsWith('data:image/')) onReady(dataUrl)
+    } catch {
+      // 极老基础库既不能导出临时文件也不支持 toDataURL：保留原生 Canvas 展示
+    }
+  }
+
+  try {
+    const capture = (Taro as any).canvasToTempFilePath
+    if (!preferFile || typeof capture !== 'function' || !canvas) {
+      readDataUrl()
+      return
+    }
+    capture({
+      canvas,
+      x: 0,
+      y: 0,
+      width: canvas.width,
+      height: canvas.height,
+      destWidth: canvas.width,
+      destHeight: canvas.height,
+      fileType: 'png',
+      success: (res: any) => {
+        const path = String(res?.tempFilePath || '')
+        if (path) onReady(path)
+        else readDataUrl()
+      },
+      fail: readDataUrl
+    })
+  } catch {
+    readDataUrl()
+  }
+}
+
+/** 图表位图缓存上限：只缓存临时文件路径，避免 base64 长字符串常驻逻辑层内存 */
+const CHART_BITMAP_CACHE_LIMIT = 8
+const chartBitmapCache = new Map<string, string>()
+
+/** 读取已缓存的图表位图路径，命中后刷新 LRU 顺序 */
+function readChartBitmap(key: string): string | undefined {
+  const hit = chartBitmapCache.get(key)
+  if (hit === undefined) return undefined
+  chartBitmapCache.delete(key)
+  chartBitmapCache.set(key, hit)
+  return hit
+}
+
+/** 写入图表位图路径；base64 内联结果不入缓存，防止大字符串长期占用内存 */
+function writeChartBitmap(key: string, src: string): void {
+  if (!src || src.startsWith('data:')) return
+  chartBitmapCache.delete(key)
+  chartBitmapCache.set(key, src)
+  while (chartBitmapCache.size > CHART_BITMAP_CACHE_LIMIT) {
+    const oldest = chartBitmapCache.keys().next().value
+    if (oldest === undefined) break
+    chartBitmapCache.delete(oldest)
+  }
+}
+
 export const ChartPrimitive: React.FC<PrimitiveProps> = ({ block, context }) => {
   const props = block.props || {}
   const style = computeNodeStyle(block, context, false)
   const { height: _ignoredHeight, ...restStyle } = style
   const containerStyle: React.CSSProperties = { ...restStyle, overflow: 'hidden' }
   const chartType = String(props.chart_type || 'line')
+  // 渲染模式：canvas 直绘（默认，同层渲染，桥接零位图流量）；image 为旧版位图兜底
+  const renderMode = String(props.render_mode || 'canvas') === 'image' ? 'image' : 'canvas'
   const height = resolveChartHeightPx(props.height, 180)
   const heightStyle = resolveCanvasHeightStyle(props.height, height)
   const xAxis: string[] = useMemo(
@@ -1320,6 +1753,8 @@ export const ChartPrimitive: React.FC<PrimitiveProps> = ({ block, context }) => 
   const allSeries = useMemo(() => normalizeChartSeries(props.series, palette), [props.series, palette])
   const [hiddenIndices, setHiddenIndices] = useState<Record<number, boolean>>({})
   const [chartImgUrl, setChartImgUrl] = useState<string>('')
+  // 位图导出方式：file 走临时文件（桥接层只传路径），临时文件失效后降级为 data（base64 内联）
+  const [bitmapMode, setBitmapMode] = useState<'file' | 'data'>('file')
   const [activeTipIdx, setActiveTipIdx] = useState<number | null>(null)
   const [chartMeta, setChartMeta] = useState<ChartGeometryMeta | null>(null)
   const chartMetaRef = useRef<ChartGeometryMeta | null>(null)
@@ -1658,22 +2093,36 @@ export const ChartPrimitive: React.FC<PrimitiveProps> = ({ block, context }) => 
                 const dpr = winInfo?.pixelRatio || Taro.getSystemInfoSync?.()?.pixelRatio || 2
                 const w = target.width || 300
                 const h = target.height || height
-                canvas.width = w * dpr
-                canvas.height = h * dpr
-                ctx.setTransform?.(1, 0, 0, 1, 0, 0)
-                ctx.scale(dpr, dpr)
-                drawOnContext(ctx, w, h)
-                // 将 Canvas 2D 绘制结果导出为标准图片展示，彻底杜绝微信小程序原生 Canvas 同层错位、弹窗穿透与离屏飘移
-                try {
-                  if (typeof canvas.toDataURL === 'function') {
-                    const dataUrl = String(canvas.toDataURL('image/png') || '')
-                    if (dataUrl.startsWith('data:image/') && !cancelled) {
-                      setChartImgUrl(dataUrl)
-                    }
-                  }
-                } catch {
-                  // 极老基础库不支持 toDataURL 时优雅降级继续显示原生 Canvas
+                // 物理像素收敛：按 dpr 放大后若超出 1365 上限，等比缩放回安全区，避免安卓端 Canvas 崩溃
+                const rawPxW = Math.max(1, Math.round(w * dpr))
+                const rawPxH = Math.max(1, Math.round(h * dpr))
+                const shrink = Math.min(1, CANVAS_MAX_PX / rawPxW, CANVAS_MAX_PX / rawPxH)
+                const pxW = Math.max(1, Math.floor(rawPxW * shrink))
+                const pxH = Math.max(1, Math.floor(rawPxH * shrink))
+                // 同一视觉状态（数据签名 + 画布几何 + 像素比）只编码一次：来回切榜直接复用位图路径，省掉重绘与 PNG 编码
+                const bitmapKey = `${dataSignature}|${Math.round(w)}x${Math.round(h)}@${dpr}`
+                const cachedBitmap = renderMode === 'image' ? readChartBitmap(bitmapKey) : undefined
+                if (cachedBitmap) {
+                  if (!cancelled) setChartImgUrl(cachedBitmap)
+                  return
                 }
+                canvas.width = pxW
+                canvas.height = pxH
+                ctx.setTransform?.(1, 0, 0, 1, 0, 0)
+                ctx.scale(pxW / w, pxH / h)
+                drawOnContext(ctx, w, h)
+                // 默认 canvas 直绘：Canvas 2D 自基础库 2.9.0 起支持同层渲染，
+                // 不再需要把整张位图经 setData 桥接下发给视图层（单 key 曾高达 90KB）。
+                if (renderMode !== 'image') {
+                  if (!cancelled && chartImgUrl) setChartImgUrl('')
+                  return
+                }
+                // image 兜底模式：导出为图片地址，兼容极老基础库
+                exportChartBitmap(canvas, bitmapMode === 'file', (src) => {
+                  if (cancelled) return
+                  setChartImgUrl(src)
+                  writeChartBitmap(bitmapKey, src)
+                })
                 return
               }
               // 低端机首帧 Canvas 节点尚未就绪时最多退避重试 3 次防白板
@@ -1704,7 +2153,7 @@ export const ChartPrimitive: React.FC<PrimitiveProps> = ({ block, context }) => 
     }
     // 仅由内容签名与画布几何/主题驱动重绘，避免父组件重渲染导致 Canvas 闪烁
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chartType, canvasId, hasData, height, pageTheme, dataSignature])
+  }, [bitmapMode, renderMode, chartType, canvasId, hasData, height, pageTheme, dataSignature])
 
   const tooltipMeta = useMemo(() => {
     if (activeTipIdx === null || chartType === 'pie') return null
@@ -1772,6 +2221,14 @@ export const ChartPrimitive: React.FC<PrimitiveProps> = ({ block, context }) => 
                 src={chartImgUrl}
                 mode="scaleToFill"
                 style={{ width: '100%', height: '100%', display: 'block' }}
+                onError={() => {
+                  // 临时文件可能已被平台清理：清空后降级为 base64 内联，并触发一次重绘
+                  // （仅在 image 兜底模式下存在图片节点，canvas 直绘模式不会走到这里）
+                  if (bitmapMode === 'file') {
+                    setChartImgUrl('')
+                    setBitmapMode('data')
+                  }
+                }}
               />
             ) : null}
             <Canvas
@@ -1917,8 +2374,9 @@ export const TextareaPrimitive: React.FC<PrimitiveProps> = ({ block, onAction, c
   const props = block.props || {}
   const style = computeNodeStyle(block, context, false)
   const stateKey = String(props.state_key || '')
-  const boundValue = stateKey && context?.state?.[stateKey] !== undefined
-    ? String(context.state[stateKey])
+  const boundState = stateKey ? readBoundState(context, stateKey) : undefined
+  const boundValue = boundState !== undefined
+    ? String(boundState)
     : (props.value !== undefined ? String(props.value) : '')
   const [localVal, setLocalVal] = useState(boundValue)
 
@@ -1929,10 +2387,7 @@ export const TextareaPrimitive: React.FC<PrimitiveProps> = ({ block, onAction, c
   const handleInput = (e: any) => {
     const val = String(e?.detail?.value ?? '')
     setLocalVal(val)
-    const nextState = stateKey ? { ...(context?.state || {}), [stateKey]: val } : (context?.state || {})
-    if (stateKey && context?.updateState) {
-      context.updateState(stateKey, val)
-    }
+    const nextState = commitFieldState(context, stateKey, val, 'change')
     if (props.change_action || block.events?.change) {
       onAction?.(props.change_action, {
         __event: 'change',
@@ -1946,10 +2401,7 @@ export const TextareaPrimitive: React.FC<PrimitiveProps> = ({ block, onAction, c
   const handleConfirm = (e: any) => {
     const val = String(e?.detail?.value ?? localVal)
     setLocalVal(val)
-    const nextState = stateKey ? { ...(context?.state || {}), [stateKey]: val } : (context?.state || {})
-    if (stateKey && context?.updateState) {
-      context.updateState(stateKey, val)
-    }
+    const nextState = commitFieldState(context, stateKey, val, 'change')
     const act = props.confirm_action || block.action
     if (act || block.events?.confirm) {
       onAction?.(act, {
@@ -1964,10 +2416,7 @@ export const TextareaPrimitive: React.FC<PrimitiveProps> = ({ block, onAction, c
   const handleBlur = (e: any) => {
     const val = String(e?.detail?.value ?? localVal)
     setLocalVal(val)
-    const nextState = stateKey ? { ...(context?.state || {}), [stateKey]: val } : (context?.state || {})
-    if (stateKey && context?.updateState) {
-      context.updateState(stateKey, val)
-    }
+    const nextState = commitFieldState(context, stateKey, val, 'blur')
     if (props.blur_action || block.events?.blur) {
       onAction?.(props.blur_action, {
         __event: 'blur',
@@ -2207,6 +2656,7 @@ export const SwiperPrimitive: React.FC<PrimitiveProps> = ({ block, onAction, con
             return (
               <SwiperItem key={loopPath} className="sdui-p-swiper-item">
                 {renderBlock(cloned, {
+                  __dep_source: template,
                   __loop_path: loopPath,
                   item: itemData,
                   $item: itemData,
@@ -2261,6 +2711,755 @@ export const VideoPrimitive: React.FC<PrimitiveProps> = ({ block, onAction, cont
       onEnded={block.events?.ended ? () => onAction?.(undefined, { __event: 'ended' }) : undefined}
       onTimeUpdate={block.events?.time_update ? (e: any) => onAction?.(undefined, { __event: 'time_update', actionPayload: e?.detail || {} }) : undefined}
       onError={block.events?.error ? (e: any) => onAction?.(undefined, { __event: 'error', actionPayload: e?.detail || {} }) : undefined}
+    />
+  )
+}
+
+/** 用一段 Mini-Tailwind 生成内联样式；非法或空值回落到 fallbackTw */
+function resolveTWStyle(tw: string | undefined, fallbackTw: string): React.CSSProperties {
+  const token = typeof tw === 'string' && tw.trim() ? tw : fallbackTw
+  return resolveNodeStyle(
+    { id: 'sdui_style_probe', type: 'view', tw: token } as BlockItem,
+    () => false
+  ) as React.CSSProperties
+}
+
+/** 解析可能为 JSON 字符串的规则数组，避免服务端编排工具把数组序列化后下发 */
+function normalizeRulesInput(raw: unknown): unknown {
+  if (typeof raw !== 'string') return raw
+  try {
+    return JSON.parse(raw)
+  } catch {
+    return []
+  }
+}
+
+/** 19. markdown：把 Markdown 文本编译为 RichText 节点树，支持标题/列表/引用/代码块/强调/链接/图片 */
+export const MarkdownPrimitive: React.FC<PrimitiveProps> = ({ block, onAction, context }) => {
+  const props = block.props || {}
+  const style = computeNodeStyle(block, context, false)
+  const rawContent = props.content !== undefined ? props.content : (props.text !== undefined ? props.text : props.source)
+  // 超长文本硬截断：Markdown 解析是同步 CPU 操作，避免异常协议阻塞渲染线程
+  const content = rawContent === null || rawContent === undefined ? '' : String(rawContent).slice(0, 50000)
+  const allowImages = props.allow_images !== false
+  const allowLinks = props.allow_links !== false
+  const nodes = useMemo(
+    () => parseMarkdown(content, { allowImages, allowLinks }),
+    [content, allowImages, allowLinks]
+  )
+  const clickable = Boolean(block.action || block.events?.tap)
+
+  if (nodes.length === 0) return null
+
+  return (
+    <RichText
+      id={block.id}
+      className="sdui-p sdui-p-markdown"
+      style={style}
+      nodes={nodes as any}
+      userSelect={Boolean(props.user_select ?? props.selectable)}
+      space={props.space ? String(props.space) as any : undefined}
+      mode={(props.mode || 'default') as any}
+      onClick={clickable ? (e) => { e.stopPropagation(); onAction?.(block.action) } : undefined}
+    />
+  )
+}
+
+/** 20. form：表单容器，读取 $state 模型执行校验，写回错误字典并派发提交/失败动作 */
+export const FormPrimitive: React.FC<PrimitiveProps> = ({ block, onAction, context, renderBlock }) => {
+  const props = block.props || {}
+  const style = computeNodeStyle(block, context, false)
+  const stateKey = String(props.state_key || props.model_key || 'form')
+  const errorsKey = String(props.errors_key || `${stateKey.replace(/\./g, '_')}_errors`)
+  const validKey = String(props.valid_key || `${stateKey.replace(/\./g, '_')}_valid`)
+
+  // 规则键统一为「相对表单模型」的路径，服务端误传绝对路径时自动剥离前缀
+  const rules = useMemo<FormFieldRule[]>(() => {
+    const normalized = normalizeFieldRules(normalizeRulesInput(props.rules))
+    return normalized.map((rule) => ({
+      ...rule,
+      key: stateKey && rule.key.startsWith(`${stateKey}.`) ? rule.key.slice(stateKey.length + 1) : rule.key
+    }))
+  }, [props.rules, stateKey])
+
+  const validateOn = useMemo(() => {
+    const raw = props.validate_on
+    const list = Array.isArray(raw) ? raw : [raw]
+    return list.map((item) => String(item || 'submit').toLowerCase())
+  }, [props.validate_on])
+
+  const errorMapRaw = readBoundState(context, errorsKey)
+  const errorMap: Record<string, string> = errorMapRaw && typeof errorMapRaw === 'object' && !Array.isArray(errorMapRaw)
+    ? errorMapRaw
+    : {}
+  const validFlag = readBoundState(context, validKey)
+  const submittingRef = useRef(false)
+
+  /** 把字段路径归一为相对表单模型的键 */
+  const toRelativeKey = (fieldKey: string): string => {
+    const key = String(fieldKey || '').trim()
+    return stateKey && key.startsWith(`${stateKey}.`) ? key.slice(stateKey.length + 1) : key
+  }
+
+  /** 执行整表校验并返回模型值与结果 */
+  const validateAll = (stateOverride?: Record<string, any>) => {
+    const state = stateOverride || context?.state || {}
+    const model = getFormValue(state, stateKey)
+    const values = model && typeof model === 'object' && !Array.isArray(model) ? model : {}
+    return { values, result: validateFormFields(rules, values) }
+  }
+
+  /** 只校验单个字段，并把结果合并进现有错误字典 */
+  const validateField = (fieldKey: string, stateOverride?: Record<string, any>) => {
+    const relative = toRelativeKey(fieldKey)
+    if (!relative) return
+    const rule = rules.find((item) => item.key === relative)
+    if (!rule) return
+    const state = stateOverride || context?.state || {}
+    const model = getFormValue(state, stateKey)
+    const values = model && typeof model === 'object' && !Array.isArray(model) ? model : {}
+    const result = validateFormFields([rule], values)
+    const currentErrors = readBoundState({ state } as any, errorsKey)
+    const nextErrors: Record<string, string> = currentErrors && typeof currentErrors === 'object' && !Array.isArray(currentErrors)
+      ? { ...currentErrors }
+      : {}
+    if (result.errors[relative]) nextErrors[relative] = result.errors[relative]
+    else delete nextErrors[relative]
+    writeBoundStates(context, {
+      [errorsKey]: nextErrors,
+      [validKey]: Object.keys(nextErrors).length === 0
+    })
+  }
+
+  /** 提交表单：写回校验结果，通过则派发 submit_action，失败则派发 invalid_action */
+  const submit = (override?: any) => {
+    if (props.disabled || submittingRef.current) return
+    submittingRef.current = true
+    try {
+      const { values, result } = validateAll()
+      const nextState = writeBoundStates(context, {
+        [errorsKey]: result.errors,
+        [validKey]: result.valid
+      })
+      const actionPayload = {
+        valid: result.valid,
+        errors: result.errors,
+        list: result.list,
+        values,
+        state_key: stateKey,
+        errors_key: errorsKey,
+        valid_key: validKey
+      }
+      const submitAction = override || props.submit_action || block.events?.submit
+      if (result.valid) {
+        if (submitAction) onAction?.(submitAction, { __event: 'submit', state: nextState, actionPayload })
+      } else {
+        const invalidAction = props.invalid_action || block.events?.invalid
+        if (invalidAction) onAction?.(invalidAction, { __event: 'invalid', state: nextState, actionPayload })
+      }
+    } finally {
+      // 同帧重复点击只允许一次提交；setTimeout 让下一次事件循环恢复
+      setTimeout(() => { submittingRef.current = false }, 0)
+    }
+  }
+
+  /** 重置表单：有默认值则回写模型，同时清空错误与有效标记 */
+  const reset = () => {
+    const defaults = props.defaults && typeof props.defaults === 'object' && !Array.isArray(props.defaults)
+      ? props.defaults
+      : null
+    if (defaults) writeBoundState(context, stateKey, defaults)
+    const nextState = writeBoundStates(context, { [errorsKey]: {}, [validKey]: false })
+    const resetAction = props.reset_action || block.events?.reset
+    if (resetAction) onAction?.(resetAction, { __event: 'reset', state: nextState })
+  }
+
+  /** 表单上下文：供 input/textarea/picker 等子控件在 change/blur 时联动校验 */
+  const formApi = {
+    stateKey,
+    errorsKey,
+    validKey,
+    rules,
+    errors: errorMap,
+    valid: Boolean(validFlag),
+    submit,
+    reset,
+    getValue: (key: string) => {
+      const model = getFormValue(context?.state || {}, stateKey)
+      return getFormValue(model, toRelativeKey(key))
+    },
+    getError: (key: string) => errorMap[toRelativeKey(key)] || '',
+    onFieldChange: (fieldKey: string, _value: any, nextState?: Record<string, any>) => {
+      if (validateOn.includes('change')) validateField(fieldKey, nextState)
+    },
+    onFieldBlur: (fieldKey: string) => {
+      if (validateOn.includes('blur')) validateField(fieldKey)
+    }
+  }
+
+  const children = getChildren(block)
+  const footer = Array.isArray(block.slots?.footer) ? block.slots!.footer : []
+
+  return (
+    <View id={block.id} className="sdui-p sdui-p-form" style={style}>
+      {children.map((child, idx) => (
+        <React.Fragment key={child.id || `${block.id}_f_${idx}`}>
+          {renderBlock(child, { __form: formApi })}
+        </React.Fragment>
+      ))}
+      {footer.map((child, idx) => (
+        <React.Fragment key={child.id || `${block.id}_ff_${idx}`}>
+          {renderBlock(child, { __form: formApi })}
+        </React.Fragment>
+      ))}
+    </View>
+  )
+}
+
+/** 21. field：表单字段包装器，负责标签、必填标记与错误/提示文案，控件本身仍由 children 组合 */
+export const FieldPrimitive: React.FC<PrimitiveProps> = ({ block, context, renderBlock }) => {
+  const props = block.props || {}
+  const style = computeNodeStyle(block, context, false)
+  const form = context?.__form as any
+  const errorKey = String(props.error_key || '')
+  const explicitError = props.error !== undefined && props.error !== null ? String(props.error) : ''
+  const autoError = errorKey && form ? String(form.getError?.(errorKey) || '') : ''
+  const errorText = explicitError || autoError
+  const relativeKey = errorKey && form?.stateKey && errorKey.startsWith(`${form.stateKey}.`)
+    ? errorKey.slice(form.stateKey.length + 1)
+    : errorKey
+  const rule = form && Array.isArray(form.rules) && relativeKey
+    ? form.rules.find((item: FormFieldRule) => item.key === relativeKey)
+    : undefined
+  const required = props.required !== undefined ? Boolean(props.required) : Boolean(rule?.required)
+  const label = props.label !== undefined ? String(props.label) : (props.title !== undefined ? String(props.title) : '')
+  const hint = props.hint !== undefined ? String(props.hint) : ''
+  const children = getChildren(block)
+
+  const labelStyle = resolveTWStyle(
+    props.label_tw ? String(props.label_tw) : undefined,
+    'flex items-center text-[26rpx] text-[#8e8e93] mb-[10rpx]'
+  )
+  const requiredStyle = resolveTWStyle(
+    props.required_tw ? String(props.required_tw) : undefined,
+    'text-[#ff3b30] ml-[4rpx]'
+  )
+  const errorStyle = resolveTWStyle(
+    props.error_tw ? String(props.error_tw) : undefined,
+    'text-[24rpx] text-[#ff3b30] mt-[8rpx] leading-[1.4]'
+  )
+  const hintStyle = resolveTWStyle(
+    props.hint_tw ? String(props.hint_tw) : undefined,
+    'text-[24rpx] text-[#8e8e93] mt-[8rpx] leading-[1.4]'
+  )
+
+  return (
+    <View id={block.id} className="sdui-p sdui-p-field" style={style}>
+      {label ? (
+        <View style={labelStyle}>
+          <Text>{label}</Text>
+          {required && props.show_required !== false ? <Text style={requiredStyle}>*</Text> : null}
+        </View>
+      ) : null}
+      {children.map((child, idx) => (
+        <React.Fragment key={child.id || `${block.id}_fd_${idx}`}>
+          {renderBlock(child)}
+        </React.Fragment>
+      ))}
+      {errorText ? (
+        <Text style={errorStyle}>{errorText}</Text>
+      ) : hint ? (
+        <Text style={hintStyle}>{hint}</Text>
+      ) : null}
+    </View>
+  )
+}
+
+/** 22. masonry：瀑布流/不等高多列布局，按协议给出的估算高度贪心装列，渲染期零测量 */
+export const MasonryPrimitive: React.FC<PrimitiveProps> = ({ block, context, renderBlock }) => {
+  const props = block.props || {}
+  const style = computeNodeStyle(block, context, false)
+  const viewport = useMemo(() => getViewportMetrics(), [])
+  const rawItems = props.items
+  const resolved = resolveListBinding(rawItems, context)
+  const list = capRepeatItems(resolved, resolveRepeatMaxItems(props.max_items))
+  const columnCount = normalizeColumnCount(props.columns ?? props.column_count ?? 2)
+  const gapPx = parseGapPx(props.gap !== undefined ? props.gap : props.gap_px, viewport, 6)
+  const fallbackPx = parseLengthToPx(props.item_height ?? '320rpx', viewport.width, viewport.height, 160)
+  const heightField = String(props.height_field || 'height')
+  const template: BlockItem | undefined = block.template
+  const emptyNode: BlockItem | undefined = block.empty_node
+
+  if (list.length === 0) {
+    return emptyNode && emptyNode.type ? <>{renderBlock(emptyNode)}</> : null
+  }
+  if (!template || !template.type) return null
+
+  // 逐条估算高度：字段值优先，其次协议数组，最后回落到统一估算值
+  const heights = list.map((item, index) => {
+    const fromItem = item && typeof item === 'object'
+      ? (item[heightField] ?? item.est_height ?? item.item_height)
+      : undefined
+    const fromProp = Array.isArray(props.heights) ? props.heights[index] : undefined
+    const raw = fromItem !== undefined && fromItem !== null ? fromItem : (fromProp !== undefined ? fromProp : fallbackPx)
+    return parseLengthToPx(raw, viewport.width, viewport.height, fallbackPx)
+  })
+  const layout = computeMasonryLayout(heights, columnCount)
+  const parentLoopPath = context?.__loop_path ? `${String(context.__loop_path)}_` : ''
+
+  const renderItem = (itemData: any, index: number) => {
+    const stableKey = itemData && typeof itemData === 'object' ? (itemData.id ?? itemData.key) : undefined
+    const loopPath = `${parentLoopPath}${block.id || 'masonry'}_${index}`
+    const reactKey = stableKey !== undefined && stableKey !== null && String(stableKey) !== ''
+      ? `${parentLoopPath}${block.id || 'masonry'}_${String(stableKey)}`
+      : loopPath
+    const cloned: BlockItem = { ...template, id: loopPath }
+    return (
+      <React.Fragment key={reactKey}>
+        {renderBlock(cloned, {
+          __dep_source: template,
+          __loop_path: loopPath,
+          item: itemData,
+          $item: itemData,
+          index,
+          $index: index,
+          rank: index + 1,
+          $rank: index + 1
+        })}
+      </React.Fragment>
+    )
+  }
+
+  return (
+    <View
+      id={block.id}
+      className="sdui-p sdui-p-masonry"
+      style={{
+        ...style,
+        display: 'flex',
+        flexDirection: 'row',
+        alignItems: 'flex-start',
+        columnGap: `${gapPx}px`
+      }}
+    >
+      {layout.columns.map((columnIndexes, columnIdx) => (
+        <View
+          key={`${block.id || 'masonry'}_col_${columnIdx}`}
+          className="sdui-p-masonry-col"
+          style={{
+            flex: 1,
+            minWidth: 0,
+            display: 'flex',
+            flexDirection: 'column',
+            rowGap: `${gapPx}px`
+          }}
+        >
+          {columnIndexes.map((itemIndex) => renderItem(list[itemIndex], itemIndex))}
+        </View>
+      ))}
+    </View>
+  )
+}
+
+/** 23. sticky_group：分组吸顶列表，头部按组渲染并保持 sticky，支持页面滚动与容器内滚动两种模式 */
+export const StickyGroupPrimitive: React.FC<PrimitiveProps> = ({ block, context, renderBlock }) => {
+  const props = block.props || {}
+  const style = computeNodeStyle(block, context, false)
+  const viewport = useMemo(() => getViewportMetrics(), [])
+  const groups = resolveListBinding(props.groups ?? props.items, context)
+  const itemsField = String(props.items_field || 'items')
+  const headerTemplate: BlockItem | undefined = block.slots?.header?.[0] || (props.header_template as BlockItem)
+  const itemTemplate: BlockItem | undefined = block.slots?.item?.[0] || (props.item_template as BlockItem) || block.template
+  const sticky = props.sticky !== false
+  const rawTop = props.sticky_top
+  const stickyTopPx = rawTop === undefined || rawTop === null || rawTop === '' || Number(rawTop) === 0
+    ? 0
+    : parseLengthToPx(rawTop, viewport.width, viewport.height, 0)
+  const itemGapPx = parseGapPx(props.item_gap, viewport, 0)
+  const groupGapPx = parseGapPx(props.group_gap, viewport, 0)
+  const emptyNode: BlockItem | undefined = block.empty_node
+  const scroll = Boolean(props.scroll)
+  const heightPx = parseLengthToPx(props.height ?? '70vh', viewport.width, viewport.height, Math.round(viewport.height * 0.6))
+  const parentLoopPath = context?.__loop_path ? `${String(context.__loop_path)}_` : ''
+  const headerTW = props.header_tw ? String(props.header_tw) : 'text-[26rpx] font-semibold text-[#1d1d1f] px-[24rpx] py-[16rpx] bg-[#f5f5f7]'
+
+  if (groups.length === 0) {
+    return emptyNode && emptyNode.type ? <>{renderBlock(emptyNode)}</> : null
+  }
+
+  const renderGroup = (group: any, groupIndex: number) => {
+    const groupPath = `${parentLoopPath}${block.id || 'sticky_group'}_g${groupIndex}`
+    const items = Array.isArray(group)
+      ? group
+      : (group && typeof group === 'object' && Array.isArray(group[itemsField])
+          ? group[itemsField]
+          : (itemTemplate ? [group] : []))
+    const groupKey = group && typeof group === 'object'
+      ? (group.id ?? group.key ?? group.title ?? groupIndex)
+      : groupIndex
+
+    const headerNode = headerTemplate && headerTemplate.type
+      ? renderBlock({ ...headerTemplate, id: `${groupPath}_h` }, {
+          __dep_source: headerTemplate,
+          __loop_path: `${groupPath}_h`,
+          group,
+          $group: group,
+          group_index: groupIndex,
+          $group_index: groupIndex,
+          index: groupIndex,
+          $index: groupIndex
+        })
+      : (
+          <Text style={resolveTWStyle(headerTW, 'text-[26rpx] font-semibold text-[#1d1d1f] px-[24rpx] py-[16rpx] bg-[#f5f5f7]')}>
+            {String(group?.title ?? group?.name ?? group?.label ?? '')}
+          </Text>
+        )
+
+    return (
+      <View key={`${groupPath}_${String(groupKey)}`} className="sdui-p-sticky-group">
+        <View
+          className="sdui-p-sticky-group-header"
+          style={sticky ? { position: 'sticky', top: `${stickyTopPx}px`, zIndex: 2 } : { position: 'relative', zIndex: 2 }}
+        >
+          {headerNode}
+        </View>
+        <View style={{ display: 'flex', flexDirection: 'column', rowGap: `${itemGapPx}px` }}>
+          {itemTemplate && itemTemplate.type
+            ? items.map((itemData: any, itemIndex: number) => {
+                const itemPath = `${groupPath}_i${itemIndex}`
+                const cloned: BlockItem = { ...itemTemplate, id: itemPath }
+                return (
+                  <React.Fragment key={`${itemPath}_${String(itemData?.id ?? itemData?.key ?? itemIndex)}`}>
+                    {renderBlock(cloned, {
+                      __dep_source: itemTemplate,
+                      __loop_path: itemPath,
+                      item: itemData,
+                      $item: itemData,
+                      index: itemIndex,
+                      $index: itemIndex,
+                      rank: itemIndex + 1,
+                      $rank: itemIndex + 1,
+                      group,
+                      $group: group,
+                      group_index: groupIndex,
+                      $group_index: groupIndex
+                    })}
+                  </React.Fragment>
+                )
+              })
+            : null}
+        </View>
+      </View>
+    )
+  }
+
+  const content = (
+    <View style={{ display: 'flex', flexDirection: 'column', rowGap: `${groupGapPx}px` }}>
+      {groups.map(renderGroup)}
+    </View>
+  )
+
+  if (scroll) {
+    return (
+      <ScrollView
+        id={block.id}
+        className="sdui-p sdui-p-sticky-group-scroll"
+        style={{ ...style, height: `${heightPx}px` }}
+        scrollY
+        enhanced={Boolean(props.enhanced)}
+      >
+        {content}
+      </ScrollView>
+    )
+  }
+
+  return (
+    <View id={block.id} className="sdui-p sdui-p-sticky-group" style={style}>
+      {content}
+    </View>
+  )
+}
+
+/** 24. date_range：日期区间选择，起止互斥限位并原子写回 $state，杜绝非法区间 */
+export const DateRangePrimitive: React.FC<PrimitiveProps> = ({ block, onAction, context, renderBlock }) => {
+  const props = block.props || {}
+  const style = computeNodeStyle(block, context, false)
+  const startKey = String(props.start_key || props.start_state_key || 'date_start')
+  const endKey = String(props.end_key || props.end_state_key || 'date_end')
+  const start = String(readBoundState(context, startKey) || props.start || '')
+  const end = String(readBoundState(context, endKey) || props.end || '')
+  const min = props.min ? String(props.min) : ''
+  const max = props.max ? String(props.max) : ''
+  const disabled = Boolean(props.disabled)
+  const limits = resolveDateRangeLimits({ start, end, min, max })
+
+  const handleChange = (role: 'start' | 'end') => (e: any) => {
+    const value = String(e?.detail?.value || '')
+    let nextStart = start
+    let nextEnd = end
+    if (role === 'start') {
+      nextStart = value
+      // 起点晚于终点时，终点跟随起点，保持区间恒合法
+      if (nextEnd && nextStart > nextEnd) nextEnd = nextStart
+    } else {
+      nextEnd = value
+      if (nextStart && nextEnd < nextStart) nextStart = nextEnd
+    }
+    const clamped = clampDateRange(nextStart, nextEnd, { min, max, prefer: role === 'start' ? 'start' : 'end' })
+    const nextState = writeBoundStates(context, { [startKey]: clamped.start, [endKey]: clamped.end })
+    const action = props.change_action || block.events?.change
+    if (action) {
+      onAction?.(action, {
+        __event: 'change',
+        state: nextState,
+        actionPayload: { start: clamped.start, end: clamped.end, role, value: clamped[role] }
+      })
+    }
+  }
+
+  const triggerStyle = resolveTWStyle(
+    props.trigger_tw ? String(props.trigger_tw) : undefined,
+    'flex-1 flex items-center justify-center py-[14rpx] bg-white rounded-[16rpx]'
+  )
+  const separatorStyle = resolveTWStyle(
+    props.separator_tw ? String(props.separator_tw) : undefined,
+    'text-[26rpx] text-[#8e8e93] mx-[16rpx]'
+  )
+  const textStyle: React.CSSProperties = { fontSize: '14px', color: '#1d1d1f' }
+  const placeholderStyle: React.CSSProperties = { fontSize: '14px', color: '#8e8e93' }
+
+  const renderTrigger = (role: 'start' | 'end', value: string, template: any) => {
+    if (template && template.type) {
+      return renderBlock({ ...template, id: `${block.id}_${role}` }, {
+        __dep_source: template,
+        __loop_path: `${block.id}_${role}`,
+        $date: value,
+        $role: role,
+        $start: start,
+        $end: end,
+        date: value,
+        role,
+        index: role === 'start' ? 0 : 1,
+        $index: role === 'start' ? 0 : 1
+      })
+    }
+    const placeholder = role === 'start'
+      ? String(props.start_placeholder || '开始日期')
+      : String(props.end_placeholder || '结束日期')
+    return <Text style={value ? textStyle : placeholderStyle}>{value || placeholder}</Text>
+  }
+
+  return (
+    <View id={block.id} className="sdui-p sdui-p-date-range" style={{ ...style, display: 'flex', alignItems: 'center' }}>
+      <Picker
+        mode="date"
+        value={start}
+        start={limits.startPickerMin || undefined}
+        end={limits.startPickerMax || undefined}
+        disabled={disabled}
+        onChange={handleChange('start')}
+      >
+        <View style={triggerStyle}>{renderTrigger('start', start, props.start_template)}</View>
+      </Picker>
+      <Text style={separatorStyle}>{String(props.separator || '至')}</Text>
+      <Picker
+        mode="date"
+        value={end}
+        start={limits.endPickerMin || undefined}
+        end={limits.endPickerMax || undefined}
+        disabled={disabled}
+        onChange={handleChange('end')}
+      >
+        <View style={triggerStyle}>{renderTrigger('end', end, props.end_template)}</View>
+      </Picker>
+    </View>
+  )
+}
+
+/** 25. sortable：长按拖拽排序，位移换算目标下标，排序结果交回 action 层保持单一数据源 */
+export const SortablePrimitive: React.FC<PrimitiveProps> = ({ block, onAction, context, renderBlock }) => {
+  const props = block.props || {}
+  const style = computeNodeStyle(block, context, false)
+  const viewport = useMemo(() => getViewportMetrics(), [])
+  const rawItems = props.items
+  const resolved = resolveListBinding(rawItems, context)
+  const list = capRepeatItems(resolved, resolveRepeatMaxItems(props.max_items))
+  const template: BlockItem | undefined = block.template
+  const itemHeightPx = parseLengthToPx(props.item_height ?? '96rpx', viewport.width, viewport.height, 48)
+  const gapPx = parseGapPx(props.item_gap, viewport, 0)
+  const stepPx = itemHeightPx + gapPx
+  const longPressMs = toFiniteNumber(props.long_press_ms, 300, 100)
+  const disabled = Boolean(props.disabled)
+  const stateKey = String(props.state_key || '')
+  const autoReorder = Boolean(props.auto_reorder) && Boolean(stateKey)
+  const emptyNode: BlockItem | undefined = block.empty_node
+
+  const [drag, setDrag] = useState<{ from: number; to: number; offsetPx: number } | null>(null)
+  const dragRef = useRef<{ from: number; to: number; offsetPx: number } | null>(null)
+  dragRef.current = drag
+  const startPointRef = useRef<{ x: number; y: number } | null>(null)
+  const activeIndexRef = useRef<number>(-1)
+  const timerRef = useRef<any>(null)
+  // 手势/拖拽结束后短时间内屏蔽子模板的点击动作，避免「拖完又触发跳转」
+  const suppressUntilRef = useRef(0)
+
+  useEffect(() => () => {
+    if (timerRef.current) clearTimeout(timerRef.current)
+  }, [])
+
+  if (list.length === 0) {
+    return emptyNode && emptyNode.type ? <>{renderBlock(emptyNode)}</> : null
+  }
+  if (!template || !template.type) return null
+
+  const cancelTimer = () => {
+    if (timerRef.current) {
+      clearTimeout(timerRef.current)
+      timerRef.current = null
+    }
+  }
+
+  const handleTouchStart = (index: number, e: any) => {
+    if (disabled || list.length < 2) return
+    const point = getTouchPoint(e)
+    if (!point) return
+    startPointRef.current = point
+    activeIndexRef.current = index
+    cancelTimer()
+    timerRef.current = setTimeout(() => {
+      if (activeIndexRef.current !== index) return
+      suppressUntilRef.current = Date.now() + 600
+      setDrag({ from: index, to: index, offsetPx: 0 })
+      try {
+        Taro.vibrateShort({ type: 'light' })
+      } catch {
+        // 部分基础库不支持震动，忽略即可
+      }
+    }, longPressMs)
+  }
+
+  const handleTouchMove = (e: any) => {
+    const point = getTouchPoint(e)
+    const start = startPointRef.current
+    if (!point || !start) return
+    const deltaY = point.y - start.y
+    if (!dragRef.current) {
+      // 未进入拖拽态前出现明显位移，判定为滚动，取消长按计时
+      if (Math.abs(deltaY) > 8) cancelTimer()
+      return
+    }
+    const next = computeLongPressDragState({
+      from: dragRef.current.from,
+      deltaYPx: deltaY,
+      itemHeightPx: stepPx,
+      count: list.length
+    })
+    setDrag({ from: next.from, to: next.to, offsetPx: next.offsetPx })
+  }
+
+  const finishDrag = (commit: boolean) => {
+    cancelTimer()
+    activeIndexRef.current = -1
+    const current = dragRef.current
+    startPointRef.current = null
+    if (!current) return
+    suppressUntilRef.current = Date.now() + 300
+    setDrag(null)
+    if (!commit) return
+    const { from, to } = current
+    if (from === to) return
+
+    // 自动重排：只在协议声明 state_key 时启用，直接改写状态数组
+    if (autoReorder) {
+      const source = getStatePath(context?.state, stateKey)
+      if (Array.isArray(source)) {
+        writeBoundState(context, stateKey, moveItem(source, from, to))
+      }
+    }
+
+    const explicitAction = block.events?.sort || props.sort_action
+    const defaultAction = autoReorder
+      ? undefined
+      : (stateKey ? ({ type: 'reorder_list', payload: { key: stateKey } } as BlockAction) : undefined)
+    const action = explicitAction || defaultAction
+    if (action) {
+      onAction?.(action, { __event: 'sort', actionPayload: { from, to } })
+    }
+  }
+
+  const parentLoopPath = context?.__loop_path ? `${String(context.__loop_path)}_` : ''
+
+  return (
+    <View
+      id={block.id}
+      className="sdui-p sdui-p-sortable"
+      style={{ ...style, display: 'flex', flexDirection: 'column', rowGap: `${gapPx}px` }}
+    >
+      {list.map((itemData, index) => {
+        const active = drag?.from === index
+        const offset = active ? drag!.offsetPx : 0
+        const stableKey = itemData && typeof itemData === 'object' ? (itemData.id ?? itemData.key) : undefined
+        const loopPath = `${parentLoopPath}${block.id || 'sortable'}_${index}`
+        const reactKey = stableKey !== undefined && stableKey !== null && String(stableKey) !== ''
+          ? `${parentLoopPath}${block.id || 'sortable'}_${String(stableKey)}`
+          : loopPath
+        const cloned: BlockItem = { ...template, id: loopPath }
+        return (
+          <View
+            key={reactKey}
+            className="sdui-p-sortable-row"
+            style={{
+              position: 'relative',
+              zIndex: active ? 10 : 1,
+              transform: `translate3d(0, ${offset}px, 0)`,
+              transition: drag ? 'none' : 'transform 0.18s ease',
+              width: '100%'
+            }}
+            onTouchStart={(e) => handleTouchStart(index, e)}
+            onTouchMove={handleTouchMove}
+            onTouchEnd={() => finishDrag(true)}
+            onTouchCancel={() => finishDrag(false)}
+            catchMove={Boolean(drag)}
+          >
+            {renderBlock(cloned, {
+              __dep_source: template,
+              __loop_path: loopPath,
+              item: itemData,
+              $item: itemData,
+              index,
+              $index: index,
+              rank: index + 1,
+              $rank: index + 1,
+              __suppressTap: () => Date.now() < suppressUntilRef.current
+            })}
+          </View>
+        )
+      })}
+    </View>
+  )
+}
+
+/** 26. progress：微信原生进度条，百分比与配色全由协议控制 */
+export const ProgressPrimitive: React.FC<PrimitiveProps> = ({ block, context }) => {
+  const props = block.props || {}
+  const style = computeNodeStyle(block, context, false)
+  const percent = Math.max(0, Math.min(100, toFiniteNumber(props.percent ?? props.value, 0, 0)))
+
+  return (
+    <Progress
+      id={block.id}
+      className="sdui-p sdui-p-progress"
+      style={style}
+      percent={percent}
+      showInfo={Boolean(props.show_info)}
+      strokeWidth={toFiniteNumber(props.stroke_width, 6, 1)}
+      activeColor={props.active_color ? String(props.active_color) : undefined}
+      backgroundColor={props.background_color ? String(props.background_color) : undefined}
+      borderRadius={props.border_radius !== undefined ? toFiniteNumber(props.border_radius, 0, 0) : undefined}
+      fontSize={toFiniteNumber(props.font_size, 16, 8)}
+      active={Boolean(props.active)}
+      activeMode={(props.active_mode || 'backwards') as any}
+      duration={toFiniteNumber(props.duration, 30, 0)}
     />
   )
 }

@@ -85,7 +85,7 @@ docker logs -f --tail=100 hot_keyword_sdui
 
 ## 四、首次上线与纯 SDUI 2.0 数据初始化
 
-> **重要提醒**：本版本已彻底移除 SDUI 1.1 兼容，协议版本锁死 `2.0`，前端仅渲染 18 个标准纯 2.0 原语（`view` / `text` / `image` / `scroll` / `for` / `input` / `textarea` / `switch` / `slider` / `swiper` / `video` / `picker` / `button` / `icon` / `modal` / `chart` / `webview` / `canvas_stage`）。若线上库存在历史 1.1 测试页面，请按以下步骤直接以纯 2.0 覆盖。
+> **重要提醒**：本版本已彻底移除 SDUI 1.1 兼容，协议版本锁死 `2.0`，前端仅渲染 27 个标准纯 2.0 原语（布局：`view` / `scroll` / `swiper` / `for` / `for_virtual` / `masonry` / `sticky_group` / `field`；内容：`text` / `image` / `icon` / `webview` / `markdown` / `progress`；交互：`button` / `input` / `textarea` / `picker` / `switch` / `slider` / `modal` / `form` / `date_range` / `sortable`；媒体与可视化：`video` / `canvas_stage` / `chart`）。若线上库存在历史 1.1 测试页面，请按以下步骤直接以纯 2.0 覆盖。
 
 1. **访问管理后台**：打开 `https://wx.a0free.com/admin`，使用管理员账号登录纯 SDUI 2.0 可视化工作台。
 2. **歌推推租户全量 34 页一键初始化 / 覆盖**：
